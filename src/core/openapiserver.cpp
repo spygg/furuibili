@@ -603,7 +603,8 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         int lines = query.queryItemValue(QStringLiteral("lines")).toInt();
         if (lines <= 0)
             lines = 300;
-        lines = qBound(20, lines, 2000);
+        // 以前下限卡在 20，传 ?lines=5 会悄悄变成 20 行，调用方以为参数没生效
+        lines = qBound(1, lines, 2000);
         QByteArray body = Logger::instance()->recentText(lines).toUtf8();
         if (body.isEmpty())
             body = QStringLiteral("（暂无日志）").toUtf8();

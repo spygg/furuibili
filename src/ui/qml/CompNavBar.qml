@@ -83,7 +83,12 @@ Item {
                 id: mouse
                 anchors.fill: parent
                 hoverEnabled: true
-                onClicked: nav.selected(index)
+                onClicked: {
+                    // 导航是排障时最需要对照的一环：日志里能看到「点了哪个 tab」，
+                    // 才能区分「点偏了」和「切了但页面没渲染」。
+                    console.log("[nav] 导航切换 index=" + index + " label=" + nav.tabs[index].label)
+                    nav.selected(index)
+                }
             }
         }
     }

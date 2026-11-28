@@ -272,33 +272,39 @@ Item {
             onFullscreenClicked: page.toggleFullscreen()
             onBackClicked: page.toggleFullscreen()
         }
+    }
 
-        // 普通模式返回按钮
-        Item {
-            visible: !page.fullscreen
-            width: Theme.px(40)
-            height: Theme.px(40)
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.margins: Theme.px(6)
+    // 普通模式返回按钮。
+    //
+    // 曾把它放在 playerShell 里，宽屏时播放器是垂直居中的，按钮于是跟着漂到
+    // 屏幕中部（1200x820 下 y≈131），又和播放器标题叠在一起 —— 看起来就像
+    // 「这页没有返回按钮」。固定锚到页面左上角，任何尺寸下都在同一个位置。
+    Item {
+        id: backButton
+        z: 20
+        visible: !page.fullscreen
+        width: Theme.px(40)
+        height: Theme.px(40)
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.margins: Theme.px(12)
 
-            Rectangle {
-                anchors.fill: parent
-                radius: width / 2
-                color: "#59000000"
-            }
+        Rectangle {
+            anchors.fill: parent
+            radius: width / 2
+            color: "#59000000"
+        }
 
-            Glyph {
-                anchors.centerIn: parent
-                source: "assets/ic_back.svg"
-                size: Theme.px(20)
-                color: "white"
-            }
+        Glyph {
+            anchors.centerIn: parent
+            source: "assets/ic_back.svg"
+            size: Theme.px(20)
+            color: "white"
+        }
 
-            MouseArea {
-                anchors.fill: parent
-                onClicked: page.backRequested()
-            }
+        MouseArea {
+            anchors.fill: parent
+            onClicked: page.backRequested()
         }
     }
 

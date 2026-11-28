@@ -177,4 +177,45 @@ if(ANDROID)
         QT_ANDROID_TARGET_SDK_VERSION 34
         QT_ANDROID_APP_NAME "福瑞哔哩哔哩"
     )
+
+    # ------------------------------------------------ Android OpenSSL ----
+    # Qt for Android 自带的 libplugins_tls_qopensslbackend 只是「壳」，真正的
+    # libssl / libcrypto 必须由应用自己装进 APK（官方 Qt 安装包出于许可证考虑不带）。
+    # 缺了它们的表现极具误导性：所有 https 请求直接失败，QSslSocket 只报
+    #   Failed to load libssl/libcrypto.
+    #   No functional TLS backend was found
+    # 于是首页空着、二维码出不来、更新检查说「网络不可达」——看起来像业务 bug。
+    #
+    # 注意文件名必须是 libssl_3.so / libcrypto_3.so：Qt 用 ANDROID_OPENSSL_SUFFIX
+    # （OpenSSL 3 时为 "_3"）拼出库名，改成 libssl.so 反而加载不到。
+    set(_openssl_dir "")
+    if(DEFINED ENV{ANDROID_OPENSSL_DIR})
+        set(_openssl_dir "$ENV{ANDROID_OPENSSL_DIR}")
+    elseif(ANDROID_SDK_ROOT)
+        set(_openssl_dir "${ANDROID_SDK_ROOT}/android_openssl")
+    elseif(DEFINED ENV{ANDROID_SDK_ROOT})
+        set(_openssl_dir "$ENV{ANDROID_SDK_ROOT}/android_openssl")
+    elseif(DEFINED ENV{ANDROID_HOME})
+        set(_openssl_dir "$ENV{ANDROID_HOME}/android_openssl")
+    endif()
+
+    if(_openssl_dir)
+        set(_openssl_abi "${ANDROID_ABI}")
+        if(NOT _openssl_abi)
+            set(_openssl_abi "arm64-v8a")
+        endif()
+        set(_openssl_abi_dir "${_openssl_dir}/ssl_3/${_openssl_abi}")
+        if(EXISTS "${_openssl_abi_dir}/libssl_3.so" AND EXISTS "${_openssl_abi_dir}/libcrypto_3.so")
+            set_target_properties(FuruiBilibili PROPERTIES
+                QT_ANDROID_EXTRA_LIBS
+                "${_openssl_abi_dir}/libssl_3.so;${_openssl_abi_dir}/libcrypto_3.so")
+            message(STATUS "Android OpenSSL: ${_openssl_abi_dir}")
+        else()
+            message(WARNING "未找到 ${_openssl_abi_dir}/libssl_3.so，APK 将没有 TLS 后端"
+                            "（所有 https 请求都会失败）。可用 -DANDROID_OPENSSL_DIR=... 指定。")
+        endif()
+    else()
+        message(WARNING "未定位到 android_openssl 目录，APK 将没有 TLS 后端。"
+                        "请设置环境变量 ANDROID_OPENSSL_DIR。")
+    endif()
 endif()

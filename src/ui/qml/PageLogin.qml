@@ -508,17 +508,21 @@ Item {
 
                         // 登录按钮
                         Rectangle {
+                            id: pwdButton
+                            // 账号密码都填了才「可提交」。未填完时按钮是浅粉底，
+                            // 早期文字固定为白色 —— 白字压在浅粉上几乎看不见，
+                            // 看起来像「按钮上没有字」。禁用态改用深粉字。
+                            readonly property bool ready: page.accountText.length > 0
+                                                          && page.passwordText.length > 0
                             width: parent.width
                             height: Theme.px(44)
                             radius: height / 2
-                            color: Account.busy ? Theme.pinkSoft
-                                                : (page.accountText.length > 0 && page.passwordText.length > 0
-                                                   ? Theme.pink : Theme.pinkSoft)
+                            color: (Account.busy || !ready) ? Theme.pinkSoft : Theme.pink
 
                             Text {
                                 anchors.centerIn: parent
                                 text: Account.busy ? qsTr("登录中…") : qsTr("登录")
-                                color: Account.busy ? Theme.pinkDark : "white"
+                                color: (Account.busy || !pwdButton.ready) ? Theme.pinkDark : "white"
                                 font.pixelSize: Theme.px(14)
                                 font.bold: true
                             }

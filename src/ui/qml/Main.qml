@@ -50,16 +50,19 @@ ApplicationWindow {
         if (!bvid || bvid.length === 0)
             return
         overlayTitle = qsTr("详情")
+        console.log("[nav] 打开视频 " + bvid + "，depth=" + overlay.depth)
         overlay.push(videoComponent, { "bvid": bvid })
     }
 
     function openSettings() {
         overlayTitle = qsTr("设置")
+        console.log("[nav] 打开设置，depth=" + overlay.depth)
         overlay.push(settingsComponent, {})
     }
 
     function openLogin() {
         overlayTitle = Account.loggedIn ? qsTr("账号") : qsTr("登录")
+        console.log("[nav] 打开登录，depth=" + overlay.depth)
         overlay.push(loginComponent, {})
     }
 
@@ -362,21 +365,30 @@ ApplicationWindow {
     Component {
         id: videoComponent
         PageVideo {
-            onBackRequested: overlay.pop()
+            onBackRequested: {
+                console.log("[nav] 视频页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
         }
     }
 
     Component {
         id: settingsComponent
         PageSettings {
-            onBackRequested: overlay.pop()
+            onBackRequested: {
+                console.log("[nav] 设置页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
         }
     }
 
     Component {
         id: loginComponent
         PageLogin {
-            onBackRequested: overlay.pop()
+            onBackRequested: {
+                console.log("[nav] 登录页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
             onLoggedIn: {
                 overlay.pop()
                 // 登录后推荐流会变成个性化内容，顺手刷新一次
