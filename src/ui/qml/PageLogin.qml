@@ -2,8 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import BiliQml
 
-// 登录页：扫码登录（passport 接口出码 + 轮询），已登录时直接显示账号卡片。
-// 二维码是本机用 QrProvider 画出来的，不需要联网也不需要任何 SDK。
+// 登录页：扫码登录（passport 出码 + 轮询）+ 账号密码登录（与官网同一套 RSA 流程），
+// 已登录时直接显示账号卡片。二维码是本机用 QrProvider 画出来的，不需要任何 SDK。
 Item {
     id: page
 
@@ -11,18 +11,45 @@ Item {
     readonly property bool logged: Account.loggedIn
     readonly property string state: Account.qrState
 
+    // 0 = 扫码，1 = 密码
+    property int mode: 0
+    property string accountText: ""
+    property string passwordText: ""
+
     signal backRequested()
     signal loggedIn()
 
+    function doPasswordLogin() {
+        if (Account.busy)
+            return
+        Account.loginWithPassword(accountText, passwordText)
+    }
+
+    function switchMode(next) {
+        if (mode === next)
+            return
+        mode = next
+        if (mode === 0) {
+            if (!Account.loggedIn)
+                Account.startQrLogin()
+        } else {
+            Account.cancelQrLogin()
+        }
+    }
+
     Component.onCompleted: {
-        if (!Account.loggedIn)
+        if (!Account.loggedIn && mode === 0)
             Account.startQrLogin()
     }
     Component.onDestruction: Account.cancelQrLogin()
 
     Connections {
         target: Account
-        function onLoginSucceeded() { page.loggedIn() }
+
+        function onLoginSucceeded() {
+            page.passwordText = ""
+            page.loggedIn()
+        }
     }
 
     Rectangle {
@@ -57,12 +84,14 @@ Item {
             Item {
                 width: Theme.px(40)
                 height: Theme.px(40)
+
                 Glyph {
                     anchors.centerIn: parent
                     source: "assets/ic_back.svg"
                     size: Theme.px(20)
                     color: Theme.text
                 }
+
                 MouseArea {
                     anchors.fill: parent
                     onClicked: page.backRequested()
@@ -136,12 +165,14 @@ Item {
 
                             Row {
                                 spacing: Theme.px(8)
+
                                 Text {
                                     text: Account.userName
                                     color: Theme.text
                                     font.pixelSize: Theme.px(17)
                                     font.bold: true
                                 }
+
                                 Rectangle {
                                     visible: Account.vip
                                     width: Theme.px(34)
@@ -149,6 +180,7 @@ Item {
                                     radius: Theme.px(4)
                                     color: Theme.pinkSoft
                                     anchors.verticalCenter: parent.verticalCenter
+
                                     Text {
                                         anchors.centerIn: parent
                                         text: "大会员"
@@ -198,150 +230,326 @@ Item {
                 }
             }
 
-            // ---------- 未登录：二维码 ----------
+            // ---------- 未登录：登录卡片 ----------
             Rectangle {
                 width: parent.width
                 visible: !page.logged
                 radius: Theme.radius
                 color: Theme.card
-                height: qrColumn.height + Theme.px(36)
+                height: loginColumn.height + Theme.px(36)
 
                 Column {
-                    id: qrColumn
+                    id: loginColumn
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.margins: Theme.px(18)
                     spacing: Theme.px(14)
 
-                    Text {
-                        width: parent.width
-                        text: qsTr("使用「哔哩哔哩」手机客户端扫码登录")
-                        color: Theme.text
-                        font.pixelSize: Theme.px(14)
-                        font.bold: true
-                        horizontalAlignment: Text.AlignHCenter
-                    }
-
-                    // 二维码本体 + 状态遮罩
-                    Item {
-                        width: Theme.px(220)
-                        height: width
-                        anchors.horizontalCenter: parent.horizontalCenter
-
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: Theme.radiusSmall
-                            color: Theme.card
-                            border.width: 1
-                            border.color: Theme.line
-                        }
-
-                        Image {
-                            id: qr
-                            anchors.fill: parent
-                            anchors.margins: Theme.px(10)
-                            source: Account.qrImage
-                            sourceSize.width: Theme.px(200)
-                            sourceSize.height: Theme.px(200)
-                            fillMode: Image.PreserveAspectFit
-                            smooth: false
-                            opacity: page.state === "scanned" || page.state === "expired" ? 0.25 : 1.0
-                            visible: source != "" && page.state !== "loading"
-                        }
-
-                        CompLoading {
-                            anchors.centerIn: parent
-                            width: Theme.px(90)
-                            height: Theme.px(70)
-                            running: page.state === "loading"
-                            visible: page.state === "loading"
-                            text: qsTr("获取中")
-                        }
-
-                        // 已扫码待确认
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: Theme.px(8)
-                            visible: page.state === "scanned"
-
-                            Rectangle {
-                                width: Theme.px(46)
-                                height: width
-                                radius: width / 2
-                                color: Theme.pink
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "✓"
-                                    color: "white"
-                                    font.pixelSize: Theme.px(24)
-                                    font.bold: true
-                                }
-                            }
-                            Text {
-                                text: qsTr("已扫码，请在手机上确认")
-                                color: Theme.text
-                                font.pixelSize: Theme.px(13)
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                        }
-
-                        // 过期 / 出错
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: Theme.px(10)
-                            visible: page.state === "expired" || page.state === "error"
-
-                            Text {
-                                text: page.state === "expired" ? qsTr("二维码已过期") : qsTr("获取失败")
-                                color: Theme.text
-                                font.pixelSize: Theme.px(13)
-                                anchors.horizontalCenter: parent.horizontalCenter
-                            }
-                            Rectangle {
-                                width: Theme.px(96)
-                                height: Theme.px(32)
-                                radius: height / 2
-                                color: Theme.pink
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: qsTr("刷新")
-                                    color: "white"
-                                    font.pixelSize: Theme.px(12)
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: Account.startQrLogin()
-                                }
-                            }
-                        }
-                    }
-
-                    Text {
-                        width: parent.width
-                        text: Account.qrMessage
-                        color: page.state === "error" ? Theme.pinkDark : Theme.sub
-                        font.pixelSize: Theme.px(12)
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.Wrap
-                    }
-
+                    // 分段切换：扫码 / 密码
                     Rectangle {
                         width: parent.width
-                        height: 1
-                        color: Theme.line
+                        height: Theme.px(38)
+                        radius: height / 2
+                        color: Theme.bg
+                        border.width: 1
+                        border.color: Theme.line
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.margins: Theme.px(3)
+                            spacing: 0
+
+                            Repeater {
+                                model: [qsTr("扫码登录"), qsTr("密码登录")]
+
+                                delegate: Rectangle {
+                                    width: parent.width / 2
+                                    height: parent.height
+                                    radius: height / 2
+                                    color: page.mode === index ? Theme.card : "transparent"
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData
+                                        color: page.mode === index ? Theme.pinkDark : Theme.sub
+                                        font.pixelSize: Theme.px(13)
+                                        font.bold: page.mode === index
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: page.switchMode(index)
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    Text {
+                    // ---------------- 扫码 ----------------
+                    Column {
                         width: parent.width
-                        text: qsTr("登录后可看关注动态与收藏夹、解锁更高清晰度（未登录最高 720P）。"
-                                   + "扫码在手机端完成，密码不会经过本应用。")
-                        color: Theme.faint
-                        font.pixelSize: Theme.px(11)
-                        wrapMode: Text.Wrap
-                        lineHeight: 1.45
+                        visible: page.mode === 0
+                        spacing: Theme.px(14)
+
+                        Text {
+                            width: parent.width
+                            text: qsTr("使用「哔哩哔哩」手机客户端扫码登录")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(14)
+                            font.bold: true
+                            horizontalAlignment: Text.AlignHCenter
+                        }
+
+                        // 二维码本体 + 状态遮罩
+                        Item {
+                            width: Theme.px(220)
+                            height: width
+                            anchors.horizontalCenter: parent.horizontalCenter
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: Theme.radiusSmall
+                                color: Theme.card
+                                border.width: 1
+                                border.color: Theme.line
+                            }
+
+                            Image {
+                                id: qr
+                                anchors.fill: parent
+                                anchors.margins: Theme.px(10)
+                                source: Account.qrImage
+                                sourceSize.width: Theme.px(200)
+                                sourceSize.height: Theme.px(200)
+                                fillMode: Image.PreserveAspectFit
+                                smooth: false
+                                opacity: page.state === "scanned" || page.state === "expired" ? 0.25 : 1.0
+                                visible: source != "" && page.state !== "loading"
+                            }
+
+                            CompLoading {
+                                anchors.centerIn: parent
+                                width: Theme.px(90)
+                                height: Theme.px(70)
+                                running: page.state === "loading"
+                                visible: page.state === "loading"
+                                text: qsTr("获取中")
+                            }
+
+                            // 已扫码待确认
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: Theme.px(8)
+                                visible: page.state === "scanned"
+
+                                Rectangle {
+                                    width: Theme.px(46)
+                                    height: width
+                                    radius: width / 2
+                                    color: Theme.pink
+                                    anchors.horizontalCenter: parent.horizontalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "✓"
+                                        color: "white"
+                                        font.pixelSize: Theme.px(24)
+                                        font.bold: true
+                                    }
+                                }
+
+                                Text {
+                                    text: qsTr("已扫码，请在手机上确认")
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(13)
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                }
+                            }
+
+                            // 过期 / 出错
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: Theme.px(10)
+                                visible: page.state === "expired" || page.state === "error"
+
+                                Text {
+                                    text: page.state === "expired" ? qsTr("二维码已过期") : qsTr("获取失败")
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(13)
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                }
+
+                                Rectangle {
+                                    width: Theme.px(96)
+                                    height: Theme.px(32)
+                                    radius: height / 2
+                                    color: Theme.pink
+                                    anchors.horizontalCenter: parent.horizontalCenter
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: qsTr("刷新")
+                                        color: "white"
+                                        font.pixelSize: Theme.px(12)
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Account.startQrLogin()
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: Account.qrMessage
+                            color: page.state === "error" ? Theme.pinkDark : Theme.sub
+                            font.pixelSize: Theme.px(12)
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: qsTr("登录后可看关注动态与收藏夹、解锁更高清晰度（未登录最高 720P）。")
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(11)
+                            wrapMode: Text.Wrap
+                            lineHeight: 1.45
+                        }
+                    }
+
+                    // ---------------- 密码 ----------------
+                    Column {
+                        width: parent.width
+                        visible: page.mode === 1
+                        spacing: Theme.px(12)
+
+                        Text {
+                            width: parent.width
+                            text: qsTr("用哔哩哔哩账号登录")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(14)
+                            font.bold: true
+                        }
+
+                        // 账号
+                        Rectangle {
+                            width: parent.width
+                            height: Theme.px(44)
+                            radius: Theme.radiusSmall
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: accountField.activeFocus ? Theme.pink : Theme.line
+
+                            TextField {
+                                id: accountField
+                                anchors.fill: parent
+                                anchors.leftMargin: Theme.px(14)
+                                anchors.rightMargin: Theme.px(14)
+                                color: Theme.text
+                                placeholderText: qsTr("手机号 / 邮箱")
+                                placeholderTextColor: Theme.sub
+                                font.pixelSize: Theme.px(13)
+                                background: null
+                                padding: 0
+                                verticalAlignment: TextInput.AlignVCenter
+                                selectByMouse: true
+                                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhEmailCharactersOnly
+                                text: page.accountText
+                                onTextChanged: page.accountText = text
+                                onAccepted: passwordField.forceActiveFocus()
+                            }
+                        }
+
+                        // 密码
+                        Rectangle {
+                            width: parent.width
+                            height: Theme.px(44)
+                            radius: Theme.radiusSmall
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: passwordField.activeFocus ? Theme.pink : Theme.line
+
+                            TextField {
+                                id: passwordField
+                                anchors.fill: parent
+                                anchors.leftMargin: Theme.px(14)
+                                anchors.rightMargin: Theme.px(14)
+                                color: Theme.text
+                                placeholderText: qsTr("密码")
+                                placeholderTextColor: Theme.sub
+                                font.pixelSize: Theme.px(13)
+                                background: null
+                                padding: 0
+                                echoMode: TextInput.Password
+                                passwordCharacter: "•"
+                                verticalAlignment: TextInput.AlignVCenter
+                                selectByMouse: true
+                                inputMethodHints: Qt.ImhHiddenText | Qt.ImhNoPredictiveText
+                                text: page.passwordText
+                                onTextChanged: page.passwordText = text
+                                onAccepted: page.doPasswordLogin()
+                            }
+                        }
+
+                        // 错误 / 状态
+                        Text {
+                            width: parent.width
+                            visible: text.length > 0
+                            text: Account.loginError
+                            color: Theme.pinkDark
+                            font.pixelSize: Theme.px(12)
+                            wrapMode: Text.Wrap
+                            lineHeight: 1.4
+                        }
+
+                        // 登录按钮
+                        Rectangle {
+                            width: parent.width
+                            height: Theme.px(44)
+                            radius: height / 2
+                            color: Account.busy ? Theme.pinkSoft
+                                                : (page.accountText.length > 0 && page.passwordText.length > 0
+                                                   ? Theme.pink : Theme.pinkSoft)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: Account.busy ? qsTr("登录中…") : qsTr("登录")
+                                color: Account.busy ? Theme.pinkDark : "white"
+                                font.pixelSize: Theme.px(14)
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !Account.busy
+                                onClicked: page.doPasswordLogin()
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: qsTr("密码在本机用服务端公钥（RSA / PKCS#1 v1.5）加密后提交，"
+                                       + "不会明文传输，也不会保存在本地。若账号需要手机验证，请改用扫码登录。")
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(11)
+                            wrapMode: Text.Wrap
+                            lineHeight: 1.45
+                        }
+
+                        Text {
+                            text: qsTr("忘记密码 / 注册账号")
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(12)
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Qt.openUrlExternally("https://passport.bilibili.com/account/forget")
+                            }
+                        }
                     }
                 }
             }

@@ -46,6 +46,11 @@ qt_add_executable(FuruiBilibili
     core/version.h
     core/theme.h
     core/theme.cpp
+    core/logger.h
+    core/logger.cpp
+    core/rsa.h
+    core/openapiserver.h
+    core/openapiserver.cpp
     core/platformadapter.h
     core/platformadapter.cpp
     core/wbisigner.h

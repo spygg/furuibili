@@ -33,6 +33,8 @@ ApplicationWindow {
                                  || (Settings.carMode && width >= 700)
 
     property int currentTab: 0
+    // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
+    property string overlayTitle: ""
 
     function applyScale() {
         Theme.uiScale = Settings.carMode ? 1.14 : 1.0
@@ -47,15 +49,25 @@ ApplicationWindow {
     function openVideo(bvid) {
         if (!bvid || bvid.length === 0)
             return
+        overlayTitle = qsTr("详情")
         overlay.push(videoComponent, { "bvid": bvid })
     }
 
     function openSettings() {
+        overlayTitle = qsTr("设置")
         overlay.push(settingsComponent, {})
     }
 
     function openLogin() {
+        overlayTitle = Account.loggedIn ? qsTr("账号") : qsTr("登录")
         overlay.push(loginComponent, {})
+    }
+
+    // 开放 API 用：/select-tab?index=N
+    function selectTab(index) {
+        const i = Number(index)
+        if (i >= 0 && i < window.tabTitles.length)
+            window.currentTab = i
     }
 
     ColumnLayout {
@@ -70,7 +82,8 @@ ApplicationWindow {
             Layout.preferredHeight: window.framed ? implicitHeight : 0
             Layout.minimumHeight: window.framed ? implicitHeight : 0
             Layout.maximumHeight: window.framed ? implicitHeight : 0
-            subtitle: overlay.depth > 0 ? qsTr("· 详情") : ("· " + window.tabTitles[window.currentTab])
+            subtitle: overlay.depth > 1 ? ("· " + window.overlayTitle)
+                                        : ("· " + window.tabTitles[window.currentTab])
         }
 
         RowLayout {
@@ -300,7 +313,7 @@ ApplicationWindow {
 
         Keys.onReleased: (event) => {
             if (event.key === Qt.Key_Back) {
-                if (overlay.depth > 0)
+                if (overlay.depth > 1)
                     overlay.pop()
                 else if (window.currentTab !== 0)
                     window.currentTab = 0
@@ -316,12 +329,15 @@ ApplicationWindow {
         // 桌面无边框窗口：覆盖层要从标题栏下面开始，否则登录/设置页会把
         // 自绘标题栏一起盖住，窗口既不能拖也没有关闭按钮。
         anchors.topMargin: window.framed ? Theme.px(Theme.titleBarHeight) : 0
-        visible: depth > 0
+        // 必须有一个「基底」item：Qt 的 StackView 不会 pop 掉栈里最后一个元素，
+        // 早期写成 initialItem: null 时 depth 只有 1，于是 pop() 静默失效 ——
+        // 表现就是「所有页面的返回按钮都点不动」。基底是个空 Item，看不见也吃不到点击。
+        initialItem: Item {}
+        visible: depth > 1
         focus: visible
-        initialItem: null
         // 覆盖层激活时焦点从这里走，底下那层收不到返回键
         Keys.onReleased: (event) => {
-            if (event.key === Qt.Key_Back && overlay.depth > 0) {
+            if (event.key === Qt.Key_Back && overlay.depth > 1) {
                 overlay.pop()
                 event.accepted = true
             }
@@ -337,7 +353,9 @@ ApplicationWindow {
             NumberAnimation { property: "x"; from: 0; to: 0; duration: 260 }
         }
         popExit: Transition {
-            NumberAnimation { property: "x"; from: overlay.width; to: 0; duration: 260; easing.type: Easing.OutCubic }
+            // 被弹出的页面从 0 滑到右侧屏外（早期写成 from: width → to: 0，页面会
+            // 反而从右边滑进来再消失，看着像「返回按钮没反应」）
+            NumberAnimation { property: "x"; from: 0; to: overlay.width; duration: 220; easing.type: Easing.InCubic }
         }
     }
 
@@ -359,7 +377,11 @@ ApplicationWindow {
         id: loginComponent
         PageLogin {
             onBackRequested: overlay.pop()
-            onLoggedIn: overlay.pop()
+            onLoggedIn: {
+                overlay.pop()
+                // 登录后推荐流会变成个性化内容，顺手刷新一次
+                Bili.refreshHome()
+            }
         }
     }
 }

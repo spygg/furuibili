@@ -83,6 +83,14 @@ public:
     Q_INVOKABLE void loadComments(qint64 aid, int page = 1, int sort = 2);
     Q_INVOKABLE void loadDanmaku(qint64 cid);
 
+    // 开放 API 用：把模型内容导出成 QVariantList
+    Q_INVOKABLE QVariantList snapshot(const QString &name, int limit = 50) const;
+
+    // 风控前置：先确认 Cookie 罐里有 buvid3（新装设备第一批请求最容易栽在这里），
+    // 拿不到也放行，避免一个统计接口挂掉就把整个首页拖死。
+    void ensureBuvid(std::function<void()> then);
+    bool hasBuvid() const;
+
 signals:
     void bannersChanged();
     void qualityOptionsChanged();
@@ -102,10 +110,16 @@ signals:
 
 private:
     void prepare(QNetworkRequest &request) const;
-    void getJson(const QString &url, std::function<void(const QJsonObject &)> onOk);
+    void getJson(const QString &url, std::function<void(const QJsonObject &)> onOk,
+                 std::function<void(const QString &)> onFail = nullptr);
     void getBinary(const QString &url,
-                   std::function<void(const QByteArray &)> onOk);
+                   std::function<void(const QByteArray &)> onOk,
+                   std::function<void(const QString &)> onFail = nullptr);
     void ensureWbi(std::function<void()> then);
+    void refreshBuvid(std::function<void(bool)> done);
+    void requestRecommend(int attempt);
+    void loadFallbackHome(const QString &reason);
+    void finishHome();
     void setError(const QString &message);
 
     QVariantMap videoCardFromRcmd(const QJsonObject &obj) const;
@@ -131,6 +145,10 @@ private:
     qint64 m_wbiExpiry = 0;
     bool m_wbiFetching = false;
     QList<std::function<void()>> m_wbiQueue;
+
+    bool m_buvidFetching = false;
+    bool m_retriedRisk = false;
+    QList<std::function<void()>> m_buvidQueue;
 
     QString m_lastError;
     int m_searchPage = 0;

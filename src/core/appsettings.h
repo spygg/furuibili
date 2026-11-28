@@ -19,6 +19,14 @@ class AppSettings : public QObject
     Q_PROPERTY(QVariantList favorites READ favorites NOTIFY favoritesChanged)
     Q_PROPERTY(QStringList searchHistory READ searchHistory NOTIFY searchHistoryChanged)
 
+    // 日志落盘（默认关闭：手机/车机写存储代价高，内存里留 500 行足够排障）
+    Q_PROPERTY(bool logToFile READ logToFile WRITE setLogToFile NOTIFY logToFileChanged)
+    // 开放 API（本机 HTTP/JSON 服务）
+    Q_PROPERTY(bool apiEnabled READ apiEnabled WRITE setApiEnabled NOTIFY apiChanged)
+    Q_PROPERTY(int apiPort READ apiPort WRITE setApiPort NOTIFY apiChanged)
+    Q_PROPERTY(bool apiLan READ apiLan WRITE setApiLan NOTIFY apiChanged)
+    Q_PROPERTY(QString apiToken READ apiToken WRITE setApiToken NOTIFY apiChanged)
+
 public:
     explicit AppSettings(QObject *parent = nullptr);
 
@@ -53,6 +61,17 @@ public:
     Q_INVOKABLE void toggleFavorite(const QVariantMap &item);
     Q_INVOKABLE void copyText(const QString &text) const;
 
+    bool logToFile() const { return m_logToFile; }
+    void setLogToFile(bool on);
+    bool apiEnabled() const { return m_apiEnabled; }
+    void setApiEnabled(bool on);
+    int apiPort() const { return m_apiPort; }
+    void setApiPort(int port);
+    bool apiLan() const { return m_apiLan; }
+    void setApiLan(bool on);
+    QString apiToken() const { return m_apiToken; }
+    void setApiToken(const QString &token);
+
 signals:
     void qualityChanged();
     void danmakuEnabledChanged();
@@ -63,6 +82,8 @@ signals:
     void historyChanged();
     void favoritesChanged();
     void searchHistoryChanged();
+    void logToFileChanged();
+    void apiChanged();
 
 private:
     void loadJsonList(const QString &key, QVariantList &target);
@@ -77,4 +98,9 @@ private:
     QVariantList m_history;
     QVariantList m_favorites;
     QStringList m_searchHistory;
+    bool m_logToFile = false;
+    bool m_apiEnabled = true;
+    int m_apiPort = 23330;
+    bool m_apiLan = false;
+    QString m_apiToken;
 };

@@ -1,6 +1,7 @@
 #include "biliclient.h"
 
 #include "danmaku.h"
+#include "logger.h"
 #include "mediaproxy.h"
 #include "wbisigner.h"
 
@@ -14,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QUrlQuery>
+#include <QDebug>
 
 namespace {
 
@@ -83,6 +85,19 @@ QString formatDate(qint64 timestamp)
     return QDateTime::fromSecsSinceEpoch(timestamp).toString(QStringLiteral("yyyy-MM-dd"));
 }
 
+// 日志里只留 path：query 里的 w_rid / wts / 搜索词又长又没诊断价值，
+// 但失败时把状态码和 code 记全，用户报上来的日志才用得上。
+QString urlForLog(const QString &url)
+{
+    const QUrl u(url);
+    if (!u.isValid())
+        return url.left(120);
+    QString path = u.path();
+    if (path.isEmpty())
+        path = QStringLiteral("/");
+    return u.host() + path;
+}
+
 } // namespace
 
 // Cookie 持久化：登录态（SESSDATA / bili_jct / DedeUserID）就靠这里落盘。
@@ -129,6 +144,8 @@ public:
         return QString();
     }
 
+    int count() const { return allCookies().size(); }
+
     // 只清哔哩哔哩域下的 Cookie，别把无关站点一起删掉
     void clearSiteCookies()
     {
@@ -171,27 +188,77 @@ BiliClient::BiliClient(MediaProxy *proxy, QObject *parent)
     jar->load();
     m_cookies = jar;
     m_nam.setCookieJar(jar);
-    m_nam.setTransferTimeout(15000);
+    m_nam.setTransferTimeout(20000);
 
-    // 播撒 buvid3 / buvid4，避免部分接口触发风控
+    qInfo("[net] User-Agent: %s", qUtf8Printable(MediaProxy::userAgent()));
+    qInfo("[net] 已加载 %d 条 Cookie，buvid3=%s", jar->count(),
+          hasBuvid() ? "有" : "无");
+
+    // 新装设备第一批请求最容易栽在风控上（推荐流对该设备没有任何 buvid 记录时
+    // 直接返回 -352 + 空列表）。这里先播撒一次，refreshHome() 会等它完成。
+    ensureBuvid(nullptr);
+}
+
+bool BiliClient::hasBuvid() const
+{
+    return !cookieValue(QStringLiteral("buvid3")).isEmpty();
+}
+
+void BiliClient::refreshBuvid(std::function<void(bool)> done)
+{
     QNetworkRequest request{QUrl(QStringLiteral("%1/x/frontend/finger/spi").arg(kApiHome))};
     prepare(request);
     QNetworkReply *reply = m_nam.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, done] {
         reply->deleteLater();
-        const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
+        const QByteArray raw = reply->readAll();
+        const QJsonObject doc = QJsonDocument::fromJson(raw).object();
         const QJsonObject obj = doc.value(QStringLiteral("data")).toObject();
         const QByteArray b3 = obj.value(QStringLiteral("b_3")).toString().toUtf8();
         const QByteArray b4 = obj.value(QStringLiteral("b_4")).toString().toUtf8();
-        QList<QNetworkCookie> cookies;
-        if (!b3.isEmpty())
+
+        bool ok = false;
+        if (!b3.isEmpty()) {
+            QList<QNetworkCookie> cookies;
             cookies.append(QNetworkCookie("buvid3", b3));
-        if (!b4.isEmpty())
-            cookies.append(QNetworkCookie("buvid4", b4));
-        cookies.append(QNetworkCookie("b_nut",
-                                      QByteArray::number(QDateTime::currentSecsSinceEpoch())));
-        if (!cookies.isEmpty())
+            if (!b4.isEmpty())
+                cookies.append(QNetworkCookie("buvid4", b4));
+            cookies.append(QNetworkCookie("b_nut",
+                                          QByteArray::number(QDateTime::currentSecsSinceEpoch())));
             m_cookies->addCookies(cookies);
+            ok = true;
+            qInfo("[net] buvid 已就绪（buvid3 长度 %d）", int(b3.size()));
+        } else {
+            qWarning("[net] buvid 获取失败：HTTP %d，响应 %s",
+                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(),
+                     raw.left(200).constData());
+        }
+        if (done)
+            done(ok);
+    });
+}
+
+void BiliClient::ensureBuvid(std::function<void()> then)
+{
+    if (hasBuvid()) {
+        if (then)
+            then();
+        return;
+    }
+    if (then)
+        m_buvidQueue.append(std::move(then));
+    if (m_buvidFetching)
+        return;
+    m_buvidFetching = true;
+
+    refreshBuvid([this](bool) {
+        m_buvidFetching = false;
+        // 无论成功与否都放行：没有 buvid 时部分接口仍可匿名访问，
+        // 不能因为一个风控统计接口拿不到就把首页永远卡在 loading。
+        const auto queue = m_buvidQueue;
+        m_buvidQueue.clear();
+        for (const auto &fn : queue)
+            fn();
     });
 }
 
@@ -214,57 +281,79 @@ void BiliClient::setError(const QString &message)
     emit errorOccurred(message);
 }
 
-void BiliClient::getJson(const QString &url, std::function<void(const QJsonObject &)> onOk)
+void BiliClient::getJson(const QString &url, std::function<void(const QJsonObject &)> onOk,
+                         std::function<void(const QString &)> onFail)
 {
     QNetworkRequest request{QUrl(url)};
     prepare(request);
+    const QString tag = urlForLog(url);
     QNetworkReply *reply = m_nam.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, onOk] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, onOk, onFail, tag] {
         const QByteArray data = reply->readAll();
         const auto netError = reply->error();
         const QString netErrorText = reply->errorString();
+        const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
 
+        auto fail = [&](const QString &message) {
+            qWarning("[api] %s 失败：%s", qPrintable(tag), qPrintable(message));
+            if (onFail)
+                onFail(message);
+            else
+                setError(message);
+        };
+
         if (netError != QNetworkReply::NoError) {
-            setError(QStringLiteral("网络请求失败：%1").arg(netErrorText));
+            fail(QStringLiteral("网络请求失败：%1").arg(netErrorText));
             return;
         }
 
         QJsonParseError parseError{};
         const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
         if (parseError.error != QJsonParseError::NoError) {
-            setError(QStringLiteral("数据解析失败"));
+            // 风控拦截时返回的是 HTML 而不是 JSON，把开头几十字节记下来最有用
+            fail(QStringLiteral("数据解析失败（HTTP %1，响应 %2）")
+                     .arg(http)
+                     .arg(QString::fromUtf8(data.left(80))));
             return;
         }
 
         const QJsonObject obj = doc.object();
         const int code = obj.value(QStringLiteral("code")).toInt(-1);
+        const QString message = obj.value(QStringLiteral("message")).toString();
         if (code != 0 && code != -101) {
-            setError(QStringLiteral("接口返回 %1：%2")
-                         .arg(code)
-                         .arg(obj.value(QStringLiteral("message")).toString()));
+            fail(QStringLiteral("接口返回 %1：%2").arg(code).arg(message));
             return;
         }
+        qInfo("[api] %s OK（code=%d）", qPrintable(tag), code);
         if (onOk)
             onOk(obj);
     });
 }
 
-void BiliClient::getBinary(const QString &url, std::function<void(const QByteArray &)> onOk)
+void BiliClient::getBinary(const QString &url, std::function<void(const QByteArray &)> onOk,
+                           std::function<void(const QString &)> onFail)
 {
     QNetworkRequest request{QUrl(url)};
     prepare(request);
+    const QString tag = urlForLog(url);
     QNetworkReply *reply = m_nam.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, onOk] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, onOk, onFail, tag] {
         const QByteArray data = reply->readAll();
         const auto netError = reply->error();
         const QString text = reply->errorString();
         reply->deleteLater();
 
         if (netError != QNetworkReply::NoError) {
-            setError(QStringLiteral("网络请求失败：%1").arg(text));
+            const QString message = QStringLiteral("网络请求失败：%1").arg(text);
+            qWarning("[api] %s 失败：%s", qPrintable(tag), qPrintable(message));
+            if (onFail)
+                onFail(message);
+            else
+                setError(message);
             return;
         }
+        qInfo("[api] %s OK（%d 字节）", qPrintable(tag), int(data.size()));
         if (onOk)
             onOk(data);
     });
@@ -384,20 +473,33 @@ void BiliClient::refreshHome()
         return;
     m_homeLoading = true;
     emit homeLoadingChanged();
+    m_retriedRisk = false;
+    qInfo("[home] 开始拉取推荐流");
 
-    ensureWbi([this] {
-        QUrlQuery params;
-        params.addQueryItem(QStringLiteral("ps"), QStringLiteral("14"));
-        params.addQueryItem(QStringLiteral("fresh_type"), QStringLiteral("4"));
-        params.addQueryItem(QStringLiteral("feed_version"), QStringLiteral("V8"));
-        params.addQueryItem(QStringLiteral("fresh_idx"), QStringLiteral("1"));
-        params.addQueryItem(QStringLiteral("fresh_idx_1h"), QStringLiteral("1"));
-        params.addQueryItem(QStringLiteral("homepage_ver"), QStringLiteral("1"));
-        params.addQueryItem(QStringLiteral("brush"), QStringLiteral("0"));
-        const QString url = QStringLiteral("%1%2?%3")
-                                .arg(kApiHome, kRcmdPath, WbiSigner::sign(params, m_mixinKey));
+    // 必须先有 buvid，再签名请求：新装设备（尤其手机）第一批请求没有 buvid3 时，
+    // 推荐流会直接返回 -352 空列表，界面表现为「一直转圈 / 没有内容」。
+    ensureBuvid([this] {
+        ensureWbi([this] { requestRecommend(0); });
+    });
+}
 
-        getJson(url, [this](const QJsonObject &doc) {
+void BiliClient::requestRecommend(int attempt)
+{
+    QUrlQuery params;
+    params.addQueryItem(QStringLiteral("ps"), QStringLiteral("14"));
+    params.addQueryItem(QStringLiteral("fresh_type"), QStringLiteral("4"));
+    params.addQueryItem(QStringLiteral("feed_version"), QStringLiteral("V8"));
+    params.addQueryItem(QStringLiteral("fresh_idx"), QStringLiteral("1"));
+    params.addQueryItem(QStringLiteral("fresh_idx_1h"), QStringLiteral("1"));
+    params.addQueryItem(QStringLiteral("homepage_ver"), QStringLiteral("1"));
+    params.addQueryItem(QStringLiteral("brush"), QStringLiteral("0"));
+    params.addQueryItem(QStringLiteral("web_location"), QStringLiteral("1430650"));
+    const QString url = QStringLiteral("%1%2?%3")
+                            .arg(kApiHome, kRcmdPath, WbiSigner::sign(params, m_mixinKey));
+
+    getJson(
+        url,
+        [this](const QJsonObject &doc) {
             const QJsonArray items = doc.value(QStringLiteral("data"))
                                          .toObject()
                                          .value(QStringLiteral("item"))
@@ -410,22 +512,77 @@ void BiliClient::refreshHome()
                     continue;
                 videos.append(videoCardFromRcmd(obj));
             }
-            if (!videos.isEmpty())
-                m_recommend.setItems(videos);
+            if (videos.isEmpty()) {
+                loadFallbackHome(QStringLiteral("推荐流返回空列表"));
+                return;
+            }
+            m_recommend.setItems(videos);
 
             // 首页轮播用推荐流的前几条（榜单接口对游客有风控，这里不依赖它）
             QVariantList banners;
             for (int i = 0; i < videos.size() && i < 6; ++i)
                 banners.append(videos.at(i));
-            if (!banners.isEmpty()) {
+            m_banners = banners;
+            emit bannersChanged();
+
+            qInfo("[home] 推荐流就绪：%d 条", int(videos.size()));
+            finishHome();
+        },
+        [this, attempt](const QString &message) {
+            if (attempt == 0 && !m_retriedRisk) {
+                // 典型是 buvid 过期 / 新设备风控：重取 buvid + 重新签名再试一次
+                m_retriedRisk = true;
+                qWarning("[home] 推荐流失败（%s），重新获取 buvid 后重试", qPrintable(message));
+                m_mixinKey.clear();
+                refreshBuvid([this](bool) {
+                    ensureWbi([this] { requestRecommend(1); });
+                });
+                return;
+            }
+            loadFallbackHome(message);
+        });
+}
+
+// 推荐流彻底失败时的兜底：用「热门」列表把首页填满。
+// 热门接口对游客友好得多，实测新装设备也能拿到内容，总比空首页强。
+void BiliClient::loadFallbackHome(const QString &reason)
+{
+    qWarning("[home] 改用热门兜底：%s", qPrintable(reason));
+    const QString url = QStringLiteral("%1%2?ps=20&pn=1").arg(kApiHome, kPopularPath);
+    getJson(
+        url,
+        [this](const QJsonObject &doc) {
+            const QJsonArray list = doc.value(QStringLiteral("data"))
+                                        .toObject()
+                                        .value(QStringLiteral("list"))
+                                        .toArray();
+            QVariantList videos;
+            videos.reserve(list.size());
+            for (const QJsonValue &value : list)
+                videos.append(videoCardFromArchive(value.toObject()));
+            if (!videos.isEmpty()) {
+                m_recommend.setItems(videos);
+                QVariantList banners;
+                for (int i = 0; i < videos.size() && i < 6; ++i)
+                    banners.append(videos.at(i));
                 m_banners = banners;
                 emit bannersChanged();
+                qInfo("[home] 热门兜底成功：%d 条", int(videos.size()));
             }
-
-            m_homeLoading = false;
-            emit homeLoadingChanged();
+            finishHome();
+        },
+        [this](const QString &message) {
+            setError(QStringLiteral("首页加载失败：%1").arg(message));
+            finishHome();
         });
-    });
+}
+
+void BiliClient::finishHome()
+{
+    if (!m_homeLoading)
+        return;
+    m_homeLoading = false;
+    emit homeLoadingChanged();
 }
 
 void BiliClient::loadRanking(const QString &rid)
@@ -517,34 +674,42 @@ void BiliClient::search(const QString &keyword, int page)
     const QString url = QStringLiteral("%1%2?%3")
                             .arg(kApiHome, kSearchPath, params.toString(QUrl::FullyEncoded));
 
-    getJson(url, [this, page](const QJsonObject &doc) {
-        m_searchLoading = false;
-        emit searchLoadingChanged();
+    getJson(
+        url,
+        [this, page](const QJsonObject &doc) {
+            m_searchLoading = false;
+            emit searchLoadingChanged();
 
-        const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
-        const QJsonArray results = data.value(QStringLiteral("result")).toArray();
-        QVariantList videos;
-        videos.reserve(results.size());
-        for (const QJsonValue &value : results) {
-            const QJsonObject obj = value.toObject();
-            if (obj.value(QStringLiteral("type")).toString() != QLatin1String("video"))
-                continue;
-            videos.append(videoCardFromSearch(obj));
-        }
+            const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+            const QJsonArray results = data.value(QStringLiteral("result")).toArray();
+            QVariantList videos;
+            videos.reserve(results.size());
+            for (const QJsonValue &value : results) {
+                const QJsonObject obj = value.toObject();
+                if (obj.value(QStringLiteral("type")).toString() != QLatin1String("video"))
+                    continue;
+                videos.append(videoCardFromSearch(obj));
+            }
 
-        if (page <= 1)
-            m_searchResults.setItems(videos);
-        else
-            m_searchResults.appendItems(videos);
+            if (page <= 1)
+                m_searchResults.setItems(videos);
+            else
+                m_searchResults.appendItems(videos);
 
-        m_searchPage = page;
-        m_searchTotal = data.value(QStringLiteral("numResults")).toInt();
-        const int numPages = data.value(QStringLiteral("numPages")).toInt();
-        m_searchHasMore = !videos.isEmpty() && numPages > 0 && m_searchPage < numPages;
-        emit searchPageChanged();
-        emit searchHasMoreChanged();
-        emit searchFinished(page);
-    });
+            m_searchPage = page;
+            m_searchTotal = data.value(QStringLiteral("numResults")).toInt();
+            const int numPages = data.value(QStringLiteral("numPages")).toInt();
+            m_searchHasMore = !videos.isEmpty() && numPages > 0 && m_searchPage < numPages;
+            emit searchPageChanged();
+            emit searchHasMoreChanged();
+            emit searchFinished(page);
+        },
+        [this, page](const QString &message) {
+            m_searchLoading = false;
+            emit searchLoadingChanged();
+            emit searchFinished(page);
+            setError(QStringLiteral("搜索失败：%1").arg(message));
+        });
 }
 
 void BiliClient::loadVideo(const QString &bvid)
@@ -618,6 +783,11 @@ void BiliClient::loadVideo(const QString &bvid)
                 videos.append(videoCardFromArchive(value.toObject()));
             m_related.setItems(videos);
         });
+    }, [this](const QString &message) {
+        // 详情拿不到必须把 loading 收掉，否则视频页会永远停在「加载中…」
+        m_videoLoading = false;
+        emit videoLoadingChanged();
+        setError(QStringLiteral("视频信息加载失败：%1").arg(message));
     });
 }
 
@@ -676,7 +846,14 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
         result.insert(QStringLiteral("length"), data.value(QStringLiteral("timelength")).toVariant().toLongLong());
         result.insert(QStringLiteral("size"), first.value(QStringLiteral("size")).toVariant().toLongLong());
         result.insert(QStringLiteral("qualities"), options);
+        qInfo("[play] %s 解析完成 qn=%d size=%lld", qPrintable(bvid), requestQn,
+              static_cast<long long>(first.value(QStringLiteral("size")).toVariant().toLongLong()));
         emit playResolved(result);
+    }, [this, bvid](const QString &message) {
+        m_playLoading = false;
+        emit playLoadingChanged();
+        setError(QStringLiteral("取流失败：%1").arg(message));
+        qWarning("[play] %s 取流失败：%s", qPrintable(bvid), qPrintable(message));
     });
 }
 
@@ -759,4 +936,30 @@ void BiliClient::clearSiteCookies()
     if (!m_cookies)
         return;
     static_cast<PersistentCookieJar *>(m_cookies)->clearSiteCookies();
+}
+
+QVariantList BiliClient::snapshot(const QString &name, int limit) const
+{
+    const VariantListModel *model = nullptr;
+    if (name == QLatin1String("recommend"))
+        model = &m_recommend;
+    else if (name == QLatin1String("ranking"))
+        model = &m_ranking;
+    else if (name == QLatin1String("search"))
+        model = &m_searchResults;
+    else if (name == QLatin1String("related"))
+        model = &m_related;
+    else if (name == QLatin1String("comments"))
+        model = &m_comments;
+    else if (name == QLatin1String("popular"))
+        model = &m_popular;
+    if (!model)
+        return QVariantList();
+
+    const int n = qMin(limit <= 0 ? 50 : limit, model->count());
+    QVariantList out;
+    out.reserve(n);
+    for (int i = 0; i < n; ++i)
+        out.append(model->get(i));
+    return out;
 }

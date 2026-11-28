@@ -22,6 +22,60 @@ AppSettings::AppSettings(QObject *parent)
     loadJsonList(QStringLiteral("data/history"), m_history);
     loadJsonList(QStringLiteral("data/favorites"), m_favorites);
     m_searchHistory = s.value(QStringLiteral("data/searchHistory")).toStringList();
+
+    m_logToFile = s.value(QStringLiteral("log/toFile"), false).toBool();
+    m_apiEnabled = s.value(QStringLiteral("api/enabled"), true).toBool();
+    m_apiPort = s.value(QStringLiteral("api/port"), 23330).toInt();
+    m_apiLan = s.value(QStringLiteral("api/lan"), false).toBool();
+    m_apiToken = s.value(QStringLiteral("api/token")).toString();
+}
+
+void AppSettings::setLogToFile(bool on)
+{
+    if (m_logToFile == on)
+        return;
+    m_logToFile = on;
+    QSettings().setValue(QStringLiteral("log/toFile"), on);
+    emit logToFileChanged();
+}
+
+void AppSettings::setApiEnabled(bool on)
+{
+    if (m_apiEnabled == on)
+        return;
+    m_apiEnabled = on;
+    QSettings().setValue(QStringLiteral("api/enabled"), on);
+    emit apiChanged();
+}
+
+void AppSettings::setApiPort(int port)
+{
+    if (port <= 0 || port > 65535)
+        return;
+    if (m_apiPort == port)
+        return;
+    m_apiPort = port;
+    QSettings().setValue(QStringLiteral("api/port"), port);
+    emit apiChanged();
+}
+
+void AppSettings::setApiLan(bool on)
+{
+    if (m_apiLan == on)
+        return;
+    m_apiLan = on;
+    QSettings().setValue(QStringLiteral("api/lan"), on);
+    emit apiChanged();
+}
+
+void AppSettings::setApiToken(const QString &token)
+{
+    const QString t = token.trimmed();
+    if (m_apiToken == t)
+        return;
+    m_apiToken = t;
+    QSettings().setValue(QStringLiteral("api/token"), t);
+    emit apiChanged();
 }
 
 void AppSettings::pushSearchHistory(const QString &keyword)

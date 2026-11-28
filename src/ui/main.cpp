@@ -6,14 +6,19 @@
 #include <QCommandLineParser>
 #include <QImage>
 #include <QTimer>
+#include <QSysInfo>
+#include <QDebug>
 
 #include "core/accountmanager.h"
 #include "core/appsettings.h"
 #include "core/biliclient.h"
 #include "core/downloadmanager.h"
 #include "core/imageprovider.h"
+#include "core/logger.h"
 #include "core/mediaproxy.h"
+#include "core/openapiserver.h"
 #include "core/platformadapter.h"
+#include "core/rsa.h"
 #include "core/theme.h"
 #include "core/version.h"
 
@@ -24,6 +29,16 @@ int main(int argc, char *argv[])
     QCoreApplication::setOrganizationDomain(QStringLiteral("furui.local"));
     QCoreApplication::setApplicationName(QStringLiteral("FuruiBilibili"));
     QGuiApplication::setApplicationDisplayName(QString::fromUtf8(FURUI_APP_NAME));
+
+    // 日志处理器最先装上：之后所有对象的构造日志才留得住
+    Logger::install();
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("==== %1 %2 启动（%3 / Qt %4）====")
+                      .arg(QString::fromUtf8(FURUI_APP_NAME),
+                           QString::fromUtf8(FURUI_APP_VERSION),
+                           QSysInfo::prettyProductName(), QString::fromLatin1(qVersion())));
+    if (!rsa::selfTest())
+        Logger::write(QStringLiteral("W"), QStringLiteral("RSA 自检未通过，密码登录可能不可用"));
 
     // 开发调试：定尺寸 / 指定页面截图（也是自动化视觉回归的入口）
     QCommandLineParser parser;
@@ -44,8 +59,22 @@ int main(int argc, char *argv[])
                                       QStringLiteral("bvid"));
     QCommandLineOption delayOption(QStringLiteral("delay"), QStringLiteral("截图前等待毫秒"),
                                    QStringLiteral("ms"), QStringLiteral("4000"));
+    // 排障 / 自动化：日志落盘、开放 API 端口、把返回按钮点一遍
+    QCommandLineOption logOption(QStringLiteral("log"), QStringLiteral("开启日志文件"));
+    QCommandLineOption apiPortOption(QStringLiteral("api-port"),
+                                     QStringLiteral("开放 API 端口（0 = 不启动）"),
+                                     QStringLiteral("port"), QStringLiteral("23330"));
+    QCommandLineOption apiLanOption(QStringLiteral("api-lan"), QStringLiteral("开放 API 监听局域网"));
+    QCommandLineOption apiTokenOption(QStringLiteral("api-token"),
+                                      QStringLiteral("开放 API 访问令牌"), QStringLiteral("token"));
+    QCommandLineOption pwdOption(QStringLiteral("password"),
+                                 QStringLiteral("命令行密码登录（user:pass，仅排障用）"),
+                                 QStringLiteral("user:pass"));
+    QCommandLineOption resetOption(QStringLiteral("reset-cookies"),
+                                   QStringLiteral("清空站点 Cookie（模拟全新安装，排障用）"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
-                       loginOption, maxOption, downloadOption, delayOption});
+                       loginOption, maxOption, downloadOption, delayOption, logOption,
+                       apiPortOption, apiLanOption, apiTokenOption, pwdOption, resetOption});
     parser.process(app);
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -56,17 +85,45 @@ int main(int argc, char *argv[])
     AccountManager account(&client);
     DownloadManager download(&client);
 
+    Logger::instance()->setFileEnabled(settings.logToFile() || parser.isSet(logOption));
+    QObject::connect(&settings, &AppSettings::logToFileChanged, Logger::instance(),
+                     [&settings] { Logger::instance()->setFileEnabled(settings.logToFile()); });
+
+    if (parser.isSet(resetOption)) {
+        // 清掉场地 Cookie 后 BiliClient 会重新播撒 buvid，等价于一次全新安装
+        Logger::write(QStringLiteral("I"), QStringLiteral("--reset-cookies：清空站点 Cookie"));
+        QTimer::singleShot(0, &client, [&client] { client.clearSiteCookies(); });
+    }
+
     Theme::setInitialScale(settings.carMode() ? 1.15 : 1.0);
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("bili"), new ThumbProvider());
     engine.addImageProvider(QStringLiteral("qr"), new QrProvider());
 
+    // 开放 API：默认只监听本机，端口 / 局域网开关跟随设置
+    OpenApiServer *api = OpenApiServer::instance();
+    api->init(&client, &account, &settings, &download);
+    if (parser.isSet(apiTokenOption))
+        settings.setApiToken(parser.value(apiTokenOption));
+    if (parser.isSet(apiLanOption))
+        settings.setApiLan(true);
+    const int cliPort = parser.value(apiPortOption).toInt();
+    if (parser.isSet(apiPortOption))
+        settings.setApiPort(cliPort);
+    if (parser.isSet(apiPortOption) && cliPort == 0)
+        settings.setApiEnabled(false);
+    QObject::connect(&settings, &AppSettings::apiChanged, api, &OpenApiServer::applyConfig);
+
     QQmlContext *context = engine.rootContext();
     context->setContextProperty(QStringLiteral("Bili"), &client);
     context->setContextProperty(QStringLiteral("Settings"), &settings);
     context->setContextProperty(QStringLiteral("Account"), &account);
     context->setContextProperty(QStringLiteral("Download"), &download);
+    context->setContextProperty(QStringLiteral("Api"), api);
+    context->setContextProperty(QStringLiteral("Log"), Logger::instance());
+    context->setContextProperty(QStringLiteral("AppVersion"),
+                                QString::fromUtf8(FURUI_APP_VERSION));
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
@@ -91,6 +148,26 @@ int main(int argc, char *argv[])
     auto *root = engine.rootObjects().value(0);
     if (!root)
         return -1;
+
+    api->setUiRoot(root);
+    api->applyConfig();
+
+    if (parser.isSet(pwdOption)) {
+        const QStringList cred = parser.value(pwdOption).split(QLatin1Char(':'), Qt::KeepEmptyParts);
+        if (cred.size() == 2) {
+            QObject::connect(&account, &AccountManager::loginSucceeded, &app, [] {
+                Logger::write(QStringLiteral("I"), QStringLiteral("命令行密码登录成功"));
+            });
+            QObject::connect(&account, &AccountManager::loginErrorChanged, &account, [&account] {
+                if (!account.loginError().isEmpty())
+                    Logger::write(QStringLiteral("W"),
+                                  QStringLiteral("命令行密码登录失败：") + account.loginError());
+            });
+            QTimer::singleShot(1500, &account, [&account, cred] {
+                account.loginWithPassword(cred.at(0), cred.at(1));
+            });
+        }
+    }
 
     if (parser.isSet(maxOption))
         root->setProperty("visibility", QWindow::Maximized);

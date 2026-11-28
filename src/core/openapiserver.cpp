@@ -1,0 +1,682 @@
+#include "openapiserver.h"
+
+#include "accountmanager.h"
+#include "appsettings.h"
+#include "biliclient.h"
+#include "downloadmanager.h"
+#include "logger.h"
+#include "version.h"
+
+#include <QDateTime>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkInterface>
+#include <QSet>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QUrl>
+#include <QUrlQuery>
+#include <QVariant>
+#include <QVector>
+#include <QMetaObject>
+#include <algorithm>
+#include <QDebug>
+
+namespace {
+
+QByteArray headerValue(const QByteArray &request, const QByteArray &name)
+{
+    const QList<QByteArray> lines = request.split('\n');
+    for (const QByteArray &raw : lines) {
+        const QByteArray line = raw.trimmed();
+        const int colon = line.indexOf(':');
+        if (colon <= 0)
+            continue;
+        if (line.left(colon).trimmed().toLower() == name.toLower())
+            return line.mid(colon + 1).trimmed();
+    }
+    return QByteArray();
+}
+
+bool isLoopbackOrigin(const QByteArray &value)
+{
+    if (value.isEmpty() || value == "null")
+        return true;
+    const QString host = QUrl(QString::fromUtf8(value)).host();
+    if (host.isEmpty())
+        return false;
+    if (host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
+        return true;
+    const QHostAddress addr(host);
+    return !addr.isNull() && (addr == QHostAddress(QHostAddress::LocalHost)
+                              || addr == QHostAddress(QHostAddress::LocalHostIPv6));
+}
+
+QString hostHeaderOf(const QByteArray &request)
+{
+    return QString::fromUtf8(headerValue(request, "Host")).trimmed();
+}
+
+bool sameHostAsRequest(const QByteArray &urlLike, const QByteArray &request)
+{
+    if (urlLike.isEmpty())
+        return false;
+    const QUrl u(QString::fromUtf8(urlLike));
+    if (!u.isValid() || u.host().isEmpty())
+        return false;
+    QString want = u.host();
+    const int port = u.port(-1);
+    if (port > 0)
+        want += QLatin1Char(':') + QString::number(port);
+    const QString host = hostHeaderOf(request);
+    return !host.isEmpty() && want.compare(host, Qt::CaseInsensitive) == 0;
+}
+
+bool trustedOrigin(const QByteArray &value, const QByteArray &request)
+{
+    if (value.isEmpty())
+        return true;
+    if (value == "null")
+        return true;
+    if (isLoopbackOrigin(value))
+        return true;
+    return sameHostAsRequest(value, request);
+}
+
+bool untrustedBrowserRequest(const QByteArray &request)
+{
+    const QByteArray origin = headerValue(request, "Origin");
+    const QByteArray referer = headerValue(request, "Referer");
+    if (origin.isEmpty() && referer.isEmpty())
+        return false;
+    if (!origin.isEmpty() && !trustedOrigin(origin, request))
+        return true;
+    if (!referer.isEmpty() && !trustedOrigin(referer, request))
+        return true;
+    return false;
+}
+
+bool isControlPath(const QString &path)
+{
+    static const QSet<QString> controls {
+        QStringLiteral("/refresh"),   QStringLiteral("/open-video"),
+        QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
+        QStringLiteral("/select-tab"), QStringLiteral("/download"),
+        QStringLiteral("/search")
+    };
+    return controls.contains(path);
+}
+
+bool isLoopbackPeer(QTcpSocket *socket)
+{
+    return socket && socket->peerAddress().isLoopback();
+}
+
+} // namespace
+
+OpenApiServer *OpenApiServer::instance()
+{
+    static OpenApiServer *s = new OpenApiServer();
+    return s;
+}
+
+OpenApiServer::OpenApiServer(QObject *parent)
+    : QObject(parent)
+{
+}
+
+void OpenApiServer::init(BiliClient *client, AccountManager *account, AppSettings *settings,
+                         DownloadManager *download)
+{
+    m_client = client;
+    m_account = account;
+    m_settings = settings;
+    m_download = download;
+}
+
+bool OpenApiServer::running() const
+{
+    return m_server && m_server->isListening();
+}
+
+QString OpenApiServer::localAddress() const
+{
+    if (!running())
+        return QString();
+    return QStringLiteral("http://127.0.0.1:%1").arg(m_port);
+}
+
+QString OpenApiServer::address() const
+{
+    if (!running())
+        return QString();
+    if (!m_lan)
+        return localAddress();
+
+    // 与福瑞音乐一致：枚举网卡时按「像不像真实局域网」打分，避开 VMware / WSL /
+    // Docker 之类的虚拟网卡（它们的 192.168.x.1 在局域网里根本连不上）。
+    struct Candidate {
+        QString ip;
+        int score;
+    };
+    QVector<Candidate> candidates;
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &ni : ifaces) {
+        const auto flags = ni.flags();
+        if (!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::IsRunning))
+            continue;
+        if (flags & QNetworkInterface::IsLoopBack)
+            continue;
+        const QString name = ni.name().toLower();
+        const QString human = ni.humanReadableName().toLower();
+        static const char *kVirtualHints[] = {
+            "vethernet", "vmware", "virtualbox", "hyper-v", "docker", "wsl",
+            "br-",       "veth",   "virbr",      "tap",      "tun",    "tailscale",
+            "zerotier",  "npcap"
+        };
+        bool virtualIf = false;
+        for (const char *hint : kVirtualHints) {
+            const QString h = QLatin1String(hint);
+            if (name.contains(h) || human.contains(h)) {
+                virtualIf = true;
+                break;
+            }
+        }
+        for (const QNetworkAddressEntry &entry : ni.addressEntries()) {
+            const QHostAddress addr = entry.ip();
+            if (addr.protocol() != QAbstractSocket::IPv4Protocol || addr.isLoopback())
+                continue;
+            const QString ip = addr.toString();
+            if (ip.startsWith(QLatin1String("169.254.")))
+                continue;
+            int score = 10;
+            if (ip.startsWith(QLatin1String("192.168.")))
+                score = 40;
+            else if (ip.startsWith(QLatin1String("10.")))
+                score = 30;
+            else if (ip.startsWith(QLatin1String("172.")))
+                score = 20;
+            if (virtualIf)
+                score -= 25;
+            if (name.startsWith(QLatin1String("wlan")) || name.startsWith(QLatin1String("wlp"))
+                || name.startsWith(QLatin1String("wl")) || name.startsWith(QLatin1String("eth"))
+                || name.startsWith(QLatin1String("en")))
+                score += 15;
+            candidates.append({ip, score});
+        }
+    }
+    if (candidates.isEmpty())
+        return localAddress();
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
+    return QStringLiteral("http://%1:%2").arg(candidates.first().ip).arg(m_port);
+}
+
+void OpenApiServer::start(int port, bool lan)
+{
+    if (port <= 0)
+        port = 23330;
+    const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
+    if (lan && token.isEmpty()) {
+        const QString message = QStringLiteral("局域网模式需要先设置访问令牌，已取消启动");
+        qWarning("[api] %s", qPrintable(message));
+        emit logMessage(message);
+        if (running() && m_lan)
+            stop();
+        return;
+    }
+    if (running() && m_port == port && m_lan == lan)
+        return;
+    stop();
+
+    if (!m_server) {
+        m_server = new QTcpServer(this);
+        connect(m_server, &QTcpServer::newConnection, this, &OpenApiServer::onNewConnection);
+    }
+    m_port = port;
+    m_lan = lan;
+    const QHostAddress addr = lan ? QHostAddress::Any : QHostAddress::LocalHost;
+    if (!m_server->listen(addr, quint16(port))) {
+        const QString message = QStringLiteral("开放 API 启动失败：%1").arg(m_server->errorString());
+        qWarning("[api] %s", qPrintable(message));
+        emit logMessage(message);
+        return;
+    }
+    qInfo("[api] 已启动：%s（%s）", qPrintable(address()),
+          lan ? "局域网可访问" : "仅本机");
+    emit stateChanged();
+}
+
+void OpenApiServer::stop()
+{
+    if (m_server && m_server->isListening())
+        m_server->close();
+    for (QTcpSocket *socket : m_buffers.keys()) {
+        socket->disconnectFromHost();
+        socket->deleteLater();
+    }
+    m_buffers.clear();
+    m_origins.clear();
+    emit stateChanged();
+}
+
+void OpenApiServer::applyConfig()
+{
+    if (!m_settings)
+        return;
+    const bool enabled = m_settings->apiEnabled();
+    const int port = m_settings->apiPort();
+    const bool lan = m_settings->apiLan();
+    if (!enabled) {
+        if (running())
+            qInfo("[api] 已按设置关闭");
+        stop();
+        return;
+    }
+    if (running() && m_port == port && m_lan == lan)
+        return;
+    start(port, lan);
+}
+
+void OpenApiServer::onNewConnection()
+{
+    if (!m_server)
+        return;
+    while (m_server->hasPendingConnections()) {
+        QTcpSocket *socket = m_server->nextPendingConnection();
+        m_buffers.insert(socket, QByteArray());
+        connect(socket, &QTcpSocket::readyRead, this, &OpenApiServer::onReadyRead);
+        connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
+            m_buffers.remove(socket);
+            m_origins.remove(socket);
+            socket->deleteLater();
+        });
+    }
+}
+
+void OpenApiServer::onReadyRead()
+{
+    QTcpSocket *socket = qobject_cast<QTcpSocket *>(sender());
+    if (!socket)
+        return;
+    m_buffers[socket].append(socket->readAll());
+    const QByteArray &buf = m_buffers[socket];
+    const int end = buf.indexOf("\r\n\r\n");
+    if (end < 0) {
+        if (buf.size() > 65536)
+            socket->disconnectFromHost();
+        return;
+    }
+    const QByteArray request = buf.left(end + 4);
+    m_buffers[socket].clear();
+    m_origins.insert(socket, headerValue(request, "Origin"));
+    handleRequest(socket, request);
+}
+
+void OpenApiServer::respond(QTcpSocket *socket, int code, const QString &contentType,
+                            const QByteArray &body, const QByteArray &extraHeaders)
+{
+    if (!socket || socket->state() != QAbstractSocket::ConnectedState)
+        return;
+    QByteArray reason = "OK";
+    switch (code) {
+    case 200: reason = "OK"; break;
+    case 204: reason = "No Content"; break;
+    case 400: reason = "Bad Request"; break;
+    case 401: reason = "Unauthorized"; break;
+    case 403: reason = "Forbidden"; break;
+    case 404: reason = "Not Found"; break;
+    case 405: reason = "Method Not Allowed"; break;
+    default:  reason = "Error"; break;
+    }
+    QByteArray header;
+    header += "HTTP/1.1 " + QByteArray::number(code) + " " + reason + "\r\n";
+    header += "Content-Type: " + contentType.toUtf8() + "\r\n";
+    header += "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
+    if (!extraHeaders.isEmpty()) {
+        header += extraHeaders;
+        if (!extraHeaders.endsWith("\r\n"))
+            header += "\r\n";
+    }
+    const QByteArray origin = m_origins.value(socket);
+    if (!origin.isEmpty() && isLoopbackOrigin(origin))
+        header += "Access-Control-Allow-Origin: " + origin + "\r\n";
+    header += "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
+    header += "Cache-Control: no-cache\r\n";
+    header += "Connection: close\r\n\r\n";
+    socket->write(header);
+    socket->write(body);
+    socket->flush();
+    socket->disconnectFromHost();
+}
+
+QByteArray OpenApiServer::statusJson() const
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("app"), QString::fromUtf8(FURUI_APP_NAME));
+    o.insert(QStringLiteral("version"), QString::fromUtf8(FURUI_APP_VERSION));
+    o.insert(QStringLiteral("time"), QDateTime::currentDateTime().toString(Qt::ISODate));
+    o.insert(QStringLiteral("openApi"), running());
+    o.insert(QStringLiteral("address"), address());
+    o.insert(QStringLiteral("port"), m_port);
+    o.insert(QStringLiteral("lan"), m_lan);
+
+    if (m_account) {
+        o.insert(QStringLiteral("loggedIn"), m_account->loggedIn());
+        o.insert(QStringLiteral("userName"), m_account->userName());
+        o.insert(QStringLiteral("mid"), m_account->userMid());
+        o.insert(QStringLiteral("level"), m_account->level());
+        o.insert(QStringLiteral("vip"), m_account->vip());
+    }
+    if (m_client) {
+        o.insert(QStringLiteral("recommendCount"), m_client->recommend()->count());
+        o.insert(QStringLiteral("rankingCount"), m_client->ranking()->count());
+        o.insert(QStringLiteral("searchCount"), m_client->searchResults()->count());
+        o.insert(QStringLiteral("homeLoading"), m_client->homeLoading());
+    }
+    if (m_download) {
+        o.insert(QStringLiteral("downloadActive"), m_download->activeCount());
+        o.insert(QStringLiteral("downloadWaiting"), m_download->waitingCount());
+        o.insert(QStringLiteral("downloadDone"), m_download->doneCount());
+        o.insert(QStringLiteral("saveDir"), m_download->saveDir());
+    }
+    if (m_settings) {
+        o.insert(QStringLiteral("carMode"), m_settings->carMode());
+        o.insert(QStringLiteral("quality"), m_settings->qualityName());
+        o.insert(QStringLiteral("historyCount"), m_settings->history().size());
+        o.insert(QStringLiteral("favoriteCount"), m_settings->favorites().size());
+        o.insert(QStringLiteral("logToFile"), m_settings->logToFile());
+    }
+    o.insert(QStringLiteral("logFilePath"), Logger::instance()->filePath());
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
+}
+
+QByteArray OpenApiServer::helpJson() const
+{
+    QJsonObject h;
+    h.insert(QStringLiteral("app"), QString::fromUtf8(FURUI_APP_NAME));
+    h.insert(QStringLiteral("version"), QString::fromUtf8(FURUI_APP_VERSION));
+    h.insert(QStringLiteral("auth"),
+             QStringLiteral("局域网模式需带 X-Furui-Token 头或 ?token=；本机访问无需令牌"));
+    h.insert(QStringLiteral("endpoints"), QJsonArray::fromStringList({
+        QStringLiteral("/status"),
+        QStringLiteral("/help"),
+        QStringLiteral("/logs?lines=<n>&download=1"),
+        QStringLiteral("/history"), QStringLiteral("/favorites"),
+        QStringLiteral("/downloads"),
+        QStringLiteral("/recommend?limit=<n>"), QStringLiteral("/ranking?limit=<n>"),
+        QStringLiteral("/search-results?limit=<n>"), QStringLiteral("/related?limit=<n>"),
+        QStringLiteral("/comments?limit=<n>"),
+        QStringLiteral("/refresh"),
+        QStringLiteral("/search?keyword=<text>"),
+        QStringLiteral("/open-video?bvid=<BV>"),
+        QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
+        QStringLiteral("/select-tab?index=<0-4>"),
+        QStringLiteral("/download?bvid=<BV>&qn=<qn>"),
+        QStringLiteral("/")
+    }));
+    return QJsonDocument(h).toJson(QJsonDocument::Compact);
+}
+
+QByteArray OpenApiServer::listJson(const QString &path, int limit) const
+{
+    QJsonArray arr;
+    const int cap = qBound(1, limit, 100);
+    if (path == QLatin1String("/history") && m_settings) {
+        const QVariantList list = m_settings->history();
+        for (int i = 0; i < list.size() && i < cap; ++i)
+            arr.append(QJsonObject::fromVariantMap(list.at(i).toMap()));
+    } else if (path == QLatin1String("/favorites") && m_settings) {
+        const QVariantList list = m_settings->favorites();
+        for (int i = 0; i < list.size() && i < cap; ++i)
+            arr.append(QJsonObject::fromVariantMap(list.at(i).toMap()));
+    } else if (m_client) {
+        const QString name = path.mid(1);
+        const QVariantList items = m_client->snapshot(name, cap);
+        for (const QVariant &v : items)
+            arr.append(QJsonObject::fromVariantMap(v.toMap()));
+    }
+    return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+}
+
+QByteArray OpenApiServer::downloadsJson() const
+{
+    QJsonArray arr;
+    if (m_download) {
+        VariantListModel *model = m_download->tasks();
+        for (int i = 0; i < model->count(); ++i)
+            arr.append(QJsonObject::fromVariantMap(model->get(i)));
+    }
+    return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+}
+
+void OpenApiServer::invokeUi(const char *method, const QVariant &arg)
+{
+    if (!m_uiRoot) {
+        qWarning("[api] 界面尚未就绪，忽略 %s", method);
+        return;
+    }
+    if (arg.isValid())
+        QMetaObject::invokeMethod(m_uiRoot, method, Q_ARG(QVariant, arg));
+    else
+        QMetaObject::invokeMethod(m_uiRoot, method);
+}
+
+QByteArray OpenApiServer::consoleHtml() const
+{
+    const QByteArray logs = Logger::instance()->recentText(60).toHtmlEscaped().toUtf8();
+    const QJsonObject status = QJsonDocument::fromJson(statusJson()).object();
+    QString rows;
+    for (auto it = status.constBegin(); it != status.constEnd(); ++it)
+        rows += QStringLiteral("<tr><th>%1</th><td>%2</td></tr>")
+                    .arg(it.key().toHtmlEscaped(),
+                         it.value().toVariant().toString().toHtmlEscaped());
+
+    QString html = QStringLiteral(R"HTML(<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>福瑞哔哩哔哩 · 开放 API</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;padding:24px;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+background:#f7f8fa;color:#18191c}
+h1{font-size:20px;margin:0 0 4px}
+h2{font-size:15px;margin:26px 0 8px;color:#00aeec}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:4px 8px;font-size:13px;border-bottom:1px solid #f1f2f4}
+th{color:#61666d;font-weight:500;width:40%}
+pre{background:#0f1115;color:#e6e7ea;border-radius:12px;padding:14px;overflow:auto;
+font:12px/1.5 ui-monospace,Consolas,monospace;max-height:340px}
+code{background:#eef1f5;border-radius:4px;padding:1px 5px}
+ul{padding-left:20px;margin:6px 0}
+a{color:#00aeec}
+</style></head><body>
+<h1>福瑞哔哩哔哩 · 开放 API</h1>
+<div style="color:#61666d">本机 HTTP/JSON 服务。脚本用 <code>curl %ADDR%/status</code> 即可接入。</div>
+<h2>状态</h2><div class="card"><table>%ROWS%</table></div>
+<h2>接口</h2><div class="card"><ul>
+<li><code>/status</code> 运行状态、账号、下载统计</li>
+<li><code>/logs?lines=200&amp;download=1</code> 最近日志（download=1 直接存文件）</li>
+<li><code>/history</code> / <code>/favorites</code> 本地历史与收藏</li>
+<li><code>/recommend</code> / <code>/ranking</code> / <code>/search-results</code> / <code>/related</code> / <code>/comments</code> 当前列表（?limit=）</li>
+<li><code>/downloads</code> 下载任务</li>
+<li><code>/refresh</code> 刷新首页推荐</li>
+<li><code>/search?keyword=</code> 触发搜索</li>
+<li><code>/open-video?bvid=BV...</code> 打开视频页</li>
+<li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-4</code></li>
+<li><code>/download?bvid=BV...</code> 加入下载</li>
+</ul></div>
+<h2>最近日志</h2><pre>%LOGS%</pre>
+<div style="color:#9499a0;margin-top:18px;font-size:12px">页面每 15 秒自动刷新</div>
+</body></html>)HTML");
+    html.replace(QStringLiteral("%ADDR%"), address());
+    html.replace(QStringLiteral("%ROWS%"), rows);
+    html.replace(QStringLiteral("%LOGS%"), QString::fromUtf8(logs));
+    return html.toUtf8();
+}
+
+void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
+{
+    const QString firstLine = QString::fromUtf8(request.left(request.indexOf('\r')));
+    const QStringList parts = firstLine.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (parts.size() < 2) {
+        respond(socket, 400, QStringLiteral("text/plain"), "Bad Request");
+        return;
+    }
+    const QString method = parts.at(0);
+    const QUrl url(parts.at(1));
+    const QString path = QStringLiteral("/") + url.path().section(QLatin1Char('/'), -1);
+    const QUrlQuery query(url);
+
+    if (method == QLatin1String("OPTIONS")) {
+        respond(socket, 200, QStringLiteral("text/plain"), "OK");
+        return;
+    }
+
+    // 访问令牌：设了令牌或跑在局域网模式时，非本机来源必须带正确 token
+    const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
+    if (!token.isEmpty() || m_lan) {
+        if (!isLoopbackPeer(socket)) {
+            const QByteArray supplied = headerValue(request, "X-Furui-Token");
+            const QString suppliedStr = supplied.isEmpty()
+                                            ? query.queryItemValue(QStringLiteral("token"))
+                                            : QString::fromUtf8(supplied);
+            if (token.isEmpty() || suppliedStr != token) {
+                respond(socket, 401, QStringLiteral("application/json; charset=utf-8"),
+                        "{\"error\":\"unauthorized\"}");
+                return;
+            }
+        }
+    }
+    if (isControlPath(path) && untrustedBrowserRequest(request)) {
+        respond(socket, 403, QStringLiteral("application/json; charset=utf-8"),
+                "{\"error\":\"cross-origin control rejected\"}");
+        return;
+    }
+
+    if (path == QLatin1String("/") || path == QLatin1String("/index.html")) {
+        respond(socket, 200, QStringLiteral("text/html; charset=utf-8"), consoleHtml());
+        return;
+    }
+    if (path == QLatin1String("/favicon.ico")) {
+        respond(socket, 204, QStringLiteral("text/plain"), QByteArray());
+        return;
+    }
+    if (path == QLatin1String("/status")) {
+        respond(socket, 200, QStringLiteral("application/json; charset=utf-8"), statusJson());
+        return;
+    }
+    if (path == QLatin1String("/help")) {
+        respond(socket, 200, QStringLiteral("application/json; charset=utf-8"), helpJson());
+        return;
+    }
+    if (path == QLatin1String("/logs")) {
+        int lines = query.queryItemValue(QStringLiteral("lines")).toInt();
+        if (lines <= 0)
+            lines = 300;
+        lines = qBound(20, lines, 2000);
+        QByteArray body = Logger::instance()->recentText(lines).toUtf8();
+        if (body.isEmpty())
+            body = QStringLiteral("（暂无日志）").toUtf8();
+        const bool download =
+            query.queryItemValue(QStringLiteral("download")) == QLatin1String("1");
+        respond(socket, 200, QStringLiteral("text/plain; charset=utf-8"), body,
+                download ? QByteArray("Content-Disposition: attachment; filename=\"furui-logs.txt\"\r\n")
+                         : QByteArray());
+        return;
+    }
+    if (path == QLatin1String("/history") || path == QLatin1String("/favorites")
+        || path == QLatin1String("/recommend") || path == QLatin1String("/ranking")
+        || path == QLatin1String("/search-results") || path == QLatin1String("/related")
+        || path == QLatin1String("/comments") || path == QLatin1String("/popular")) {
+        // snapshot 的名字与路径不同名（search-results → search）
+        if (path == QLatin1String("/search-results")) {
+            QJsonArray arr;
+            int limit = query.queryItemValue(QStringLiteral("limit")).toInt();
+            if (limit <= 0)
+                limit = 60;
+            if (m_client) {
+                for (const QVariant &v : m_client->snapshot(QStringLiteral("search"), limit))
+                    arr.append(QJsonObject::fromVariantMap(v.toMap()));
+            }
+            respond(socket, 200, QStringLiteral("application/json; charset=utf-8"),
+                    QJsonDocument(arr).toJson(QJsonDocument::Compact));
+            return;
+        }
+        int limit = query.queryItemValue(QStringLiteral("limit")).toInt();
+        if (limit <= 0)
+            limit = 60;
+        respond(socket, 200, QStringLiteral("application/json; charset=utf-8"),
+                listJson(path, limit));
+        return;
+    }
+    if (path == QLatin1String("/downloads")) {
+        respond(socket, 200, QStringLiteral("application/json; charset=utf-8"), downloadsJson());
+        return;
+    }
+
+    QString result;
+    if (path == QLatin1String("/refresh")) {
+        if (m_client)
+            m_client->refreshHome();
+        result = QStringLiteral("refreshing");
+    } else if (path == QLatin1String("/search")) {
+        const QString keyword =
+            query.queryItemValue(QStringLiteral("keyword"), QUrl::FullyDecoded).trimmed();
+        if (keyword.isEmpty()) {
+            respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"missing keyword\"}");
+            return;
+        }
+        if (m_client)
+            m_client->search(keyword, 1);
+        result = QStringLiteral("search started");
+    } else if (path == QLatin1String("/open-video")) {
+        const QString bvid = query.queryItemValue(QStringLiteral("bvid")).trimmed();
+        if (bvid.isEmpty()) {
+            respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"missing bvid\"}");
+            return;
+        }
+        invokeUi("openVideo", bvid);
+        result = QStringLiteral("opening ") + bvid;
+    } else if (path == QLatin1String("/open-settings")) {
+        invokeUi("openSettings");
+        result = QStringLiteral("opening settings");
+    } else if (path == QLatin1String("/open-login")) {
+        invokeUi("openLogin");
+        result = QStringLiteral("opening login");
+    } else if (path == QLatin1String("/select-tab")) {
+        const int index = query.queryItemValue(QStringLiteral("index")).toInt();
+        if (index < 0 || index > 4) {
+            respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"index out of range\"}");
+            return;
+        }
+        invokeUi("selectTab", index);
+        result = QStringLiteral("tab ") + QString::number(index);
+    } else if (path == QLatin1String("/download")) {
+        const QString bvid = query.queryItemValue(QStringLiteral("bvid")).trimmed();
+        if (bvid.isEmpty() || !m_download) {
+            respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"missing bvid\"}");
+            return;
+        }
+        const int qn = query.queryItemValue(QStringLiteral("qn")).toInt();
+        m_download->enqueueBvid(bvid, qn);
+        result = QStringLiteral("queued ") + bvid;
+    } else {
+        respond(socket, 404, QStringLiteral("application/json; charset=utf-8"),
+                "{\"error\":\"unknown endpoint, see /help\"}");
+        return;
+    }
+
+    qInfo("[api] %s → %s", qPrintable(path), qPrintable(result));
+    QJsonObject o;
+    o.insert(QStringLiteral("result"), result);
+    respond(socket, 200, QStringLiteral("application/json; charset=utf-8"),
+            QJsonDocument(o).toJson(QJsonDocument::Compact));
+}

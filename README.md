@@ -7,8 +7,9 @@
 ## 项目定位
 
 - **界面全是 QML**，不用 WebView 做 UI；桌面窗口无边框、标题栏与八向缩放热区自绘。
-- **不做假装支持**：接口失败就把服务端返回的原因显示出来，不静默吞掉；登录只做官方 Web 端同款扫码，不碰密码。
+- **不做假装支持**：接口失败就把服务端返回的原因显示出来，不静默吞掉；登录支持官方 Web 端同款扫码，另外提供账号密码登录（RSA 加密后提交，密码不落盘）。
 - **一份代码三种形态**：`ApplicationWindow` 按 `width/height` 与比例判定布局，车机横屏、车机竖屏、分屏（横屏一半）都是同一套 QML 的自然结果，不是三份界面。
+- **能排障**：运行日志（内存环形缓冲 + 可选落盘）与开放 API（本机 HTTP/JSON）都是内建能力，不是事后补的调试开关。
 
 ## 已实现能力
 
@@ -21,6 +22,10 @@
 | 弹幕 | `v1/dm/list.so`（deflate 压缩的 XML），三档 lane 滚动渲染，可调不透明度与字号 |
 | 评论 / 相关推荐 | `v2/reply`（含楼中楼结构）、`archive/related` |
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |
+| 账号密码登录 | 与官网同一套流程：`passport-login/web/key` 取 RSA 公钥 → 本机 `PKCS#1 v1.5` 加密「密码 + hash」→ `passport-login/web/login`。RSA 是自带的 base-2^16 大整数实现（`core/rsa.h`），不依赖 OpenSSL；密码不落盘，`-105`（服务端要求验证码）会明确提示改用扫码 |
+| 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui-YYYYMMDD.log`（8 MB 轮转）；Android 同步输出到 logcat |
+| 开放 API | 本机 HTTP/JSON 服务（默认 `127.0.0.1:23330`）：`/status` `/logs` `/history` `/favorites` `/downloads` `/recommend` 等读接口，`/refresh` `/search` `/open-video` `/download` 等控制接口，自带网页控制台；局域网模式强制令牌鉴权 |
+| 风控兜底 | 请求前先播撒 `buvid3/buvid4`（`finger/spi`），推荐流失败先重取 buvid 重试一次，仍失败自动退到「热门」——新装设备不会再出现「首页空着一直转圈」 |
 | 本地库 | 观看历史、收藏、搜索历史，全部存 `QSettings`，不需要账号 |
 | 视频下载 | `playurl?fnval=1` 单文件 MP4 直链下载：任务队列 + 并发上限、`.part` + `Range` 断点续传、暂停/继续/重试/移除、`durl` 多段顺次追加、任务列表持久化；视频页可下当前分P，首页/搜索的卡片只给 BV 号时先拉 `view` 补 cid 与标题 |
 | 车机适配 | 横屏（1920×720）/ 竖屏（720×1920）/ 分屏（960×720）三形态断点；侧栏导航 ↔ 底部标签栏自动切换；字号可「车机模式」整体放大 |
@@ -82,9 +87,12 @@ src\scripts\build_android.bat        # Windows 主机
     ├── core/                          # C++ 后端
     │   ├── version.h                  # 版本号唯一事实来源
     │   ├── theme.{h,cpp}              # 设计令牌（颜色/圆角/间距/px 缩放）
+    │   ├── logger.{h,cpp}             # 运行日志：环形缓冲 + 可选落盘 + logcat
+    │   ├── openapiserver.{h,cpp}      # 开放 API：本机 HTTP/JSON + 网页控制台
+    │   ├── rsa.h                      # 自带 RSA(PKCS#1 v1.5)，密码登录用
     │   ├── platformadapter.{h,cpp}    # 平台适配：无边框/标题栏风格/拖动缩放
     │   ├── biliclient.{h,cpp}         # Web 接口客户端 + 持久化 Cookie 罐
-    │   ├── accountmanager.{h,cpp}     # 扫码登录 / 登录态 / 登出
+    │   ├── accountmanager.{h,cpp}     # 扫码 / 密码登录 / 登录态 / 登出
     │   ├── wbisigner.{h,cpp}          # WBI 签名
     │   ├── mediaproxy.{h,cpp}         # 本地 HTTP 中转（补 Referer、透传 Range）
     │   ├── imageprovider.{h,cpp}      # image://bili 异步封面 + image://qr 二维码
@@ -120,13 +128,54 @@ src\scripts\build_android.bat        # Windows 主机
 | `--download BV1xx` | 直接下载指定视频（可重复多次，用于验证并发与续传） |
 | `--shot <png> --delay <ms>` | 等待若干毫秒后截图并退出 |
 | `--max` | 最大化启动 |
+| `--log` | 本次运行强制写日志文件（覆盖设置里的开关） |
+| `--api-port 23330` / `--api-port 0` | 指定开放 API 端口；`0` 表示本次不启动 |
+| `--api-lan` / `--api-token <token>` | 开放 API 监听局域网 / 设置访问令牌 |
+| `--password user:pass` | 命令行发起一次密码登录（只用于验证加密与错误映射） |
+| `--reset-cookies` | 清空站点 Cookie，等价于一次全新安装（排障用） |
+
+## 运行日志与开放 API
+
+### 日志
+
+- 默认只在内存里留最近 500 行，设置页「日志」卡片可以**复制最近日志 / 清空**。
+- 打开「写入日志文件」后落到 `QStandardPaths::AppDataLocation/logs/furui-YYYYMMDD.log`（桌面：`%APPDATA%\Furui\FuruiBilibili\logs`；Android：应用私有目录），超过 8 MB 轮转一代。
+- 记录的内容刻意偏诊断：启动版本/平台、UA、Cookie 数量与 `buvid3` 是否就绪、每个接口的 path + HTTP 状态 + `code`、取流 qn/体积、登录每一步、下载任务成败。**不带**完整 query（`w_rid` 之类没有诊断价值还很长）。
+
+### 开放 API
+
+设置页「开放 API」卡片可开关、改端口、打开局域网访问（局域网必须设令牌）。启动后浏览器打开 `http://127.0.0.1:23330` 就是控制台，脚本直接用：
+
+```bash
+curl http://127.0.0.1:23330/status
+curl -o logs.txt "http://127.0.0.1:23330/logs?lines=500&download=1"
+curl "http://127.0.0.1:23330/open-video?bvid=BV1GJ411x7h7"
+curl "http://127.0.0.1:23330/download?bvid=BV1GJ411x7h7&qn=64"
+# 局域网模式（需令牌）
+curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
+```
+
+| 端点 | 说明 |
+|---|---|
+| `/status` | 版本、登录态、列表条数、下载统计、日志路径 |
+| `/help` | 端点清单 |
+| `/logs?lines=&download=1` | 最近日志（纯文本，`download=1` 存成文件） |
+| `/history` `/favorites` `/downloads` | 本地历史、收藏、下载任务 |
+| `/recommend` `/ranking` `/search-results` `/related` `/comments` | 当前列表快照（`?limit=`） |
+| `/refresh` | 刷新首页推荐 |
+| `/search?keyword=` | 触发搜索（结果用 `/search-results` 读） |
+| `/open-video?bvid=` `/open-settings` `/open-login` `/select-tab?index=N` | 界面导航 |
+| `/download?bvid=&qn=` | 加入下载队列 |
+
+安全边界与福瑞音乐一致：默认只听 `127.0.0.1`；控制类端点拒绝跨站 `Origin/Referer`；CORS 只回显本机来源；局域网模式没有令牌直接拒绝启动。
 
 ## 已知限制
 
 - **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
 - **下载只做单文件 MP4，不做 DASH 合并**：`fnval=1` 的 `durl` 是音视频合一文件，各端都能直接播放；1080P+ 的高码率档只有 DASH（音视频分离），合并需要 FFmpeg，而 FFmpeg 在 Android 上没有一个可靠的随包分发方式，所以没有引入。需要更高画质时下载会落到服务端给的 MP4 档位。
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
-- **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。
+- **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
+- **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
 - **移动端未在真机复测**：Android APK 可编译、可签名、清单校验通过，但本轮改动（无边框仅在桌面生效、扫码登录、断点重构）尚未在真机上跑过。
 - **只适配竖屏/横屏两种系统朝向**：不监听 `orientation` 做旋转动画，靠窗口尺寸变化自然重排。
 - 依赖哔哩哔哩公开 Web 接口，接口策略变化会导致对应能力失效；失败原因会在界面上如实展示。

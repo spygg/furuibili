@@ -1,18 +1,23 @@
 #include "accountmanager.h"
 
 #include "biliclient.h"
+#include "logger.h"
+#include "rsa.h"
 
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrlQuery>
+#include <QDebug>
 
 namespace {
 
 constexpr const char *kPassport = "https://passport.bilibili.com";
 constexpr const char *kGeneratePath = "/x/passport-login/web/qrcode/generate";
 constexpr const char *kPollPath = "/x/passport-login/web/qrcode/poll";
+constexpr const char *kKeyPath = "/x/passport-login/web/key";
+constexpr const char *kPasswordLoginPath = "/x/passport-login/web/login";
 constexpr const char *kExitPath = "/login/exit/v2";
 constexpr const char *kNavPath = "https://api.bilibili.com/x/web-interface/nav";
 
@@ -56,6 +61,8 @@ void AccountManager::refresh()
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         // 未登录时 nav 返回 code=-101，data.isLogin=false
         const bool loggedIn = data.value(QStringLiteral("isLogin")).toBool(false);
+        qInfo("[account] nav: isLogin=%d uname=%s", loggedIn ? 1 : 0,
+              qPrintable(data.value(QStringLiteral("uname")).toString()));
         applyProfile(data, loggedIn);
     });
 }
@@ -89,7 +96,19 @@ void AccountManager::startQrLogin()
 
     stopTimer();
     m_qrKey.clear();
+    setLoginError(QString());
     setQr(QStringLiteral("loading"), tr("正在获取登录二维码…"), QString());
+    qInfo("[login] 请求登录二维码");
+
+    // 新装设备没有 buvid 时 passport 的出码接口也可能被风控拦掉（返回 HTML 或 -352），
+    // 所以出码前先把 buvid 拿到手。
+    m_client->ensureBuvid([this] { requestQrCode(); });
+}
+
+void AccountManager::requestQrCode()
+{
+    if (!m_client)
+        return;
 
     QUrl url(QString::fromLatin1(kPassport) + QString::fromLatin1(kGeneratePath));
     QUrlQuery query;
@@ -101,21 +120,39 @@ void AccountManager::startQrLogin()
     QNetworkReply *reply = m_client->network()->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
-        const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
+        const QByteArray raw = reply->readAll();
+        const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QJsonParseError parseError{};
+        const QJsonObject doc = QJsonDocument::fromJson(raw, &parseError).object();
+        if (parseError.error != QJsonParseError::NoError) {
+            const QString message =
+                tr("二维码接口返回异常（HTTP %1）：%2").arg(http).arg(QString::fromUtf8(raw.left(120)));
+            qWarning("[login] %s", qPrintable(message));
+            setQr(QStringLiteral("error"), message, QString());
+            setLoginError(message);
+            emit errorOccurred(message);
+            return;
+        }
+
         const int code = doc.value(QStringLiteral("code")).toInt(-1);
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         const QString content = data.value(QStringLiteral("url")).toString();
         const QString key = data.value(QStringLiteral("qrcode_key")).toString();
 
         if (code != 0 || content.isEmpty() || key.isEmpty()) {
-            setQr(QStringLiteral("error"),
-                  tr("获取二维码失败（接口返回 code=%1）").arg(code), QString());
-            emit errorOccurred(m_qrMessage);
+            const QString message = tr("获取二维码失败（code=%1 %2）")
+                                        .arg(code)
+                                        .arg(doc.value(QStringLiteral("message")).toString());
+            qWarning("[login] %s", qPrintable(message));
+            setQr(QStringLiteral("error"), message, QString());
+            setLoginError(message);
+            emit errorOccurred(message);
             return;
         }
 
         m_qrKey = key;
         m_ticks = 0;
+        qInfo("[login] 二维码已生成，开始轮询");
         setQr(QStringLiteral("waiting"), tr("请用哔哩哔哩手机客户端扫码"), qrImageFrom(content));
         m_timer.start();
     });
@@ -175,8 +212,7 @@ void AccountManager::pollOnce()
             // 登录成功：Cookie 已由 QNAM 收进罐子里，这里只把登录态刷新出来
             stopTimer();
             setQr(QStringLiteral("success"), tr("登录成功"), m_qrImage);
-            refresh();
-            emit loginSucceeded();
+            afterLoginSuccess(QStringLiteral("扫码"));
             break;
         case 86101:
             setQr(QStringLiteral("waiting"), tr("请用哔哩哔哩手机客户端扫码"), m_qrImage);
@@ -222,6 +258,9 @@ void AccountManager::logout()
 
     applyProfile(QJsonObject(), false);
     setQr(QStringLiteral("idle"), QString(), QString());
+    setLoginError(QString());
+    setBusy(false);
+    qInfo("[login] 已退出登录并清理站点 Cookie");
 }
 
 void AccountManager::setQr(const QString &state, const QString &message, const QString &image)
@@ -236,4 +275,145 @@ void AccountManager::setQr(const QString &state, const QString &message, const Q
     }
     m_qrSecondsLeft = qMax(0, (kMaxPolls - m_ticks) * kPollIntervalMs / 1000);
     emit qrChanged();
+}
+
+void AccountManager::setBusy(bool on)
+{
+    if (m_busy == on)
+        return;
+    m_busy = on;
+    emit busyChanged();
+}
+
+void AccountManager::setLoginError(const QString &message)
+{
+    if (m_loginError == message)
+        return;
+    m_loginError = message;
+    emit loginErrorChanged();
+}
+
+void AccountManager::afterLoginSuccess(const QString &source)
+{
+    qInfo("[login] %s登录成功，刷新账号信息", qPrintable(source));
+    setLoginError(QString());
+    setBusy(false);
+    refresh();
+    emit loginSucceeded();
+}
+
+// ---------------------------------------------------------------- 密码登录 ----
+// 与官网网页一致：
+//   1. GET  /x/passport-login/web/key      → { hash, key(PEM) }
+//   2. RSA(PKCS#1 v1.5) 加密「密码 + hash」→ base64
+//   3. POST /x/passport-login/web/login    → 成功后由 Set-Cookie 下发 SESSDATA
+void AccountManager::loginWithPassword(const QString &account, const QString &password)
+{
+    if (!m_client)
+        return;
+
+    const QString user = account.trimmed();
+    if (user.isEmpty() || password.isEmpty()) {
+        setLoginError(tr("请输入账号和密码"));
+        return;
+    }
+    if (m_busy)
+        return;
+
+    setLoginError(QString());
+    setBusy(true);
+    qInfo("[login] 密码登录：账号 %s", qPrintable(user.left(3) + QStringLiteral("***")));
+
+    m_client->ensureBuvid([this, user, password] {
+        QNetworkRequest keyReq{QUrl(QString::fromLatin1(kPassport) + QString::fromLatin1(kKeyPath))};
+        m_client->prepareRequest(keyReq);
+        QNetworkReply *keyReply = m_client->network()->get(keyReq);
+        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, user, password] {
+            keyReply->deleteLater();
+            const QByteArray raw = keyReply->readAll();
+            const QJsonObject doc = QJsonDocument::fromJson(raw).object();
+            const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+            const QString hash = data.value(QStringLiteral("hash")).toString();
+            const QString pem = data.value(QStringLiteral("key")).toString();
+            if (hash.isEmpty() || pem.isEmpty()) {
+                const QString message = tr("获取登录公钥失败（code=%1）")
+                                            .arg(doc.value(QStringLiteral("code")).toInt(-1));
+                qWarning("[login] %s", qPrintable(message));
+                setLoginError(message);
+                setBusy(false);
+                return;
+            }
+
+            const QString encrypted = rsa::encryptPassword(pem, (password + hash).toUtf8());
+            if (encrypted.isEmpty()) {
+                qWarning("[login] 密码加密失败");
+                setLoginError(tr("密码加密失败"));
+                setBusy(false);
+                return;
+            }
+
+            QNetworkRequest req{QUrl(QString::fromLatin1(kPassport)
+                                     + QString::fromLatin1(kPasswordLoginPath))};
+            m_client->prepareRequest(req);
+            req.setHeader(QNetworkRequest::ContentTypeHeader,
+                          QStringLiteral("application/x-www-form-urlencoded"));
+
+            QUrlQuery body;
+            body.addQueryItem(QStringLiteral("username"), user);
+            body.addQueryItem(QStringLiteral("password"), encrypted);
+            // 官网的字段名就是 keep_alsive（拼写错误是服务端历史包袱，不能改）
+            body.addQueryItem(QStringLiteral("keep_alsive"), QStringLiteral("0"));
+            body.addQueryItem(QStringLiteral("token"), QString());
+            body.addQueryItem(QStringLiteral("source"), QStringLiteral("main-fe-header"));
+            body.addQueryItem(QStringLiteral("goUrl"), QStringLiteral("https://www.bilibili.com"));
+            body.addQueryItem(QStringLiteral("from_spm_id"), QStringLiteral("333.1387.0.0"));
+
+            QNetworkReply *reply = m_client->network()->post(
+                req, body.toString(QUrl::FullyEncoded).toUtf8());
+            connect(reply, &QNetworkReply::finished, this, [this, reply] {
+                reply->deleteLater();
+                const QByteArray rawReply = reply->readAll();
+                const QJsonObject res = QJsonDocument::fromJson(rawReply).object();
+                const int code = res.value(QStringLiteral("code")).toInt(-1);
+                const QString message = res.value(QStringLiteral("message")).toString();
+                const QJsonObject dataObj = res.value(QStringLiteral("data")).toObject();
+                const int status = dataObj.value(QStringLiteral("status")).toInt(-1);
+
+                qInfo("[login] 密码登录返回 code=%d status=%d msg=%s", code, status,
+                      qPrintable(message));
+
+                if (code == 0 && status == 0) {
+                    afterLoginSuccess(QStringLiteral("密码"));
+                    return;
+                }
+                if (code == 0 && status == 2) {
+                    const QString url = dataObj.value(QStringLiteral("url")).toString();
+                    setLoginError(tr("本次登录需要手机验证，请打开 %1 完成验证，或改用扫码登录")
+                                      .arg(url.isEmpty() ? QStringLiteral("bilibili.com")
+                                                         : url));
+                    setBusy(false);
+                    return;
+                }
+                if (code == 0 && status == 1) {
+                    setLoginError(tr("账号或密码错误"));
+                    setBusy(false);
+                    return;
+                }
+
+                QString text = message;
+                if (text.isEmpty())
+                    text = tr("登录失败（code=%1）").arg(code);
+                // 常见错误给出可操作的提示，别只丢一个数字给用户
+                if (code == -105)
+                    text = tr("哔哩哔哩要求验证码校验（-105），客户端内无法完成，请改用扫码登录");
+                else if (code == -629)
+                    text = tr("账号状态异常（-629），请到官网处理后再登录");
+                else if (code == -400)
+                    text = tr("请求被拒绝（-400），可能是密码加密或风控校验未通过");
+                qWarning("[login] %s（原始响应 %s）", qPrintable(text), rawReply.left(160).constData());
+                setLoginError(text);
+                setBusy(false);
+            });
+        });
+    });
 }

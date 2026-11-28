@@ -34,6 +34,10 @@ class AccountManager : public QObject
     Q_PROPERTY(QString qrMessage READ qrMessage NOTIFY qrChanged)
     Q_PROPERTY(int qrSecondsLeft READ qrSecondsLeft NOTIFY qrChanged)
 
+    // 账号密码登录（与官网网页登录同一套流程：key 接口取 RSA 公钥 → 加密密码 → POST）
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString loginError READ loginError NOTIFY loginErrorChanged)
+
 public:
     explicit AccountManager(BiliClient *client, QObject *parent = nullptr);
 
@@ -49,28 +53,41 @@ public:
     QString qrMessage() const { return m_qrMessage; }
     int qrSecondsLeft() const { return m_qrSecondsLeft; }
 
+    bool busy() const { return m_busy; }
+    QString loginError() const { return m_loginError; }
+
     Q_INVOKABLE void refresh();          // 查 nav，恢复/刷新登录态
     Q_INVOKABLE void startQrLogin();     // 出码并开始轮询
     Q_INVOKABLE void cancelQrLogin();    // 停止轮询（离开登录页时调）
+    Q_INVOKABLE void loginWithPassword(const QString &account, const QString &password);
     Q_INVOKABLE void logout();
 
 signals:
     void profileChanged();
     void qrChanged();
+    void busyChanged();
+    void loginErrorChanged();
     void loginSucceeded();
     void errorOccurred(const QString &message);
 
 private:
+    void requestQrCode();
     void pollOnce();
     void setQr(const QString &state, const QString &message, const QString &image);
     void applyProfile(const QJsonObject &data, bool loggedIn);
     void stopTimer();
+    void setBusy(bool on);
+    void setLoginError(const QString &message);
+    void afterLoginSuccess(const QString &source);
 
     BiliClient *m_client = nullptr;
     QTimer m_timer;
     QString m_qrKey;
     int m_ticks = 0;
     bool m_polling = false;
+
+    bool m_busy = false;
+    QString m_loginError;
 
     bool m_loggedIn = false;
     QString m_userName;

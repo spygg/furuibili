@@ -370,6 +370,301 @@ Item {
                 }
             }
 
+            // ---------- 日志 ----------
+            Text {
+                text: qsTr("日志")
+                color: Theme.sub
+                font.pixelSize: Theme.px(11)
+                leftPadding: Theme.px(4)
+            }
+
+            Rectangle {
+                width: parent.width
+                radius: Theme.radius
+                color: Theme.card
+                height: logColumn.height + Theme.px(28)
+
+                Column {
+                    id: logColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.px(14)
+                    spacing: Theme.px(12)
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(logLabels.height, logSwitch.height)
+
+                        Column {
+                            id: logLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(70)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("写入日志文件")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("关闭时只在内存里保留最近 500 行（设置页 / 开放 API 可查看）")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: logSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.logToFile
+                            onToggled: Settings.logToFile = checked
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: Log.filePath
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.WrapAnywhere
+                    }
+
+                    Row {
+                        spacing: Theme.px(8)
+
+                        Rectangle {
+                            width: Theme.px(104)
+                            height: Theme.px(32)
+                            radius: height / 2
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Theme.line
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: qsTr("复制最近日志")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(11)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Settings.copyText(Log.recentText(400))
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.px(64)
+                            height: Theme.px(32)
+                            radius: height / 2
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Theme.line
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: qsTr("清空")
+                                color: Theme.sub
+                                font.pixelSize: Theme.px(11)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Log.clearRing()
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---------- 开放 API ----------
+            Text {
+                text: qsTr("开放 API")
+                color: Theme.sub
+                font.pixelSize: Theme.px(11)
+                leftPadding: Theme.px(4)
+            }
+
+            Rectangle {
+                width: parent.width
+                radius: Theme.radius
+                color: Theme.card
+                height: apiColumn.height + Theme.px(28)
+
+                Column {
+                    id: apiColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.px(14)
+                    spacing: Theme.px(12)
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(apiLabels.height, apiSwitch.height)
+
+                        Column {
+                            id: apiLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(70)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("本机 HTTP/JSON 服务")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("脚本用 curl 即可读状态、日志、收藏、下载与当前列表，也能触发刷新/打开视频")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: apiSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.apiEnabled
+                            onToggled: Settings.apiEnabled = checked
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: Settings.apiEnabled
+                        text: Api.running ? Api.address : qsTr("未启动（端口被占用或已关闭）")
+                        color: Api.running ? Theme.pink : Theme.faint
+                        font.pixelSize: Theme.px(12)
+                        wrapMode: Text.WrapAnywhere
+
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: Api.running
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Settings.copyText(Api.address)
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Theme.px(20)
+                        visible: Settings.apiEnabled
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("端口")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                        }
+
+                        Text {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("修改后立即重启服务")
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    Rectangle {
+                        width: Theme.px(120)
+                        height: Theme.px(38)
+                        visible: Settings.apiEnabled
+                        radius: Theme.radiusSmall
+                        color: Theme.bg
+                        border.width: 1
+                        border.color: apiPortField.activeFocus ? Theme.pink : Theme.line
+
+                        TextField {
+                            id: apiPortField
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.px(12)
+                            anchors.rightMargin: Theme.px(12)
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                            background: null
+                            padding: 0
+                            verticalAlignment: TextInput.AlignVCenter
+                            inputMethodHints: Qt.ImhDigitsOnly
+                            text: Settings.apiPort
+                            validator: IntValidator { bottom: 1024; top: 65535 }
+                            onEditingFinished: Settings.apiPort = parseInt(text)
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(lanLabels.height, lanSwitch.height)
+
+                        Column {
+                            id: lanLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(70)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("局域网可访问")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("同网段设备可直接打开控制台；出于安全必须同时设置访问令牌")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: lanSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.apiLan
+                            onToggled: Settings.apiLan = checked
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: Theme.px(38)
+                        visible: Settings.apiLan
+                        radius: Theme.radiusSmall
+                        color: Theme.bg
+                        border.width: 1
+                        border.color: tokenField.activeFocus ? Theme.pink : Theme.line
+
+                        TextField {
+                            id: tokenField
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.px(12)
+                            anchors.rightMargin: Theme.px(12)
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                            background: null
+                            padding: 0
+                            placeholderText: qsTr("访问令牌（X-Furui-Token）")
+                            placeholderTextColor: Theme.sub
+                            verticalAlignment: TextInput.AlignVCenter
+                            selectByMouse: true
+                            text: Settings.apiToken
+                            onEditingFinished: Settings.apiToken = text
+                        }
+                    }
+                }
+            }
+
             // ---------- 数据 ----------
             Text {
                 text: qsTr("数据")
@@ -445,7 +740,7 @@ Item {
                         lineHeight: 1.45
                     }
                     Text {
-                        text: "v1.0.0"
+                        text: qsTr("v%1").arg(AppVersion)
                         color: Theme.faint
                         font.pixelSize: Theme.px(10)
                     }
