@@ -23,6 +23,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <climits>
@@ -44,6 +45,9 @@ constexpr int kManifestTimeoutMs = 8000;
 constexpr int kProbeTimeoutMs = 6000;
 // 下载期间「多久没有新数据」算失败，而不是整包硬超时（大包在慢网下能下很久）
 constexpr int kDownloadIdleTimeoutMs = 60000;
+// 第一个合法清单到手后再等多久收其它节点：几个地址并行发，回包时间差通常不到 1s，
+// 不等的话只能干等最慢的一条超时（8s），全等齐又没必要
+constexpr int kGraceMs = 1500;
 
 QString platformKey()
 {
@@ -195,7 +199,11 @@ struct UpdateChecker::FetchState {
     int pending = 0;
     QString apiVersion;   // API 给出的 tag（只有走 API 的路径才有值）
     QString bestVersion;  // 已拿到的最高版本
+    QString bestUrl;      // 最高版本来自哪条线路（排障用：能看出是不是走了慢镜像）
     QJsonObject best;     // 与 bestVersion 对应的清单
+    // 已经出过结论就不再改：宽限计时器和「全部回包」两条路径都会走到 finishCheck
+    bool finished = false;
+    bool graceStarted = false;
 };
 
 // 下载前并行探测线路的共享状态
@@ -318,6 +326,7 @@ void UpdateChecker::fetchFrom(const QList<QUrl> &urls, const QString &apiVersion
     state->pending = urls.size();
     state->apiVersion = apiVersion;
 
+    // 第一个合法结果到手后再等一小会儿收其它节点
     for (const QUrl &url : urls) {
         QNetworkReply *reply = get(url, kManifestTimeoutMs);
         connect(reply, &QNetworkReply::finished, this, [this, reply, state, url] {
@@ -333,7 +342,12 @@ void UpdateChecker::fetchFrom(const QList<QUrl> &urls, const QString &apiVersion
                 && (state->bestVersion.isEmpty()
                     || compareVersion(state->bestVersion, version) < 0)) {
                 state->bestVersion = version;
+                state->bestUrl = url.toString();
                 state->best = obj;
+                if (!state->graceStarted && !state->finished) {
+                    state->graceStarted = true;
+                    QTimer::singleShot(kGraceMs, this, [this, state] { finishCheck(state); });
+                }
             }
             if (--state->pending > 0)
                 return;
@@ -344,8 +358,17 @@ void UpdateChecker::fetchFrom(const QList<QUrl> &urls, const QString &apiVersion
 
 void UpdateChecker::finishCheck(const std::shared_ptr<FetchState> &state)
 {
-    if (!state->bestVersion.isEmpty() && applyManifest(state->best))
+    if (state->finished)
         return;
+    state->finished = true;
+
+    if (!state->bestVersion.isEmpty()) {
+        Logger::write(QStringLiteral("I"),
+                      QStringLiteral("[update] 清单来自 %1（v%2）")
+                          .arg(state->bestUrl, state->bestVersion));
+        if (applyManifest(state->best))
+            return;
+    }
     if (!state->apiVersion.isEmpty()) {
         // 清单一条都没拉到，但 API 已明确最新 tag：至少要让用户知道有更新
         QJsonObject fallback;
