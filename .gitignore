@@ -26,6 +26,14 @@ qrc_*.cpp
 *.aar
 *.idsig
 
+# -------------------------------------------------- 内置第三方源码 ----
+# FFmpeg n6.1.2 源码随仓库分发（CMake configure 阶段自动交叉编译，桌面/Android 都要用），
+# 与福瑞音乐工程保持一致：完整源码树入库，上传时不得忽略。
+# 上游自带的 .gitignore 仅用于忽略构建产物；其中的 `*_g` 会误伤两个 fate 测试参考文件，
+# 这两个文件已用 git add -f 强制纳入，保证源码树 8190 个文件全部入库。
+!src/thirdparty/ffmpeg/FFmpeg-n6.1.2/
+!src/thirdparty/ffmpeg/FFmpeg-n6.1.2/**
+
 # ------------------------------------------------------------ 本地资料 ----
 # 参考工程副本（free_music_hunyuan / BiliPai-main）仅本地研究用，不入库
 /reference/
