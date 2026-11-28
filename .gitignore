@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------- 构建输出 ----
+/build/
+/build-*/
+/build_*/
+/bin/
+/bin_qt6/
+/bin_android/
+/bin_android_carcompat/
+/dist/
+/build_output/
+
+# ------------------------------------------------------------ 编译产物 ----
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.moc
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+*.apk
+*.aar
+*.idsig
+
+# ------------------------------------------------------------ 本地资料 ----
+# 参考工程副本（free_music_hunyuan / BiliPai-main）仅本地研究用，不入库
+/reference/
+# 多平台 Release 配置的本地参考副本
+/.github参考/
+/.screenshots/
+/.probe/
+/.workbuddy/
+/.scratch*/
+
+# --------------------------------------------------- 登录态与敏感数据 ----
+# QSettings 在 Windows 落注册表、Linux/macOS 落配置文件，这里兜住可能出现的本地拷贝
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
+*.conf
+cookies.txt
+
+# 签名私钥（本地自用；CI 用 RELEASE_* secrets）
+*.jks
+*.p12
+# 例外：仓库内随附的固定 debug keystore（版本内灰测用，口令公开 android/android）
+!src/platform/android-qt6/furui-debug.keystore
+
+# --------------------------------------------------------------- 杂项 ----
+*.log
+*.user
+*.autosave
+*.pro.user
+.vscode/
+.idea/
+.vs/
+.DS_Store
+Thumbs.db
+desktop.ini

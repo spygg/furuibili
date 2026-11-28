@@ -1,0 +1,86 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+
+class BiliClient;
+
+// 哔哩哔哩账号：扫码登录 + 登录态查询 + 登出。
+//
+// 用的是官网 Web 端同一套 passport 接口（不需要任何 App Secret，也不抓网页）：
+//   GET  passport.bilibili.com/x/passport-login/web/qrcode/generate   出码
+//   GET  passport.bilibili.com/x/passport-login/web/qrcode/poll       轮询
+//   GET  api.bilibili.com/x/web-interface/nav                         登录态 / 昵称 / 头像
+//   POST passport.bilibili.com/login/exit/v2                          登出
+//
+// 登录成功的 SESSDATA / bili_jct / DedeUserID 由 QNetworkAccessManager 的 Cookie 罐
+// 自动收下并落盘（见 BiliClient 里的 PersistentCookieJar），所以这里不解析 Set-Cookie。
+class AccountManager : public QObject
+{
+    Q_OBJECT
+
+    Q_PROPERTY(bool loggedIn READ loggedIn NOTIFY profileChanged)
+    Q_PROPERTY(QString userName READ userName NOTIFY profileChanged)
+    Q_PROPERTY(QString userFace READ userFace NOTIFY profileChanged)
+    Q_PROPERTY(QString userMid READ userMid NOTIFY profileChanged)
+    Q_PROPERTY(int level READ level NOTIFY profileChanged)
+    Q_PROPERTY(bool vip READ vip NOTIFY profileChanged)
+
+    // idle / loading / waiting(未扫码) / scanned(已扫码待确认) / success / expired / error
+    Q_PROPERTY(QString qrState READ qrState NOTIFY qrChanged)
+    Q_PROPERTY(QString qrImage READ qrImage NOTIFY qrChanged)
+    Q_PROPERTY(QString qrMessage READ qrMessage NOTIFY qrChanged)
+    Q_PROPERTY(int qrSecondsLeft READ qrSecondsLeft NOTIFY qrChanged)
+
+public:
+    explicit AccountManager(BiliClient *client, QObject *parent = nullptr);
+
+    bool loggedIn() const { return m_loggedIn; }
+    QString userName() const { return m_userName; }
+    QString userFace() const { return m_userFace; }
+    QString userMid() const { return m_userMid; }
+    int level() const { return m_level; }
+    bool vip() const { return m_vip; }
+
+    QString qrState() const { return m_qrState; }
+    QString qrImage() const { return m_qrImage; }
+    QString qrMessage() const { return m_qrMessage; }
+    int qrSecondsLeft() const { return m_qrSecondsLeft; }
+
+    Q_INVOKABLE void refresh();          // 查 nav，恢复/刷新登录态
+    Q_INVOKABLE void startQrLogin();     // 出码并开始轮询
+    Q_INVOKABLE void cancelQrLogin();    // 停止轮询（离开登录页时调）
+    Q_INVOKABLE void logout();
+
+signals:
+    void profileChanged();
+    void qrChanged();
+    void loginSucceeded();
+    void errorOccurred(const QString &message);
+
+private:
+    void pollOnce();
+    void setQr(const QString &state, const QString &message, const QString &image);
+    void applyProfile(const QJsonObject &data, bool loggedIn);
+    void stopTimer();
+
+    BiliClient *m_client = nullptr;
+    QTimer m_timer;
+    QString m_qrKey;
+    int m_ticks = 0;
+    bool m_polling = false;
+
+    bool m_loggedIn = false;
+    QString m_userName;
+    QString m_userFace;
+    QString m_userMid;
+    int m_level = 0;
+    bool m_vip = false;
+
+    QString m_qrState = QStringLiteral("idle");
+    QString m_qrImage;
+    QString m_qrMessage;
+    int m_qrSecondsLeft = 0;
+};

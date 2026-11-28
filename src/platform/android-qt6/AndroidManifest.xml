@@ -1,0 +1,78 @@
+<?xml version="1.0"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.furui.bilibili"
+    android:installLocation="auto"
+    android:versionCode="-- %%INSERT_VERSION_CODE%% --"
+    android:versionName="-- %%INSERT_VERSION_NAME%% --">
+    <!-- 权限按实际用途手写，不走 %%INSERT_PERMISSIONS。Qt 的多媒体模块会把 CAMERA /
+         RECORD_AUDIO / ACCESS_FINE_LOCATION 一并塞进来（它要照顾摄像头和录音场景），
+         对一个纯播放器来说是多余且吓人的授权项。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- %%INSERT_FEATURES -->
+
+    <!-- 车机中控屏普遍被判定为 xlarge，缺这一项时部分 ROM 会拒绝安装或强制兼容模式
+         （界面被缩到一个小窗口里，横屏布局完全失效） -->
+    <supports-screens
+        android:anyDensity="true"
+        android:largeScreens="true"
+        android:normalScreens="true"
+        android:smallScreens="true"
+        android:xlargeScreens="true" />
+
+    <application
+        android:name="org.qtproject.qt.android.bindings.QtApplication"
+        android:hardwareAccelerated="true"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:enableOnBackInvokedCallback="false"
+        android:allowBackup="true"
+        android:resizeableActivity="true"
+        android:largeHeap="true"
+        android:usesCleartextTraffic="true">
+        <!-- usesCleartextTraffic：播放走本机 127.0.0.1 上的 HTTP 中转（补 Referer/UA 绕开
+             CDN 防盗链），Android 9+ 默认禁明文，不放开这条本地请求会被直接掐断。 -->
+
+        <!-- 切后台时不冻结 Qt 事件循环：Qt for Android 默认会导出
+             QT_BLOCK_EVENT_LOOPS_WHEN_SUSPENDED=1，Activity 一进后台 QTimer / 网络回调
+             全部停摆，回来才补跑。置 true 让后台继续跑（不可见时本就不渲染，无额外开销）。 -->
+        <meta-data
+            android:name="android.app.background_running"
+            android:value="true" />
+
+        <!-- configChanges 里不能写 multiWindow（AAPT 直接报错）：分屏/折叠/旋转的尺寸变化
+             由 screenSize|smallestScreenSize|screenLayout|orientation|density 接住，
+             Activity 不重建，播放进度与页面栈得以保留。 -->
+        <activity
+            android:name="org.qtproject.qt.android.bindings.QtActivity"
+            android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density"
+            android:label="@string/app_name"
+            android:launchMode="singleTop"
+            android:screenOrientation="unspecified"
+            android:windowSoftInputMode="adjustResize"
+            android:resizeableActivity="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="-- %%INSERT_APP_LIB_NAME%% --" />
+
+            <meta-data
+                android:name="android.app.arguments"
+                android:value="-- %%INSERT_APP_ARGUMENTS%% --" />
+
+            <!-- Qt 6.11 的 QtLoader 按 ComponentInfo(ActivityInfo) 读元数据，
+                 只写在 <application> 下取不到，两处都写才稳妥。 -->
+            <meta-data
+                android:name="android.app.background_running"
+                android:value="true" />
+        </activity>
+    </application>
+</manifest>

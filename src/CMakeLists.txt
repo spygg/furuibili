@@ -1,0 +1,167 @@
+# 福瑞哔哩哔哩 —— 主构建
+#
+# 目标：
+#   FuruiBilibili  桌面可执行文件 / Android 共享库（qt_add_executable 按平台切换）
+#   BiliQml        QML 模块 URI，C++ 单例（Theme / Platform / Account）由 QML_ELEMENT 注册
+#
+# 目录约定（与 free_music_hunyuan 一致）：
+#   core/     纯 C++ 后端（网络、签名、播放中转、本地库）
+#   ui/       QML 前端 + main.cpp + 平台适配层
+#   platform/ 各平台打包资源（Android manifest / res / gradle）
+#   scripts/  构建脚本
+#   tools/    辅助工具
+
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Network Multimedia Svg)
+
+# zlib：Android 直接命中 NDK sysroot；Windows/MinGW 下 Qt 自带工具链的 zlib
+# 不在 CMake 默认搜索路径里，这里补一次定位（弹幕 deflate 解压要用）。
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    set(BILI_ZLIB ZLIB::ZLIB)
+else()
+    get_filename_component(_qt_prefix "${Qt6_DIR}/../../../.." ABSOLUTE)
+    get_filename_component(_qt_root "${_qt_prefix}/.." ABSOLUTE)
+    file(GLOB _zlib_libs
+        "${_qt_root}/Tools/*/x86_64-w64-mingw32/lib/libz.a"
+        "$ENV{MINGW_PREFIX}/lib/libz.a")
+    if(NOT _zlib_libs)
+        message(FATAL_ERROR "zlib not found (needed for danmaku inflate)")
+    endif()
+    list(GET _zlib_libs 0 _zlib_lib)
+    get_filename_component(_zlib_libdir "${_zlib_lib}" DIRECTORY)
+    get_filename_component(_zlib_root "${_zlib_libdir}" DIRECTORY)
+    add_library(bili_zlib STATIC IMPORTED)
+    set_target_properties(bili_zlib PROPERTIES
+        IMPORTED_LOCATION "${_zlib_lib}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_zlib_root}/include")
+    set(BILI_ZLIB bili_zlib)
+    message(STATUS "Using zlib: ${_zlib_lib}")
+endif()
+
+qt_standard_project_setup(REQUIRES 6.5)
+
+qt_add_executable(FuruiBilibili
+    ui/main.cpp
+
+    core/version.h
+    core/theme.h
+    core/theme.cpp
+    core/platformadapter.h
+    core/platformadapter.cpp
+    core/wbisigner.h
+    core/wbisigner.cpp
+    core/biliclient.h
+    core/biliclient.cpp
+    core/accountmanager.h
+    core/accountmanager.cpp
+    core/mediaproxy.h
+    core/mediaproxy.cpp
+    core/imageprovider.h
+    core/imageprovider.cpp
+    core/appsettings.h
+    core/appsettings.cpp
+    core/danmaku.h
+    core/danmaku.cpp
+    core/variantlistmodel.h
+    core/variantlistmodel.cpp
+
+    core/3rd/qrcodegen.hpp
+    core/3rd/qrcodegen.cpp
+)
+
+target_include_directories(FuruiBilibili PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core")
+
+target_link_libraries(FuruiBilibili PRIVATE
+    Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2
+    Qt6::Network Qt6::Multimedia Qt6::Svg
+    ${BILI_ZLIB}
+)
+
+qt_add_qml_module(FuruiBilibili
+    URI BiliQml
+    VERSION 1.0
+    QML_FILES
+        ui/qml/Main.qml
+        ui/qml/Glyph.qml
+        ui/qml/RoundedImage.qml
+        ui/qml/TitleBar.qml
+        ui/qml/ResizeHandle.qml
+        ui/qml/CompTopBar.qml
+        ui/qml/CompNavBar.qml
+        ui/qml/CompVideoCard.qml
+        ui/qml/CompVideoGrid.qml
+        ui/qml/CompLoading.qml
+        ui/qml/CompBanner.qml
+        ui/qml/CompDanmaku.qml
+        ui/qml/CompPlayerBar.qml
+        ui/qml/CompCommentList.qml
+        ui/qml/CompSwitch.qml
+        ui/qml/CompSlider.qml
+        ui/qml/PageHome.qml
+        ui/qml/PageRank.qml
+        ui/qml/PageSearch.qml
+        ui/qml/PageMine.qml
+        ui/qml/PageVideo.qml
+        ui/qml/PageLogin.qml
+        ui/qml/PageSettings.qml
+    RESOURCES
+        ui/qml/assets/logo.svg
+        ui/qml/assets/ic_home.svg
+        ui/qml/assets/ic_search.svg
+        ui/qml/assets/ic_rank.svg
+        ui/qml/assets/ic_mine.svg
+        ui/qml/assets/ic_back.svg
+        ui/qml/assets/ic_play.svg
+        ui/qml/assets/ic_pause.svg
+        ui/qml/assets/ic_fullscreen.svg
+        ui/qml/assets/ic_danmaku.svg
+        ui/qml/assets/ic_setting.svg
+        ui/qml/assets/ic_history.svg
+        ui/qml/assets/ic_star.svg
+        ui/qml/assets/ic_comment.svg
+        ui/qml/assets/ic_arrow.svg
+        ui/qml/assets/ic_login.svg
+        ui/qml/assets/ic_close.svg
+        ui/qml/assets/ic_min.svg
+        ui/qml/assets/ic_max.svg
+)
+
+set_target_properties(FuruiBilibili PROPERTIES
+    WIN32_EXECUTABLE FALSE
+    OUTPUT_NAME "FuruiBilibili"
+)
+
+# macOS 必须打成 .app，macdeployqt 只认 bundle（裸可执行文件部署不了 Framework）
+if(APPLE)
+    set_target_properties(FuruiBilibili PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_BUNDLE_NAME "FuruiBilibili"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "cn.furui.bilibili"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_ICON_FILE "FuruiBilibili"
+    )
+endif()
+
+# 桌面产物落在 build/ 根目录，方便脚本与 CI 直接拷；Android 的 .so 位置
+# 由 androiddeployqt 决定，不要改。
+if(NOT ANDROID)
+    set_target_properties(FuruiBilibili PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------- Android ----
+if(ANDROID)
+    set_target_properties(FuruiBilibili PROPERTIES
+        QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/android-qt6"
+        QT_ANDROID_PACKAGE_NAME "cn.furui.bilibili"
+        QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
+        QT_ANDROID_VERSION_CODE 1
+        QT_ANDROID_MIN_SDK_VERSION 24
+        QT_ANDROID_TARGET_SDK_VERSION 34
+        QT_ANDROID_APP_NAME "福瑞哔哩哔哩"
+    )
+endif()

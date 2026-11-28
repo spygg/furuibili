@@ -1,0 +1,6 @@
+# 行尾约定：本机 core.autocrlf=true，必须显式锁住两类脚本的换行，
+# 否则 clone 下来可能拿到 LF 版 .bat（cmd.exe 标签跳转/括号块解析会错乱）
+# 或 CRLF 版 .sh（Git Bash / Linux CI 报 `\r: command not found`）。
+/src/scripts/*.sh text eol=lf
+/src/scripts/*.bat text eol=crlf
+* text=auto
