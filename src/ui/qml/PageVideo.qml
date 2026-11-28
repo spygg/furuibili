@@ -18,6 +18,7 @@ Item {
     property real posMs: 0
     property real durMs: 0
     property string qualityName: "720P"
+    property int currentQn: 64
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
@@ -93,6 +94,7 @@ Item {
             }
             if (name !== "")
                 page.qualityName = name
+            page.currentQn = qn
             if (page.posMs > 2000)
                 page.pendingSeek = page.posMs
 
@@ -435,7 +437,7 @@ Item {
                                 cover: page.info.cover || "",
                                 up: page.info.ownerName || "",
                                 pageTitle: (p && page.pages.length > 1) ? p.title : ""
-                            }, Settings.quality)
+                            }, page.currentQn > 0 ? page.currentQn : Settings.quality)
                         }
                     }
                 }
