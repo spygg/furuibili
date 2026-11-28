@@ -1,0 +1,16 @@
+{
+  "version": "1.2.0",
+  "desc": "新增\n- 运行日志：内存环形缓冲 500 行，可选按天落盘（8MB 轮转），设置页可查看 / 复制 / 清空，Android 同步写 logcat。\n- 开放 API：本机 HTTP/JSON 服务（默认 127.0.0.1:23330），可读状态、日志、收藏、下载与当前列表，也能触发刷新、搜索、打开视频；默认只监听本机，局域网模式强制要求访问令牌。\n- 登录页支持账号密码登录：与官网一致，本机用服务端公钥做 RSA/PKCS#1 v1.5 加密后提交，明文不出设备、不落盘。\n- 在线升级：设置页可检查更新、查看更新说明、应用内下载并安装（Android 拉起系统安装器，桌面打开下载目录）。\n\n修复\n- 各页面返回按钮无效：覆盖层栈底缺少占位项，pop 被静默忽略。\n- 全新安装后拿不到推荐内容：先播撒 buvid 再走 WBI 签名，失败自动重试并降级到热门兜底。\n- 登录页二维码出不来：取码前同样需要 buvid，失败时把 HTTP 状态与响应片段写进错误提示。\n- 日志里的动态中文变成乱码：日志宏的 %s 按 UTF-8 解码，拼串一律改走 qUtf8Printable。",
+  "history": [
+    {
+      "version": "1.1.0",
+      "desc": "新增\n- 车机模式：强制横屏宽布局、放大字号，适配中控大屏。\n- 视频下载：支持选择清晰度、断点续传与多任务队列。\n- 弹幕渲染、评论、收藏与观看历史。"
+    }
+  ],
+  "downloads": {
+    "windows": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-windows-x64.zip",
+    "linux": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-linux-x86_64.AppImage",
+    "macos": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-macos-x86_64.zip",
+    "android": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-android-arm64-v8a.apk"
+  }
+}

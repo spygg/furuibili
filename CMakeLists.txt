@@ -16,6 +16,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 message(STATUS "FuruiBilibili ${PROJECT_VERSION}")
 
+# Android 的 versionCode 必须随发版递增，否则系统会拒绝覆盖安装（同码等于「已安装」）。
+# 直接从版本号推导：major*10000 + minor*100 + patch，1.2.0 -> 10200。
+math(EXPR FURUI_VERSION_CODE
+     "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
+message(STATUS "Android versionCode: ${FURUI_VERSION_CODE}")
+
 # 真实构建在 src/CMakeLists.txt；根这里只做转发，所以 `cmake -S . -B build`
 # 与 `cmake -S src -B build` 都能用（同一个 build 目录不要混用两种源目录）。
 add_subdirectory(src)

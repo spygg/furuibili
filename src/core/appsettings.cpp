@@ -28,6 +28,27 @@ AppSettings::AppSettings(QObject *parent)
     m_apiPort = s.value(QStringLiteral("api/port"), 23330).toInt();
     m_apiLan = s.value(QStringLiteral("api/lan"), false).toBool();
     m_apiToken = s.value(QStringLiteral("api/token")).toString();
+
+    m_autoCheckUpdate = s.value(QStringLiteral("update/autoCheck"), true).toBool();
+    m_lastCheckAt = s.value(QStringLiteral("update/lastCheckAt")).toString();
+}
+
+void AppSettings::setAutoCheckUpdate(bool on)
+{
+    if (m_autoCheckUpdate == on)
+        return;
+    m_autoCheckUpdate = on;
+    QSettings().setValue(QStringLiteral("update/autoCheck"), on);
+    emit updateSettingsChanged();
+}
+
+void AppSettings::setLastCheckAt(const QString &iso)
+{
+    if (m_lastCheckAt == iso)
+        return;
+    m_lastCheckAt = iso;
+    QSettings().setValue(QStringLiteral("update/lastCheckAt"), iso);
+    emit updateSettingsChanged();
 }
 
 void AppSettings::setLogToFile(bool on)

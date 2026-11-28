@@ -4,6 +4,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QCommandLineParser>
+#include <QDateTime>
 #include <QImage>
 #include <QTimer>
 #include <QSysInfo>
@@ -20,6 +21,7 @@
 #include "core/platformadapter.h"
 #include "core/rsa.h"
 #include "core/theme.h"
+#include "core/updatechecker.h"
 #include "core/version.h"
 
 int main(int argc, char *argv[])
@@ -72,9 +74,16 @@ int main(int argc, char *argv[])
                                  QStringLiteral("user:pass"));
     QCommandLineOption resetOption(QStringLiteral("reset-cookies"),
                                    QStringLiteral("清空站点 Cookie（模拟全新安装，排障用）"));
+    // 在线升级：启动即检查，或把清单地址指到本地做端到端演练
+    QCommandLineOption updateCheckOption(QStringLiteral("update-check"),
+                                         QStringLiteral("启动后立即检查更新"));
+    QCommandLineOption updateManifestOption(QStringLiteral("update-manifest"),
+                                            QStringLiteral("覆盖更新清单地址（排障用）"),
+                                            QStringLiteral("url"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
                        loginOption, maxOption, downloadOption, delayOption, logOption,
-                       apiPortOption, apiLanOption, apiTokenOption, pwdOption, resetOption});
+                       apiPortOption, apiLanOption, apiTokenOption, pwdOption, resetOption,
+                       updateCheckOption, updateManifestOption});
     parser.process(app);
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -115,12 +124,32 @@ int main(int argc, char *argv[])
         settings.setApiEnabled(false);
     QObject::connect(&settings, &AppSettings::apiChanged, api, &OpenApiServer::applyConfig);
 
+    // 在线升级：只在后台读 GitHub 上的版本清单，不上报任何信息。
+    // 延迟几秒再查，别跟首页推荐抢同一波网络；查不到也不弹窗，结论留在设置页。
+    UpdateChecker *updater = UpdateChecker::instance();
+    if (parser.isSet(updateManifestOption))
+        updater->setManifestOverride(parser.value(updateManifestOption));
+    QObject::connect(updater, &UpdateChecker::checkFinished, &settings,
+                     [&settings](bool, const QString &) {
+                         settings.setLastCheckAt(
+                             QDateTime::currentDateTime().toString(Qt::ISODate));
+                     });
+    if (parser.isSet(updateCheckOption) || settings.autoCheckUpdate())
+        QTimer::singleShot(3500, updater, &UpdateChecker::checkForUpdates);
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[update] 本地 %1，自动检查=%2，上次检查=%3")
+                      .arg(updater->localVersion(),
+                           settings.autoCheckUpdate() ? QStringLiteral("开") : QStringLiteral("关"),
+                           settings.lastCheckAt().isEmpty() ? QStringLiteral("无")
+                                                            : settings.lastCheckAt()));
+
     QQmlContext *context = engine.rootContext();
     context->setContextProperty(QStringLiteral("Bili"), &client);
     context->setContextProperty(QStringLiteral("Settings"), &settings);
     context->setContextProperty(QStringLiteral("Account"), &account);
     context->setContextProperty(QStringLiteral("Download"), &download);
     context->setContextProperty(QStringLiteral("Api"), api);
+    context->setContextProperty(QStringLiteral("Updater"), updater);
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
     context->setContextProperty(QStringLiteral("AppVersion"),
                                 QString::fromUtf8(FURUI_APP_VERSION));

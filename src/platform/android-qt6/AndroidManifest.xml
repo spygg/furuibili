@@ -74,5 +74,19 @@
                 android:name="android.app.background_running"
                 android:value="true" />
         </activity>
+
+        <!-- 在线升级：Android 7+ 不允许 file:// 跨应用共享，下载好的 APK 必须经
+             FileProvider 转成 content:// 才能交给系统安装器，否则抛 FileUriExposedException。
+             authority 用 ${applicationId} 而不是写死包名，与 updatechecker.cpp 里
+             按运行时包名拼出来的值一致。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.qtprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

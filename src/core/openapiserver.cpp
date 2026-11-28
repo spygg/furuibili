@@ -5,6 +5,7 @@
 #include "biliclient.h"
 #include "downloadmanager.h"
 #include "logger.h"
+#include "updatechecker.h"
 #include "version.h"
 
 #include <QDateTime>
@@ -104,7 +105,8 @@ bool isControlPath(const QString &path)
         QStringLiteral("/refresh"),   QStringLiteral("/open-video"),
         QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
         QStringLiteral("/select-tab"), QStringLiteral("/download"),
-        QStringLiteral("/search")
+        QStringLiteral("/search"),
+        QStringLiteral("/check-update"), QStringLiteral("/download-update")
     };
     return controls.contains(path);
 }
@@ -415,6 +417,8 @@ QByteArray OpenApiServer::helpJson() const
         QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
         QStringLiteral("/select-tab?index=<0-4>"),
         QStringLiteral("/download?bvid=<BV>&qn=<qn>"),
+        QStringLiteral("/update"),
+        QStringLiteral("/check-update"), QStringLiteral("/download-update"),
         QStringLiteral("/")
     }));
     return QJsonDocument(h).toJson(QJsonDocument::Compact);
@@ -450,6 +454,26 @@ QByteArray OpenApiServer::downloadsJson() const
             arr.append(QJsonObject::fromVariantMap(model->get(i)));
     }
     return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+}
+
+QByteArray OpenApiServer::updateJson() const
+{
+    UpdateChecker *u = UpdateChecker::instance();
+    QJsonObject o;
+    o.insert(QStringLiteral("localVersion"), u->localVersion());
+    o.insert(QStringLiteral("remoteVersion"), u->remoteVersion());
+    o.insert(QStringLiteral("platform"), u->platformName());
+    o.insert(QStringLiteral("hasUpdate"), u->hasUpdate());
+    o.insert(QStringLiteral("checking"), u->checking());
+    o.insert(QStringLiteral("downloading"), u->downloading());
+    o.insert(QStringLiteral("progress"), u->progress());
+    o.insert(QStringLiteral("downloadedPath"), u->downloadedPath());
+    o.insert(QStringLiteral("lastResult"), u->lastResult());
+    o.insert(QStringLiteral("changelog"), u->changelog());
+    o.insert(QStringLiteral("lastCheckAt"), m_settings ? m_settings->lastCheckAt() : QString());
+    o.insert(QStringLiteral("autoCheck"),
+             m_settings ? m_settings->autoCheckUpdate() : true);
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
 void OpenApiServer::invokeUi(const char *method, const QVariant &arg)
@@ -508,6 +532,8 @@ a{color:#00aeec}
 <li><code>/open-video?bvid=BV...</code> 打开视频页</li>
 <li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-4</code></li>
 <li><code>/download?bvid=BV...</code> 加入下载</li>
+<li><code>/update</code> 在线升级状态（本地/远端版本、进度、更新说明）</li>
+<li><code>/check-update</code> 触发检查更新；<code>/download-update</code> 开始下载</li>
 </ul></div>
 <h2>最近日志</h2><pre>%LOGS%</pre>
 <div style="color:#9499a0;margin-top:18px;font-size:12px">页面每 15 秒自动刷新</div>
@@ -617,6 +643,10 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         respond(socket, 200, QStringLiteral("application/json; charset=utf-8"), downloadsJson());
         return;
     }
+    if (path == QLatin1String("/update")) {
+        respond(socket, 200, QStringLiteral("application/json; charset=utf-8"), updateJson());
+        return;
+    }
 
     QString result;
     if (path == QLatin1String("/refresh")) {
@@ -668,6 +698,23 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         const int qn = query.queryItemValue(QStringLiteral("qn")).toInt();
         m_download->enqueueBvid(bvid, qn);
         result = QStringLiteral("queued ") + bvid;
+    } else if (path == QLatin1String("/check-update")) {
+        if (UpdateChecker::instance()->checking()) {
+            respond(socket, 409, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"already checking\"}");
+            return;
+        }
+        UpdateChecker::instance()->checkForUpdates();
+        result = QStringLiteral("checking");
+    } else if (path == QLatin1String("/download-update")) {
+        UpdateChecker *u = UpdateChecker::instance();
+        if (u->remoteVersion().isEmpty()) {
+            respond(socket, 409, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"no update info yet, call /check-update first\"}");
+            return;
+        }
+        u->downloadUpdate();
+        result = QStringLiteral("downloading ") + u->remoteVersion();
     } else {
         respond(socket, 404, QStringLiteral("application/json; charset=utf-8"),
                 "{\"error\":\"unknown endpoint, see /help\"}");

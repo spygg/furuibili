@@ -7,6 +7,35 @@ Item {
     readonly property bool wide: width >= 900
     signal backRequested()
 
+    // 更新说明默认折 7 行，长说明点「展开全部」再看
+    property bool changelogExpanded: false
+    // 安装/打开目录这类结果提示，显示在更新卡片底部，不用弹窗打断
+    property string updateNotice: ""
+
+    function formatTime(iso) {
+        if (!iso)
+            return ""
+        var d = new Date(iso)
+        return isNaN(d.getTime()) ? iso : Qt.formatDateTime(d, "yyyy-MM-dd hh:mm")
+    }
+
+    Connections {
+        target: Updater
+
+        function onNotice(text) {
+            page.updateNotice = text
+        }
+        function onDownloadFailed(error) {
+            page.updateNotice = error
+        }
+        function onCheckFinished(hasUpdate, message) {
+            // 有更新时下面会展开说明，这里不用再重复一句
+            page.updateNotice = ""
+            if (hasUpdate)
+                page.changelogExpanded = false
+        }
+    }
+
     Rectangle {
         anchors.fill: parent
         color: Theme.bg
@@ -700,6 +729,303 @@ Item {
                 MouseArea {
                     anchors.fill: parent
                     onClicked: Settings.clearHistory()
+                }
+            }
+
+            // ---------- 更新 ----------
+            Text {
+                text: qsTr("更新")
+                color: Theme.sub
+                font.pixelSize: Theme.px(11)
+                leftPadding: Theme.px(4)
+            }
+
+            Rectangle {
+                id: updateCard
+                width: parent.width
+                radius: Theme.radius
+                color: Theme.card
+                height: updateColumn.height + Theme.px(28)
+
+                // 「已是最新」和「拉不到清单」必须分得开，否则断网时也会写「已是最新版本」
+                readonly property string statusText: {
+                    if (Updater.checking)
+                        return qsTr("正在检查更新…")
+                    if (Updater.downloading)
+                        return Updater.progress >= 0
+                               ? qsTr("正在下载更新 %1%").arg(Updater.progress)
+                               : qsTr("正在选择下载线路…")
+                    if (Updater.downloadedPath.length > 0)
+                        return qsTr("更新包已下载，点「安装更新」继续")
+                    if (Updater.hasUpdate)
+                        return qsTr("发现新版本 v%1").arg(Updater.remoteVersion)
+                    return Updater.lastResult.length > 0 ? Updater.lastResult : qsTr("尚未检查")
+                }
+
+                Column {
+                    id: updateColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.px(14)
+                    spacing: Theme.px(12)
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(updLabels.height, checkBtn.height)
+
+                        Column {
+                            id: updLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(104)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("福瑞哔哩哔哩 v%1").arg(AppVersion)
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                                font.bold: true
+                            }
+                            Text {
+                                width: parent.width
+                                text: updateCard.statusText
+                                color: Updater.hasUpdate ? Theme.pink
+                                                         : (Updater.checking || Updater.downloading
+                                                            ? Theme.text : Theme.faint)
+                                font.pixelSize: Theme.px(11)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        Rectangle {
+                            id: checkBtn
+                            width: Theme.px(88)
+                            height: Theme.px(32)
+                            radius: height / 2
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            enabled: !Updater.checking && !Updater.downloading
+                            opacity: enabled ? 1 : 0.45
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Theme.line
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: Updater.checking ? qsTr("检查中…") : qsTr("检查更新")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(11)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: parent.enabled
+                                onClicked: Updater.checkForUpdates()
+                            }
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(autoUpdLabels.height, autoUpdSwitch.height)
+
+                        Column {
+                            id: autoUpdLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(70)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("启动时自动检查")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("只读取 GitHub 上的版本清单，不上报任何信息；有更新也不弹窗打扰")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: autoUpdSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.autoCheckUpdate
+                            onToggled: Settings.autoCheckUpdate = checked
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: Settings.lastCheckAt.length > 0
+                        text: qsTr("上次检查：") + page.formatTime(Settings.lastCheckAt)
+                              + qsTr(" · ") + Updater.platformName
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
+                    }
+
+                    // 有新版本 / 已下载时才展开下面这块
+                    Column {
+                        width: parent.width
+                        spacing: Theme.px(10)
+                        visible: Updater.hasUpdate || Updater.downloadedPath.length > 0
+
+                        Rectangle {
+                            width: parent.width
+                            height: 1
+                            color: Theme.line
+                        }
+
+                        Text {
+                            text: qsTr("更新说明")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                        }
+
+                        Text {
+                            id: changelogText
+                            width: parent.width
+                            text: Updater.changelog.length > 0 ? Updater.changelog
+                                                               : qsTr("该版本未提供说明")
+                            color: Theme.sub
+                            font.pixelSize: Theme.px(11)
+                            lineHeight: 1.5
+                            wrapMode: Text.Wrap
+                            elide: Text.ElideRight
+                            maximumLineCount: page.changelogExpanded ? 1000 : 7
+                        }
+
+                        Text {
+                            visible: changelogText.lineCount > 7 || page.changelogExpanded
+                            text: page.changelogExpanded ? qsTr("收起") : qsTr("展开全部")
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(11)
+
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -Theme.px(6)
+                                onClicked: page.changelogExpanded = !page.changelogExpanded
+                            }
+                        }
+
+                        // 进度条：总大小未知时进度为 -1，用不确定态（半透明填充）表示
+                        Item {
+                            width: parent.width
+                            height: Theme.px(6)
+                            visible: Updater.downloading || Updater.downloadedPath.length > 0
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: height / 2
+                                color: Theme.bg
+                            }
+
+                            Rectangle {
+                                width: Updater.downloading && Updater.progress < 0
+                                       ? parent.width * 0.35
+                                       : parent.width * Math.max(0, Updater.progress) / 100
+                                height: parent.height
+                                radius: height / 2
+                                color: Theme.pink
+                                opacity: Updater.downloading && Updater.progress < 0 ? 0.4 : 1
+
+                                Behavior on width {
+                                    NumberAnimation { duration: 180 }
+                                }
+                            }
+                        }
+
+                        Row {
+                            spacing: Theme.px(8)
+
+                            Rectangle {
+                                id: actionBtn
+                                width: Theme.px(96)
+                                height: Theme.px(34)
+                                radius: height / 2
+                                color: Theme.pink
+
+                                Text {
+                                    id: actionText
+                                    anchors.centerIn: parent
+                                    text: Updater.downloadedPath.length > 0 ? qsTr("安装更新")
+                                          : Updater.downloading ? qsTr("重新下载")
+                                          : qsTr("下载更新")
+                                    color: "white"
+                                    font.pixelSize: Theme.px(12)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        if (Updater.downloadedPath.length > 0)
+                                            Updater.installUpdate()
+                                        else
+                                            Updater.downloadUpdate()
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: Theme.px(64)
+                                height: Theme.px(34)
+                                radius: height / 2
+                                visible: Updater.downloading
+                                color: Theme.bg
+                                border.width: 1
+                                border.color: Theme.line
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: qsTr("取消")
+                                    color: Theme.sub
+                                    font.pixelSize: Theme.px(11)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: Updater.cancelDownload()
+                                }
+                            }
+
+                            Rectangle {
+                                width: Theme.px(96)
+                                height: Theme.px(34)
+                                radius: height / 2
+                                visible: !Updater.downloading && Updater.downloadedPath.length > 0
+                                color: Theme.bg
+                                border.width: 1
+                                border.color: Theme.line
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: qsTr("打开所在目录")
+                                    color: Theme.sub
+                                    font.pixelSize: Theme.px(11)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: Updater.openDownloadFolder()
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: page.updateNotice.length > 0
+                        text: page.updateNotice
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.WrapAnywhere
+                    }
                 }
             }
 

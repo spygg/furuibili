@@ -27,6 +27,13 @@ class AppSettings : public QObject
     Q_PROPERTY(bool apiLan READ apiLan WRITE setApiLan NOTIFY apiChanged)
     Q_PROPERTY(QString apiToken READ apiToken WRITE setApiToken NOTIFY apiChanged)
 
+    // 在线升级：启动时检查一次（只读 GitHub 上的版本清单，不上报任何信息）
+    Q_PROPERTY(bool autoCheckUpdate READ autoCheckUpdate WRITE setAutoCheckUpdate
+                   NOTIFY updateSettingsChanged)
+    // 上次检查完成的时间，界面用来显示「上次检查：…」（失败也记，便于判断能否连上）
+    Q_PROPERTY(QString lastCheckAt READ lastCheckAt WRITE setLastCheckAt
+                   NOTIFY updateSettingsChanged)
+
 public:
     explicit AppSettings(QObject *parent = nullptr);
 
@@ -72,6 +79,11 @@ public:
     QString apiToken() const { return m_apiToken; }
     void setApiToken(const QString &token);
 
+    bool autoCheckUpdate() const { return m_autoCheckUpdate; }
+    void setAutoCheckUpdate(bool on);
+    QString lastCheckAt() const { return m_lastCheckAt; }
+    void setLastCheckAt(const QString &iso);
+
 signals:
     void qualityChanged();
     void danmakuEnabledChanged();
@@ -84,6 +96,7 @@ signals:
     void searchHistoryChanged();
     void logToFileChanged();
     void apiChanged();
+    void updateSettingsChanged();
 
 private:
     void loadJsonList(const QString &key, QVariantList &target);
@@ -103,4 +116,6 @@ private:
     int m_apiPort = 23330;
     bool m_apiLan = false;
     QString m_apiToken;
+    bool m_autoCheckUpdate = true;
+    QString m_lastCheckAt;
 };

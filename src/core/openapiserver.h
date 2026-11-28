@@ -64,6 +64,8 @@ private:
     QByteArray consoleHtml() const;
     QByteArray listJson(const QString &path, int limit) const;
     QByteArray downloadsJson() const;
+    // 在线升级的当前状态（版本、是否检查中、下载进度、更新说明）
+    QByteArray updateJson() const;
     void invokeUi(const char *method, const QVariant &arg = QVariant());
 
     QTcpServer *m_server = nullptr;

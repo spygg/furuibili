@@ -26,6 +26,7 @@
 | 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui-YYYYMMDD.log`（8 MB 轮转）；Android 同步输出到 logcat |
 | 开放 API | 本机 HTTP/JSON 服务（默认 `127.0.0.1:23330`）：`/status` `/logs` `/history` `/favorites` `/downloads` `/recommend` 等读接口，`/refresh` `/search` `/open-video` `/download` 等控制接口，自带网页控制台；局域网模式强制令牌鉴权 |
 | 风控兜底 | 请求前先播撒 `buvid3/buvid4`（`finger/spi`），推荐流失败先重取 buvid 重试一次，仍失败自动退到「热门」——新装设备不会再出现「首页空着一直转圈」 |
+| 在线升级 | 设置页检查更新：先问 GitHub API 拿最新 tag，再按 tag 并行拉多镜像的 `version.json` 取最大版本；点分版本比较，不会把旧缓存误报成新版本。下载前 Range 探测各线路选最快的，失败顺着队列回退；Android 经 `FileProvider` 拉起系统安装器，桌面打开下载目录 |
 | 本地库 | 观看历史、收藏、搜索历史，全部存 `QSettings`，不需要账号 |
 | 视频下载 | `playurl?fnval=1` 单文件 MP4 直链下载：任务队列 + 并发上限、`.part` + `Range` 断点续传、暂停/继续/重试/移除、`durl` 多段顺次追加、任务列表持久化；视频页可下当前分P，首页/搜索的卡片只给 BV 号时先拉 `view` 补 cid 与标题 |
 | 车机适配 | 横屏（1920×720）/ 竖屏（720×1920）/ 分屏（960×720）三形态断点；侧栏导航 ↔ 底部标签栏自动切换；字号可「车机模式」整体放大 |
@@ -84,10 +85,12 @@ src\scripts\build_android.bat        # Windows 主机
 ├── build*/                            # 增量构建目录（不入库）
 └── src/
     ├── CMakeLists.txt                 # 主构建：FuruiBilibili 目标 + QML 模块 BiliQml
+    ├── version.json                   # 在线升级清单（version/desc/history/downloads）
     ├── core/                          # C++ 后端
     │   ├── version.h                  # 版本号唯一事实来源
     │   ├── theme.{h,cpp}              # 设计令牌（颜色/圆角/间距/px 缩放）
     │   ├── logger.{h,cpp}             # 运行日志：环形缓冲 + 可选落盘 + logcat
+    │   ├── updatechecker.{h,cpp}      # 在线升级：多镜像清单 / 线路探测 / 下载安装
     │   ├── openapiserver.{h,cpp}      # 开放 API：本机 HTTP/JSON + 网页控制台
     │   ├── rsa.h                      # 自带 RSA(PKCS#1 v1.5)，密码登录用
     │   ├── platformadapter.{h,cpp}    # 平台适配：无边框/标题栏风格/拖动缩放
@@ -133,6 +136,8 @@ src\scripts\build_android.bat        # Windows 主机
 | `--api-lan` / `--api-token <token>` | 开放 API 监听局域网 / 设置访问令牌 |
 | `--password user:pass` | 命令行发起一次密码登录（只用于验证加密与错误映射） |
 | `--reset-cookies` | 清空站点 Cookie，等价于一次全新安装（排障用） |
+| `--update-check` | 启动后立即检查更新（不等自动检查的延迟） |
+| `--update-manifest <url>` | 把更新清单地址指到别处（本地假清单 / 自建镜像），端到端演练用 |
 
 ## 运行日志与开放 API
 
@@ -166,8 +171,46 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 | `/search?keyword=` | 触发搜索（结果用 `/search-results` 读） |
 | `/open-video?bvid=` `/open-settings` `/open-login` `/select-tab?index=N` | 界面导航 |
 | `/download?bvid=&qn=` | 加入下载队列 |
+| `/update` | 在线升级状态（本地/远端版本、进度、更新说明、上次检查时间） |
+| `/check-update` `/download-update` | 触发检查更新 / 开始下载更新包 |
 
 安全边界与福瑞音乐一致：默认只听 `127.0.0.1`；控制类端点拒绝跨站 `Origin/Referer`；CORS 只回显本机来源；局域网模式没有令牌直接拒绝启动。
+
+## 在线升级
+
+清单的唯一事实来源是仓库里的 `src/version.json`，`version` 写最新发布版本，`downloads` 给各平台直链（支持 `{version}` 占位符）：
+
+```json
+{
+  "version": "1.3.0",
+  "desc": "本次更新说明",
+  "history": [{ "version": "1.2.0", "desc": "上一版说明" }],
+  "downloads": {
+    "windows": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-windows-x64.zip"
+  }
+}
+```
+
+检查流程（`core/updatechecker.cpp`）：
+
+1. `GET /repos/spygg/furuibili/releases/latest` 拿最新 tag —— 走 API 不走 CDN，不会读到旧缓存；
+2. 按这个**不可变 tag** 并行拉 raw / 反代 / jsDelivr 各节点的 `src/version.json`，取其中**最大**版本号。只认「第一个返回的」会被某个节点的旧缓存带偏（实测同一时刻各节点能差好几个小版本），所以必须并行取最大值；
+3. 与本地版本做**点分比较**，而不是字符串不等 —— 镜像里的清单比本机旧时不会误报「发现新版本」；
+4. API 被限流或不可达时退回 `main` 分支多镜像；一条都没拉到就如实说「无法获取更新信息」，绝不回退到打包进程序的清单（那份与本地同源，必然谎报「已是最新」）。
+
+下载与安装：
+
+- 下载前对 `github.com` 直链与各反代前缀做 **Range 探测**（只取 2 KB，6 s 超时），按耗时排序成队列，挑最快的开始下载；中途失败自动换下一条，全失败才报错。
+- Android：APK 落在 `AppDataLocation/update/`，经 `FileProvider`（authority 为 `${applicationId}.qtprovider`，见 `AndroidManifest.xml` + `res/xml/file_paths.xml`）转 `content://` 拉起系统安装器；部分 ROM 禁止应用内安装时会提示真实路径，让用户去文件管理器手动装。
+- 桌面：发布物是压缩包，下载到「下载/FuruiBilibiliUpdate/」，随后打开所在目录由用户解压覆盖。
+- `versionCode` 由根 CMakeLists 按 `major*10000+minor*100+patch` 从版本号推导，发版只要改 `core/version.h`，安装器不会因为版本码没变而拒绝覆盖安装。
+
+发版清单（顺序不能反）：
+
+1. 改 `src/core/version.h` 的 `FURUI_APP_VERSION`；
+2. 同步 `src/version.json` 的 `version` / `desc`（把上一版的 `desc` 挪进 `history`）；
+3. 打 tag 触发 CI，产出四个平台产物；
+4. 用户端下次检查即可看到新版本。
 
 ## 已知限制
 
@@ -177,6 +220,8 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
 - **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
 - **移动端未在真机复测**：Android APK 可编译、可签名、清单校验通过，但本轮改动（无边框仅在桌面生效、扫码登录、断点重构）尚未在真机上跑过。
+- **在线升级的桌面端不自动替换程序**：发布物是压缩包，程序只负责下载并打开所在目录，覆盖正在运行的 exe 由用户自己完成（Windows 也锁不住已运行的 exe，自动替换风险更大）。
+- **Android 覆盖安装要求签名一致**：CI 与本地打包都用仓库里的固定 debug keystore，换成别的签名会装不上，安装器只会给一句含糊的「应用未安装」。
 - **只适配竖屏/横屏两种系统朝向**：不监听 `orientation` 做旋转动画，靠窗口尺寸变化自然重排。
 - 依赖哔哩哔哩公开 Web 接口，接口策略变化会导致对应能力失效；失败原因会在界面上如实展示。
 

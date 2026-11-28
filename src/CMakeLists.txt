@@ -49,6 +49,8 @@ qt_add_executable(FuruiBilibili
     core/logger.h
     core/logger.cpp
     core/rsa.h
+    core/updatechecker.h
+    core/updatechecker.cpp
     core/openapiserver.h
     core/openapiserver.cpp
     core/platformadapter.h
@@ -170,7 +172,7 @@ if(ANDROID)
         QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/android-qt6"
         QT_ANDROID_PACKAGE_NAME "cn.furui.bilibili"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 1
+        QT_ANDROID_VERSION_CODE ${FURUI_VERSION_CODE}
         QT_ANDROID_MIN_SDK_VERSION 24
         QT_ANDROID_TARGET_SDK_VERSION 34
         QT_ANDROID_APP_NAME "福瑞哔哩哔哩"

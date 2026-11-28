@@ -1,0 +1,131 @@
+#pragma once
+
+// 在线升级（参照福瑞音乐的 version.json 机制）
+//
+// 流程：
+//   1) 先问 GitHub API 的 /releases/latest 拿最新 tag（不走 CDN，不会读到旧缓存）；
+//      API 不可达（限流/被墙）时才退回 main 分支；
+//   2) 按该 ref 并行拉多镜像的 version.json，取其中最大的版本号——
+//      jsDelivr 各节点对 main 的缓存进度不一致，只认「第一个返回的」会被旧缓存带偏；
+//   3) 与本地版本做点分比较（不能做字符串不等判断：镜像里清单比本机旧时会误报新版本）；
+//   4) 有更新时下载当前平台产物：先 Range 探测各线路挑最快的，下载中途失败顺着队列回退；
+//   5) Android 经 FileProvider 转 content:// 拉起系统安装器；桌面打开安装包所在目录。
+//
+// 清单的唯一定义在仓库 src/version.json，下载地址支持 {version} 占位符。
+#include <QJsonObject>
+#include <QNetworkReply>
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <QStringList>
+#include <QUrl>
+#include <QVariantList>
+#include <memory>
+
+class QNetworkAccessManager;
+
+class UpdateChecker : public QObject
+{
+    Q_OBJECT
+    // 本地版本（唯一来源是 core/version.h 的 FURUI_APP_VERSION）
+    Q_PROPERTY(QString localVersion READ localVersion CONSTANT)
+    // 当前平台的展示名，用于状态文案与文件名
+    Q_PROPERTY(QString platformName READ platformName CONSTANT)
+    // 远端最新版本（检查成功后有效）
+    Q_PROPERTY(QString remoteVersion READ remoteVersion NOTIFY stateChanged)
+    // 最新版本的更新说明
+    Q_PROPERTY(QString changelog READ changelog NOTIFY stateChanged)
+    // 历史版本 [{version, desc}, ...]
+    Q_PROPERTY(QVariantList history READ history NOTIFY stateChanged)
+    Q_PROPERTY(bool checking READ checking NOTIFY stateChanged)
+    Q_PROPERTY(bool downloading READ downloading NOTIFY stateChanged)
+    // 远端版本是否真的比本地新（界面据此决定「下载更新」是否可用）
+    Q_PROPERTY(bool hasUpdate READ hasUpdate NOTIFY stateChanged)
+    // 下载进度 0..100；总大小未知时为 -1
+    Q_PROPERTY(int progress READ progress NOTIFY stateChanged)
+    // 下载完成后安装包落盘路径
+    Q_PROPERTY(QString downloadedPath READ downloadedPath NOTIFY stateChanged)
+    // 检查结论的补充说明：无更新是「已是最新版本」，失败是失败原因，检查中为空。
+    // 「一条清单都没拉到」和「确实是最新」必须能区分，否则断网也写「已是最新版本」
+    Q_PROPERTY(QString lastResult READ lastResult NOTIFY stateChanged)
+
+public:
+    static UpdateChecker *instance();
+    explicit UpdateChecker(QObject *parent = nullptr);
+
+    QString localVersion() const;
+    QString platformName() const;
+    QString remoteVersion() const { return m_remoteVersion; }
+    QString changelog() const { return m_changelog; }
+    QVariantList history() const { return m_history; }
+    bool checking() const { return m_checking; }
+    bool downloading() const { return m_downloading; }
+    bool hasUpdate() const;
+    int progress() const { return m_progress; }
+    QString downloadedPath() const { return m_downloadedPath; }
+    QString lastResult() const { return m_lastResult; }
+
+    // 排障用：把清单地址指到别处（本地假清单、自建镜像），空串表示恢复默认。
+    // 只能改「从哪儿读清单」，下载地址仍由清单里的 downloads 决定，便于端到端演练。
+    void setManifestOverride(const QString &url);
+
+    // 拉清单并与本地版本比较，结果经 checkFinished 通知
+    Q_INVOKABLE void checkForUpdates();
+    // 下载当前平台更新包；下载中再调用＝重新下载（作废旧请求从头再来）
+    Q_INVOKABLE void downloadUpdate();
+    // 取消下载并复位状态
+    Q_INVOKABLE void cancelDownload();
+    // 下载完成后触发：Android 拉起安装器；桌面打开所在目录
+    Q_INVOKABLE void installUpdate();
+    // 打开更新包所在目录（桌面文件管理器 / Android 文件管理器）
+    Q_INVOKABLE void openDownloadFolder();
+
+signals:
+    void stateChanged();
+    // message 为空表示成功；无更新时是「已是最新版本」，失败时是错误描述
+    void checkFinished(bool hasUpdate, const QString &message);
+    void downloadFinished(const QString &path);
+    void downloadFailed(const QString &error);
+    // 给界面做轻提示（安装结果、复制路径等），不打断操作
+    void notice(const QString &text);
+
+private:
+    // 一轮检查里并行拉清单的共享状态
+    struct FetchState;
+    // 下载前并行探测各线路的共享状态
+    struct ProbeState;
+
+    void probeLatestRelease();
+    void fetchManifests(const QUrl &url);
+    void fetchFrom(const QList<QUrl> &urls, const QString &apiVersion);
+    void finishCheck(const std::shared_ptr<FetchState> &state);
+    bool applyManifest(const QJsonObject &obj);
+
+    QString downloadUrlFor(const QString &version) const;
+    QStringList downloadCandidates(const QString &version) const;
+    void probeAndDownload(const QStringList &candidates, quint64 gen);
+    void startDownload(const QString &url, quint64 gen);
+    void downloadNextCandidate();
+    QString targetPath() const;
+
+    // 发一个 GET，body 有上限（清单很小，避免被异常响应撑爆内存）
+    QNetworkReply *get(const QUrl &url, int timeoutMs);
+
+    QNetworkAccessManager *m_net = nullptr;
+    QString m_manifestOverride;
+
+    QString m_remoteVersion;
+    QString m_changelog;
+    QVariantList m_history;
+    QString m_downloadUrlFromManifest;   // 清单给的本平台直链（优先级高于按产物名拼）
+    QStringList m_queue;                 // 探测后按耗时排序的线路，失败时依次回退
+    int m_queueIndex = 0;
+    // 「重新下载」时递增：让旧探测/旧下载的迟到回调全部作废，避免抢答或写同一个文件
+    quint64 m_gen = 0;
+    QPointer<QNetworkReply> m_downloadReply;
+    bool m_checking = false;
+    bool m_downloading = false;
+    int m_progress = 0;
+    QString m_downloadedPath;
+    QString m_lastResult;
+};
