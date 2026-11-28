@@ -10,6 +10,7 @@
 #include "core/accountmanager.h"
 #include "core/appsettings.h"
 #include "core/biliclient.h"
+#include "core/downloadmanager.h"
 #include "core/imageprovider.h"
 #include "core/mediaproxy.h"
 #include "core/platformadapter.h"
@@ -38,10 +39,13 @@ int main(int argc, char *argv[])
     QCommandLineOption settingsOption(QStringLiteral("settings"), QStringLiteral("打开设置页"));
     QCommandLineOption loginOption(QStringLiteral("login"), QStringLiteral("打开登录页"));
     QCommandLineOption maxOption(QStringLiteral("max"), QStringLiteral("窗口最大化启动"));
+    QCommandLineOption downloadOption(QStringLiteral("download"),
+                                      QStringLiteral("直接下载指定视频（BV 号）"),
+                                      QStringLiteral("bvid"));
     QCommandLineOption delayOption(QStringLiteral("delay"), QStringLiteral("截图前等待毫秒"),
                                    QStringLiteral("ms"), QStringLiteral("4000"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
-                       loginOption, maxOption, delayOption});
+                       loginOption, maxOption, downloadOption, delayOption});
     parser.process(app);
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -50,6 +54,7 @@ int main(int argc, char *argv[])
     AppSettings settings;
     BiliClient client(&proxy);
     AccountManager account(&client);
+    DownloadManager download(&client);
 
     Theme::setInitialScale(settings.carMode() ? 1.15 : 1.0);
 
@@ -61,6 +66,7 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Bili"), &client);
     context->setContextProperty(QStringLiteral("Settings"), &settings);
     context->setContextProperty(QStringLiteral("Account"), &account);
+    context->setContextProperty(QStringLiteral("Download"), &download);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
@@ -112,6 +118,15 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(loginOption))
         QMetaObject::invokeMethod(root, "openLogin");
+
+    if (parser.isSet(downloadOption)) {
+        root->setProperty("currentTab", 3);
+        const QStringList list = parser.values(downloadOption);
+        for (const QString &bvid : list)
+            download.enqueueBvid(bvid, 64);
+        // 二次运行同一 BV 时任务已存在，这里顺带续传，方便命令行验证断点
+        QTimer::singleShot(600, &download, &DownloadManager::resumeAll);
+    }
 
     if (parser.isSet(shotOption)) {
         const QString path = parser.value(shotOption);

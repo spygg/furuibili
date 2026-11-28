@@ -22,7 +22,8 @@ ApplicationWindow {
     readonly property real safeTop: mobile && insets ? insets.top : 0
     readonly property real safeBottom: mobile && insets ? insets.bottom : 0
 
-    readonly property var tabTitles: [qsTr("首页"), qsTr("排行"), qsTr("搜索"), qsTr("我的")]
+    readonly property var tabTitles: [qsTr("首页"), qsTr("排行"), qsTr("搜索"),
+                                      qsTr("下载"), qsTr("我的")]
 
     // 形态断点：
     //   车机横屏 1920x720、分屏（横屏一半）960x720 → 左侧 rail + 多列网格
@@ -166,7 +167,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         onClicked: {
                             if (Account.loggedIn)
-                                window.currentTab = 3
+                                window.currentTab = 4
                             else
                                 window.openLogin()
                         }
@@ -257,12 +258,19 @@ ApplicationWindow {
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                         }
 
+                        PageDownload {
+                            id: downloadPage
+                            wide: window.wide
+                            onVideoRequested: (bvid) => window.openVideo(bvid)
+                        }
+
                         PageMine {
                             id: minePage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                             onSettingsRequested: window.openSettings()
                             onLoginRequested: window.openLogin()
+                            onDownloadRequested: window.currentTab = 3
                         }
                     }
 

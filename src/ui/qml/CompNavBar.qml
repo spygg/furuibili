@@ -11,6 +11,7 @@ Item {
         { label: "首页", icon: "assets/ic_home.svg" },
         { label: "排行", icon: "assets/ic_rank.svg" },
         { label: "搜索", icon: "assets/ic_search.svg" },
+        { label: "下载", icon: "assets/ic_download.svg" },
         { label: "我的", icon: "assets/ic_mine.svg" }
     ]
 
@@ -45,11 +46,29 @@ Item {
                 anchors.centerIn: parent
                 spacing: nav.wide ? Theme.px(4) : Theme.px(3)
 
-                Glyph {
-                    source: nav.tabs[index].icon
-                    size: nav.wide ? Theme.px(24) : Theme.px(22)
-                    color: nav.current === index ? Theme.pink : Theme.sub
+                Item {
+                    width: Theme.px(24)
+                    height: Theme.px(24)
                     anchors.horizontalCenter: parent.horizontalCenter
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: nav.tabs[index].icon
+                        size: nav.wide ? Theme.px(24) : Theme.px(22)
+                        color: nav.current === index ? Theme.pink : Theme.sub
+                    }
+
+                    // 下载 tab：有排队或在跑的任务时点一个小红点
+                    Rectangle {
+                        visible: nav.tabs[index].label === "下载"
+                                 && (Download.activeCount + Download.waitingCount) > 0
+                        width: Theme.px(7)
+                        height: width
+                        radius: width / 2
+                        color: Theme.pink
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                    }
                 }
 
                 Text {

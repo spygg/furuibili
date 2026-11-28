@@ -22,6 +22,7 @@
 | 评论 / 相关推荐 | `v2/reply`（含楼中楼结构）、`archive/related` |
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |
 | 本地库 | 观看历史、收藏、搜索历史，全部存 `QSettings`，不需要账号 |
+| 视频下载 | `playurl?fnval=1` 单文件 MP4 直链下载：任务队列 + 并发上限、`.part` + `Range` 断点续传、暂停/继续/重试/移除、`durl` 多段顺次追加、任务列表持久化；视频页可下当前分P，首页/搜索的卡片只给 BV 号时先拉 `view` 补 cid 与标题 |
 | 车机适配 | 横屏（1920×720）/ 竖屏（720×1920）/ 分屏（960×720）三形态断点；侧栏导航 ↔ 底部标签栏自动切换；字号可「车机模式」整体放大 |
 | 桌面无边框 | `Qt.FramelessWindowHint` + 自绘标题栏（拖动 / 双击最大化 / 最小化-最大化-关闭）+ 八向缩放热区；`startSystemMove/Resize` 不可用时退化为手工移动 |
 | 播放器 UI | 沉浸式播放区、进度条、倍速挡位、弹幕开关、全屏、相关推荐侧栏 |
@@ -88,6 +89,7 @@ src\scripts\build_android.bat        # Windows 主机
     │   ├── mediaproxy.{h,cpp}         # 本地 HTTP 中转（补 Referer、透传 Range）
     │   ├── imageprovider.{h,cpp}      # image://bili 异步封面 + image://qr 二维码
     │   ├── danmaku.{h,cpp}            # 弹幕解压与解析
+    │   ├── downloadmanager.{h,cpp}    # 视频下载：队列/续传/暂停/持久化
     │   ├── appsettings.{h,cpp}        # 本地偏好 / 历史 / 收藏 / 搜索历史
     │   ├── variantlistmodel.{h,cpp}   # 通用列表模型
     │   └── 3rd/qrcodegen.{hpp,cpp}    # 二维码生成（MIT，源码内嵌）
@@ -97,7 +99,7 @@ src\scripts\build_android.bat        # Windows 主机
     │       ├── Main.qml               # 窗口外壳 + 形态断点 + 覆盖层
     │       ├── TitleBar.qml           # 无边框桌面自绘标题栏
     │       ├── ResizeHandle.qml       # 八向缩放热区
-    │       ├── Page{Home,Rank,Search,Mine,Video,Login,Settings}.qml
+    │       ├── Page{Home,Rank,Search,Mine,Video,Login,Settings,Download}.qml
     │       ├── Comp*.qml              # 顶栏/导航/卡片/网格/轮播/弹幕/评论/开关/滑块
     │       └── assets/*.svg           # 单色图标（运行时着色）
     ├── platform/android-qt6/           # Manifest / res / gradle.properties / 签名用 debug keystore
@@ -115,12 +117,15 @@ src\scripts\build_android.bat        # Windows 主机
 | `--tab N` | 启动即切到第 N 个标签页 |
 | `--video BV1xx` | 启动即打开指定视频 |
 | `--settings` / `--login` | 启动即打开设置页 / 登录页 |
+| `--download BV1xx` | 直接下载指定视频（可重复多次，用于验证并发与续传） |
 | `--shot <png> --delay <ms>` | 等待若干毫秒后截图并退出 |
 | `--max` | 最大化启动 |
 
 ## 已知限制
 
 - **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
+- **下载只做单文件 MP4，不做 DASH 合并**：`fnval=1` 的 `durl` 是音视频合一文件，各端都能直接播放；1080P+ 的高码率档只有 DASH（音视频分离），合并需要 FFmpeg，而 FFmpeg 在 Android 上没有一个可靠的随包分发方式，所以没有引入。需要更高画质时下载会落到服务端给的 MP4 档位。
+- **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。
 - **移动端未在真机复测**：Android APK 可编译、可签名、清单校验通过，但本轮改动（无边框仅在桌面生效、扫码登录、断点重构）尚未在真机上跑过。
 - **只适配竖屏/横屏两种系统朝向**：不监听 `orientation` 做旋转动画，靠窗口尺寸变化自然重排。

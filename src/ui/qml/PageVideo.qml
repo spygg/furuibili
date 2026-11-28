@@ -398,6 +398,48 @@ Item {
                     }
                 }
 
+                // 下载当前分P（走单文件 MP4 直链，带断点续传）
+                Rectangle {
+                    width: Theme.px(84)
+                    height: Theme.px(32)
+                    radius: height / 2
+                    color: Theme.card
+                    border.width: 1
+                    border.color: Theme.line
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: Theme.px(5)
+                        Glyph {
+                            source: "assets/ic_download.svg"
+                            size: Theme.px(13)
+                            color: Theme.sub
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("下载")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(11)
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            var p = page.currentPage
+                            Download.enqueue({
+                                bvid: page.bvid,
+                                cid: p ? String(p.cid) : "",
+                                title: page.info.title || "",
+                                cover: page.info.cover || "",
+                                up: page.info.ownerName || "",
+                                pageTitle: (p && page.pages.length > 1) ? p.title : ""
+                            }, Settings.quality)
+                        }
+                    }
+                }
+
                 Rectangle {
                     width: Theme.px(84)
                     height: Theme.px(32)

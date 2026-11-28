@@ -36,6 +36,27 @@ QVariantMap VariantListModel::get(int row) const
     return m_items.at(row).toMap();
 }
 
+void VariantListModel::updateItem(int row, const QVariantMap &patch)
+{
+    if (row < 0 || row >= m_items.size() || patch.isEmpty())
+        return;
+
+    QVariantMap map = m_items.at(row).toMap();
+    bool changed = false;
+    for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
+        if (map.value(it.key()) != it.value()) {
+            map.insert(it.key(), it.value());
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+
+    m_items[row] = map;
+    // roles 传空 QVector 表示"所有 role 都可能变"，QML 会重新读取当前可见项
+    emit dataChanged(index(row), index(row), {});
+}
+
 void VariantListModel::clear()
 {
     if (m_items.isEmpty())

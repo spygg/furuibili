@@ -1,0 +1,144 @@
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QStringList>
+#include <QVector>
+
+#include "variantlistmodel.h"
+
+class BiliClient;
+class QFile;
+class QNetworkAccessManager;
+class QNetworkReply;
+class QNetworkRequest;
+class QTimer;
+
+// 视频下载
+//
+// 走 playurl 的 fnval=1 单文件 MP4 直链（durl），不做 DASH 音视频分离合并：
+// 合并需要 FFmpeg，而 FFmpeg 在不同平台上没有可靠的分发方式（Android 尤其），
+// 单文件 MP4 在所有端都能直接播放，够用且零依赖。
+//
+// 能力：多任务队列 + 并发上限、断点续传（.part + Range）、暂停/继续/重试、
+// 分段（durl 多段）顺次追加、任务列表持久化（重启后变暂停态，可继续）。
+class DownloadManager : public QObject
+{
+    Q_OBJECT
+
+    Q_PROPERTY(VariantListModel *tasks READ tasks CONSTANT)
+    Q_PROPERTY(QString saveDir READ saveDir WRITE setSaveDir NOTIFY saveDirChanged)
+    Q_PROPERTY(int maxConcurrent READ maxConcurrent WRITE setMaxConcurrent NOTIFY maxConcurrentChanged)
+    Q_PROPERTY(int activeCount READ activeCount NOTIFY statsChanged)
+    Q_PROPERTY(int waitingCount READ waitingCount NOTIFY statsChanged)
+    Q_PROPERTY(int doneCount READ doneCount NOTIFY statsChanged)
+    Q_PROPERTY(QString defaultSaveDir READ defaultSaveDir CONSTANT)
+
+public:
+    explicit DownloadManager(BiliClient *client, QObject *parent = nullptr);
+    ~DownloadManager() override;
+
+    VariantListModel *tasks() { return &m_tasks; }
+
+    QString saveDir() const { return m_saveDir; }
+    void setSaveDir(const QString &dir);
+
+    int maxConcurrent() const { return m_maxConcurrent; }
+    void setMaxConcurrent(int value);
+
+    int activeCount() const;
+    int waitingCount() const;
+    int doneCount() const;
+
+    QString defaultSaveDir() const;
+
+    // video 支持 { bvid, cid, title, cover, up, pageTitle }；
+    // 缺 cid 时会先拉一次 view 补齐（首页/搜索卡片直接下载就靠这个）。
+    Q_INVOKABLE void enqueue(const QVariantMap &video, int qn = 0);
+    Q_INVOKABLE void enqueueBvid(const QString &bvid, int qn = 0);
+
+    Q_INVOKABLE void pause(int row);
+    Q_INVOKABLE void resume(int row);
+    Q_INVOKABLE void cancel(int row);
+    Q_INVOKABLE void retry(int row);
+    Q_INVOKABLE void openFile(int row) const;
+    Q_INVOKABLE void openFolder() const;
+    Q_INVOKABLE void clearFinished(bool deleteFiles = false);
+    Q_INVOKABLE void pauseAll();
+    Q_INVOKABLE void resumeAll();
+    Q_INVOKABLE bool hasTask(const QString &bvid, const QString &cid) const;
+
+    Q_INVOKABLE QString sizeText(qint64 bytes) const;
+    Q_INVOKABLE QString speedText(qint64 bytesPerSec) const;
+    Q_INVOKABLE QString etaText(qint64 seconds) const;
+
+signals:
+    void saveDirChanged();
+    void maxConcurrentChanged();
+    void statsChanged();
+    void notify(const QString &message);
+
+private:
+    struct Task {
+        QString id;
+        QString bvid;
+        QString cid;
+        QString title;
+        QString cover;
+        QString up;
+        int qn = 64;
+        QString quality;
+        // queued / downloading / paused / done / error
+        QString state = QStringLiteral("queued");
+        qint64 received = 0;
+        qint64 total = 0;
+        qint64 speed = 0;
+        qint64 doneBefore = 0;   // 已完成分段累计字节
+        qint64 segReceived = 0;  // 当前分段已收字节
+        qint64 lastReceived = 0; // 速度采样
+        QString file;
+        QString error;
+        QStringList segments;    // durl 列表
+        QVector<qint64> segSizes;
+        int segIndex = 0;
+        bool codeChecked = false;
+
+        QString partPath() const { return file + QStringLiteral(".part"); }
+    };
+
+    int rowOf(const QString &id) const;
+    QVariantMap toMap(const Task &task) const;
+    void refresh(const QString &id);
+    void refreshAll();
+    void rebuildModel();
+
+    void startNext();
+    void startTask(const QString &id);
+    void resolveMeta(const QString &id);
+    void resolveSegments(const QString &id);
+    void fetchSegment(const QString &id);
+    void onSegmentFinished(const QString &id);
+    void failTask(const QString &id, const QString &message);
+    void stopTask(const QString &id);
+
+    void tick();
+    void save() const;
+    void load();
+    void applyHeaders(QNetworkRequest &request) const;
+    QString uniqueFilePath(const QString &dir, const QString &base) const;
+    static QString sanitize(const QString &name);
+
+    BiliClient *m_client = nullptr;
+    QNetworkAccessManager *m_nam = nullptr;
+    QTimer *m_tick = nullptr;
+    VariantListModel m_tasks;
+    QVector<Task> m_items;
+    QHash<QString, QNetworkReply *> m_replies;
+    QHash<QString, QFile *> m_files;
+
+    QString m_saveDir;
+    int m_maxConcurrent = 3;
+    int m_seq = 0;
+    int m_refreshCounter = 0;
+    int m_saveCounter = 0;
+};

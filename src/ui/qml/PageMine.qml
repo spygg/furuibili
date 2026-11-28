@@ -7,6 +7,7 @@ Item {
     signal videoRequested(string bvid)
     signal settingsRequested()
     signal loginRequested()
+    signal downloadRequested()
     readonly property int cellMinWidth: wide ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
 
@@ -248,8 +249,9 @@ Item {
 
                 Repeater {
                     model: [
-                        { label: "设置", hint: "画质 / 弹幕 / 车机模式" },
-                        { label: "关于福瑞哔哩哔哩", hint: "Qt 6 + QML 客户端" }
+                        { label: "我的下载", hint: qsTr("任务队列与已下载文件"), action: "download" },
+                        { label: "设置", hint: qsTr("画质 / 弹幕 / 车机模式"), action: "settings" },
+                        { label: "关于福瑞哔哩哔哩", hint: qsTr("Qt 6 + QML 客户端"), action: "settings" }
                     ]
 
                     delegate: Rectangle {
@@ -288,7 +290,12 @@ Item {
 
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: page.settingsRequested()
+                            onClicked: {
+                                if (modelData.action === "download")
+                                    page.downloadRequested()
+                                else
+                                    page.settingsRequested()
+                            }
                         }
                     }
                 }

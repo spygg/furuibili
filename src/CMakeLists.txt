@@ -62,6 +62,8 @@ qt_add_executable(FuruiBilibili
     core/appsettings.cpp
     core/danmaku.h
     core/danmaku.cpp
+    core/downloadmanager.h
+    core/downloadmanager.cpp
     core/variantlistmodel.h
     core/variantlistmodel.cpp
 
@@ -106,6 +108,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageVideo.qml
         ui/qml/PageLogin.qml
         ui/qml/PageSettings.qml
+        ui/qml/PageDownload.qml
     RESOURCES
         ui/qml/assets/logo.svg
         ui/qml/assets/ic_home.svg
@@ -126,6 +129,9 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/assets/ic_close.svg
         ui/qml/assets/ic_min.svg
         ui/qml/assets/ic_max.svg
+        ui/qml/assets/ic_download.svg
+        ui/qml/assets/ic_folder.svg
+        ui/qml/assets/ic_trash.svg
 )
 
 set_target_properties(FuruiBilibili PROPERTIES

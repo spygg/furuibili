@@ -1,0 +1,441 @@
+import QtQuick
+import BiliQml
+
+// 下载管理：任务队列、进度、暂停/继续/移除、打开目录
+Item {
+    id: page
+    property bool wide: false
+
+    signal videoRequested(string bvid)
+
+    readonly property int sideMargin: wide ? 28 : Theme.margin
+    readonly property int activeCount: Download.activeCount
+    readonly property int totalCount: Download.tasks.count
+
+    function stateLabel(state, speed, eta) {
+        if (state === "queued")
+            return qsTr("排队中")
+        if (state === "downloading")
+            return eta ? (speed + " · 剩余 " + eta) : speed
+        if (state === "paused")
+            return qsTr("已暂停")
+        if (state === "done")
+            return qsTr("已完成")
+        if (state === "error")
+            return qsTr("下载失败")
+        return state
+    }
+
+    function detailText(state, speed, eta, received, total, error) {
+        if (state === "error")
+            return error || qsTr("下载失败")
+        if (state === "done")
+            return qsTr("已完成 · %1").arg(total)
+        if (state === "paused")
+            return qsTr("已暂停 · %1 / %2").arg(received).arg(total)
+        if (state === "queued")
+            return qsTr("排队中")
+        if (state === "downloading") {
+            var text = speed
+            if (eta)
+                text += " · 剩余 " + eta
+            if (total && total !== "--")
+                text += " · " + received + " / " + total
+            return text
+        }
+        return state
+    }
+
+    // ------------------------------------------------------------ 顶部信息 ----
+    Item {
+        id: header
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        height: headCol.height + Theme.px(18)
+
+        Column {
+            id: headCol
+            x: page.sideMargin
+            width: parent.width - page.sideMargin * 2
+            anchors.bottom: parent.bottom
+            spacing: Theme.px(8)
+
+            // 保存目录
+            Row {
+                width: parent.width
+                spacing: Theme.px(6)
+
+                Glyph {
+                    source: "assets/ic_folder.svg"
+                    size: Theme.px(14)
+                    color: Theme.sub
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                    id: dirText
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, parent.width - Theme.px(110))
+                    text: Download.saveDir
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(11)
+                    elide: Text.ElideMiddle
+                }
+
+                Rectangle {
+                    width: Theme.px(46)
+                    height: Theme.px(24)
+                    radius: height / 2
+                    color: dirMouse.containsMouse ? Theme.pinkSoft : Theme.card
+                    border.width: 1
+                    border.color: Theme.line
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("打开")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(10)
+                    }
+                    MouseArea {
+                        id: dirMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: Download.openFolder()
+                    }
+                }
+            }
+
+            // 统计 + 批量操作
+            Item {
+                width: parent.width
+                height: Theme.px(26)
+
+                Text {
+                    id: statsText
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: page.totalCount === 0
+                          ? qsTr("暂无下载任务")
+                          : qsTr("共 %1 项 · 已完成 %2").arg(page.totalCount).arg(Download.doneCount)
+                    color: Theme.faint
+                    font.pixelSize: Theme.px(11)
+                }
+
+                Row {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(8)
+
+                    Rectangle {
+                        width: Theme.px(76)
+                        height: Theme.px(26)
+                        radius: height / 2
+                        visible: page.activeCount > 0 || Download.waitingCount > 0
+                        color: allMouse.containsMouse ? Theme.pinkSoft : Theme.card
+                        border.width: 1
+                        border.color: Theme.line
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: page.activeCount > 0 || Download.waitingCount > 0
+                                  ? qsTr("全部暂停") : qsTr("全部继续")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(10)
+                        }
+                        MouseArea {
+                            id: allMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: page.activeCount > 0 || Download.waitingCount > 0
+                                       ? Download.pauseAll() : Download.resumeAll()
+                        }
+                    }
+
+                    Rectangle {
+                        width: Theme.px(76)
+                        height: Theme.px(26)
+                        radius: height / 2
+                        visible: Download.doneCount > 0
+                        color: clearMouse.containsMouse ? Theme.pinkSoft : Theme.card
+                        border.width: 1
+                        border.color: Theme.line
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: qsTr("清空已完成")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(10)
+                        }
+                        MouseArea {
+                            id: clearMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: Download.clearFinished(false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 列表 ----
+    // 宽屏按列排，避免车机上千像素宽的卡片被一条进度条拉通
+    readonly property int columns: Math.max(1, Math.min(3, Math.floor(list.width / Theme.px(480))))
+
+    GridView {
+        id: list
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: header.bottom
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: page.sideMargin
+        anchors.rightMargin: page.sideMargin
+        clip: true
+        model: Download.tasks
+        boundsBehavior: Flickable.StopAtBounds
+        cellWidth: Math.floor(width / page.columns)
+        cellHeight: Theme.px(112) + Theme.px(9)
+
+        delegate: Rectangle {
+            id: card
+            width: list.cellWidth - Theme.px(9)
+            height: Theme.px(112)
+            radius: Theme.radius
+            color: Theme.card
+            border.width: 1
+            border.color: model.state === "error" ? "#F5C2C7"
+                                                  : (model.state === "downloading" ? Theme.pink : Theme.line)
+
+            readonly property string state: model.state || ""
+
+            // 封面
+            RoundedImage {
+                id: thumb
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                width: Theme.px(112)
+                height: Theme.px(70)
+                radius: Theme.radiusSmall
+                source: model.cover ? Bili.cover(model.cover, 320) : ""
+                placeholder: Theme.pinkSoft
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: if (model.bvid) page.videoRequested(model.bvid)
+                }
+            }
+
+            // 文本区
+            Column {
+                id: info
+                anchors.left: thumb.right
+                anchors.leftMargin: Theme.px(12)
+                anchors.right: actions.left
+                anchors.rightMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.px(3)
+
+                Text {
+                    width: parent.width
+                    text: model.title
+                    color: Theme.text
+                    font.pixelSize: Theme.px(12)
+                    font.bold: true
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.12
+                }
+
+                Text {
+                    width: parent.width
+                    text: [model.up, model.quality].filter(function (v) {
+                        return v && v.length > 0
+                    }).join(" · ")
+                    color: Theme.faint
+                    font.pixelSize: Theme.px(10)
+                    elide: Text.ElideRight
+                }
+
+                Item { width: 1; height: Theme.px(2) }
+
+                // 进度条
+                Rectangle {
+                    width: parent.width
+                    height: Theme.px(4)
+                    radius: height / 2
+                    color: Theme.line
+
+                    Rectangle {
+                        width: parent.width * (model.progress || 0)
+                        height: parent.height
+                        radius: parent.radius
+                        color: card.state === "paused" ? Theme.sub : Theme.pink
+                        Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.Linear } }
+                    }
+                }
+
+                Text {
+                    width: parent.width
+                    text: page.detailText(card.state, model.speedText, model.etaText,
+                                          model.sizeText, model.totalText, model.error)
+                    color: card.state === "error" ? "#D9534F"
+                                                  : (card.state === "done" ? Theme.pink : Theme.sub)
+                    font.pixelSize: Theme.px(10)
+                    elide: Text.ElideRight
+                }
+            }
+
+            // 操作按钮
+            Column {
+                id: actions
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.px(6)
+
+                // 主操作：暂停 / 继续
+                Rectangle {
+                    width: Theme.px(30)
+                    height: Theme.px(30)
+                    radius: width / 2
+                    visible: card.state === "downloading" || card.state === "queued"
+                             || card.state === "paused" || card.state === "error"
+                    color: mainMouse.containsMouse ? Theme.pinkSoft : Theme.bg
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: (card.state === "downloading" || card.state === "queued")
+                                ? "assets/ic_pause.svg" : "assets/ic_play.svg"
+                        size: Theme.px(12)
+                        color: Theme.pink
+                    }
+                    MouseArea {
+                        id: mainMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            if (card.state === "downloading" || card.state === "queued")
+                                Download.pause(index)
+                            else if (card.state === "error")
+                                Download.retry(index)
+                            else
+                                Download.resume(index)
+                        }
+                    }
+                }
+
+                // 已完成：打开文件
+                Rectangle {
+                    width: Theme.px(30)
+                    height: Theme.px(30)
+                    radius: width / 2
+                    visible: card.state === "done"
+                    color: openMouse.containsMouse ? Theme.pinkSoft : Theme.bg
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_play.svg"
+                        size: Theme.px(12)
+                        color: Theme.pink
+                    }
+                    MouseArea {
+                        id: openMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: Download.openFile(index)
+                    }
+                }
+
+                // 移除
+                Rectangle {
+                    width: Theme.px(30)
+                    height: Theme.px(30)
+                    radius: width / 2
+                    color: removeMouse.containsMouse ? "#FDECEC" : Theme.bg
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_trash.svg"
+                        size: Theme.px(13)
+                        color: removeMouse.containsMouse ? "#D9534F" : Theme.sub
+                    }
+                    MouseArea {
+                        id: removeMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: Download.cancel(index)
+                    }
+                }
+            }
+        }
+    }
+
+    // 空状态
+    Column {
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: Theme.px(30)
+        spacing: Theme.px(10)
+        visible: page.totalCount === 0
+
+        Glyph {
+            source: "assets/ic_download.svg"
+            size: Theme.px(44)
+            color: Theme.pinkSoft
+            anchors.horizontalCenter: parent.horizontalCenter
+        }
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: qsTr("还没有下载任务")
+            color: Theme.text
+            font.pixelSize: Theme.px(13)
+            font.bold: true
+        }
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: qsTr("在视频页点「下载」，或把已下载的视频留在这里")
+            color: Theme.faint
+            font.pixelSize: Theme.px(11)
+        }
+    }
+
+    // 轻提示
+    Rectangle {
+        id: toast
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Theme.px(24)
+        width: toastText.width + Theme.px(28)
+        height: Theme.px(34)
+        radius: height / 2
+        color: "#CC1F1F26"
+        opacity: 0
+        visible: opacity > 0
+
+        Text {
+            id: toastText
+            anchors.centerIn: parent
+            color: "white"
+            font.pixelSize: Theme.px(11)
+        }
+
+        Behavior on opacity { NumberAnimation { duration: 180 } }
+        Timer {
+            id: toastTimer
+            interval: 2200
+            onTriggered: toast.opacity = 0
+        }
+    }
+
+    Connections {
+        target: Download
+        function onNotify(message) {
+            toastText.text = message
+            toast.opacity = 1
+            toastTimer.restart()
+        }
+    }
+}

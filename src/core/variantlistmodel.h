@@ -21,6 +21,8 @@ public:
     int count() const { return m_items.size(); }
 
     Q_INVOKABLE QVariantMap get(int row) const;
+    // 局部更新某一行（下载进度这类高频刷新用，避免整表 reset 导致滚动位置丢失）
+    Q_INVOKABLE void updateItem(int row, const QVariantMap &patch);
 
 public slots:
     void clear();
