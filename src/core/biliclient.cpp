@@ -296,7 +296,7 @@ void BiliClient::getJson(const QString &url, std::function<void(const QJsonObjec
         reply->deleteLater();
 
         auto fail = [&](const QString &message) {
-            qWarning("[api] %s 失败：%s", qPrintable(tag), qPrintable(message));
+            qWarning("[api] %s 失败：%s", qUtf8Printable(tag), qUtf8Printable(message));
             if (onFail)
                 onFail(message);
             else
@@ -325,7 +325,7 @@ void BiliClient::getJson(const QString &url, std::function<void(const QJsonObjec
             fail(QStringLiteral("接口返回 %1：%2").arg(code).arg(message));
             return;
         }
-        qInfo("[api] %s OK（code=%d）", qPrintable(tag), code);
+        qInfo("[api] %s OK（code=%d）", qUtf8Printable(tag), code);
         if (onOk)
             onOk(obj);
     });
@@ -346,14 +346,14 @@ void BiliClient::getBinary(const QString &url, std::function<void(const QByteArr
 
         if (netError != QNetworkReply::NoError) {
             const QString message = QStringLiteral("网络请求失败：%1").arg(text);
-            qWarning("[api] %s 失败：%s", qPrintable(tag), qPrintable(message));
+            qWarning("[api] %s 失败：%s", qUtf8Printable(tag), qUtf8Printable(message));
             if (onFail)
                 onFail(message);
             else
                 setError(message);
             return;
         }
-        qInfo("[api] %s OK（%d 字节）", qPrintable(tag), int(data.size()));
+        qInfo("[api] %s OK（%d 字节）", qUtf8Printable(tag), int(data.size()));
         if (onOk)
             onOk(data);
     });
@@ -532,7 +532,7 @@ void BiliClient::requestRecommend(int attempt)
             if (attempt == 0 && !m_retriedRisk) {
                 // 典型是 buvid 过期 / 新设备风控：重取 buvid + 重新签名再试一次
                 m_retriedRisk = true;
-                qWarning("[home] 推荐流失败（%s），重新获取 buvid 后重试", qPrintable(message));
+                qWarning("[home] 推荐流失败（%s），重新获取 buvid 后重试", qUtf8Printable(message));
                 m_mixinKey.clear();
                 refreshBuvid([this](bool) {
                     ensureWbi([this] { requestRecommend(1); });
@@ -547,7 +547,7 @@ void BiliClient::requestRecommend(int attempt)
 // 热门接口对游客友好得多，实测新装设备也能拿到内容，总比空首页强。
 void BiliClient::loadFallbackHome(const QString &reason)
 {
-    qWarning("[home] 改用热门兜底：%s", qPrintable(reason));
+    qWarning("[home] 改用热门兜底：%s", qUtf8Printable(reason));
     const QString url = QStringLiteral("%1%2?ps=20&pn=1").arg(kApiHome, kPopularPath);
     getJson(
         url,
@@ -846,14 +846,14 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
         result.insert(QStringLiteral("length"), data.value(QStringLiteral("timelength")).toVariant().toLongLong());
         result.insert(QStringLiteral("size"), first.value(QStringLiteral("size")).toVariant().toLongLong());
         result.insert(QStringLiteral("qualities"), options);
-        qInfo("[play] %s 解析完成 qn=%d size=%lld", qPrintable(bvid), requestQn,
+        qInfo("[play] %s 解析完成 qn=%d size=%lld", qUtf8Printable(bvid), requestQn,
               static_cast<long long>(first.value(QStringLiteral("size")).toVariant().toLongLong()));
         emit playResolved(result);
     }, [this, bvid](const QString &message) {
         m_playLoading = false;
         emit playLoadingChanged();
         setError(QStringLiteral("取流失败：%1").arg(message));
-        qWarning("[play] %s 取流失败：%s", qPrintable(bvid), qPrintable(message));
+        qWarning("[play] %s 取流失败：%s", qUtf8Printable(bvid), qUtf8Printable(message));
     });
 }
 

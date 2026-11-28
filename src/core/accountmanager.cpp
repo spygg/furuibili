@@ -62,7 +62,7 @@ void AccountManager::refresh()
         // 未登录时 nav 返回 code=-101，data.isLogin=false
         const bool loggedIn = data.value(QStringLiteral("isLogin")).toBool(false);
         qInfo("[account] nav: isLogin=%d uname=%s", loggedIn ? 1 : 0,
-              qPrintable(data.value(QStringLiteral("uname")).toString()));
+              qUtf8Printable(data.value(QStringLiteral("uname")).toString()));
         applyProfile(data, loggedIn);
     });
 }
@@ -127,7 +127,7 @@ void AccountManager::requestQrCode()
         if (parseError.error != QJsonParseError::NoError) {
             const QString message =
                 tr("二维码接口返回异常（HTTP %1）：%2").arg(http).arg(QString::fromUtf8(raw.left(120)));
-            qWarning("[login] %s", qPrintable(message));
+            qWarning("[login] %s", qUtf8Printable(message));
             setQr(QStringLiteral("error"), message, QString());
             setLoginError(message);
             emit errorOccurred(message);
@@ -143,7 +143,7 @@ void AccountManager::requestQrCode()
             const QString message = tr("获取二维码失败（code=%1 %2）")
                                         .arg(code)
                                         .arg(doc.value(QStringLiteral("message")).toString());
-            qWarning("[login] %s", qPrintable(message));
+            qWarning("[login] %s", qUtf8Printable(message));
             setQr(QStringLiteral("error"), message, QString());
             setLoginError(message);
             emit errorOccurred(message);
@@ -295,7 +295,7 @@ void AccountManager::setLoginError(const QString &message)
 
 void AccountManager::afterLoginSuccess(const QString &source)
 {
-    qInfo("[login] %s登录成功，刷新账号信息", qPrintable(source));
+    qInfo("[login] %s登录成功，刷新账号信息", qUtf8Printable(source));
     setLoginError(QString());
     setBusy(false);
     refresh();
@@ -322,7 +322,7 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
 
     setLoginError(QString());
     setBusy(true);
-    qInfo("[login] 密码登录：账号 %s", qPrintable(user.left(3) + QStringLiteral("***")));
+    qInfo("[login] 密码登录：账号 %s", qUtf8Printable(user.left(3) + QStringLiteral("***")));
 
     m_client->ensureBuvid([this, user, password] {
         QNetworkRequest keyReq{QUrl(QString::fromLatin1(kPassport) + QString::fromLatin1(kKeyPath))};
@@ -338,7 +338,7 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
             if (hash.isEmpty() || pem.isEmpty()) {
                 const QString message = tr("获取登录公钥失败（code=%1）")
                                             .arg(doc.value(QStringLiteral("code")).toInt(-1));
-                qWarning("[login] %s", qPrintable(message));
+                qWarning("[login] %s", qUtf8Printable(message));
                 setLoginError(message);
                 setBusy(false);
                 return;
@@ -380,7 +380,7 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
                 const int status = dataObj.value(QStringLiteral("status")).toInt(-1);
 
                 qInfo("[login] 密码登录返回 code=%d status=%d msg=%s", code, status,
-                      qPrintable(message));
+                      qUtf8Printable(message));
 
                 if (code == 0 && status == 0) {
                     afterLoginSuccess(QStringLiteral("密码"));
@@ -410,7 +410,7 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
                     text = tr("账号状态异常（-629），请到官网处理后再登录");
                 else if (code == -400)
                     text = tr("请求被拒绝（-400），可能是密码加密或风控校验未通过");
-                qWarning("[login] %s（原始响应 %s）", qPrintable(text), rawReply.left(160).constData());
+                qWarning("[login] %s（原始响应 %s）", qUtf8Printable(text), rawReply.left(160).constData());
                 setLoginError(text);
                 setBusy(false);
             });

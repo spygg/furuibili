@@ -81,6 +81,11 @@ void Logger::closeFile()
 void Logger::install()
 {
     // 无捕获 lambda 可以隐式转成函数指针，避免为处理器再单独定义一个静态函数
+    //
+    // 注意：日志宏里的 %s 由 Qt 按 UTF-8 解码（QString::vasprintf 的约定），
+    // 所以往 qInfo/qWarning 里塞动态 QString 一律用 qUtf8Printable()。
+    // 用 qPrintable() 会先转成本地编码（中文 Windows 是 GBK），再被当成 UTF-8 解，
+    // 落盘就是一堆「����」——静态中文字面量是 UTF-8 字节，反而看不出问题，很容易漏。
     qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &msg) {
         Logger::instance()->append(QString::fromLatin1(levelOf(type)), msg);
         // 装了自己的处理器就顶掉了 Qt 默认的：Windows 的 GUI 子系统没有控制台，

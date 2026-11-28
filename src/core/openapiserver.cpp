@@ -221,7 +221,7 @@ void OpenApiServer::start(int port, bool lan)
     const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
     if (lan && token.isEmpty()) {
         const QString message = QStringLiteral("局域网模式需要先设置访问令牌，已取消启动");
-        qWarning("[api] %s", qPrintable(message));
+        qWarning("[api] %s", qUtf8Printable(message));
         emit logMessage(message);
         if (running() && m_lan)
             stop();
@@ -240,11 +240,11 @@ void OpenApiServer::start(int port, bool lan)
     const QHostAddress addr = lan ? QHostAddress::Any : QHostAddress::LocalHost;
     if (!m_server->listen(addr, quint16(port))) {
         const QString message = QStringLiteral("开放 API 启动失败：%1").arg(m_server->errorString());
-        qWarning("[api] %s", qPrintable(message));
+        qWarning("[api] %s", qUtf8Printable(message));
         emit logMessage(message);
         return;
     }
-    qInfo("[api] 已启动：%s（%s）", qPrintable(address()),
+    qInfo("[api] 已启动：%s（%s）", qUtf8Printable(address()),
           lan ? "局域网可访问" : "仅本机");
     emit stateChanged();
 }
@@ -674,7 +674,7 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         return;
     }
 
-    qInfo("[api] %s → %s", qPrintable(path), qPrintable(result));
+    qInfo("[api] %s → %s", qUtf8Printable(path), qUtf8Printable(result));
     QJsonObject o;
     o.insert(QStringLiteral("result"), result);
     respond(socket, 200, QStringLiteral("application/json; charset=utf-8"),
