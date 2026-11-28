@@ -214,10 +214,28 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 3. 打 tag 触发 CI，产出四个平台产物；
 4. 用户端下次检查即可看到新版本。
 
+## 下载与 DASH 合并
+
+桌面构建默认启用内置 FFmpeg（`BILI_AUTO_BUILD_FFMPEG=ON`）：
+
+- 源码在 `src/thirdparty/ffmpeg/FFmpeg-n6.1.2`，来自福瑞音乐同版本工程；
+- configure 阶段由 `src/cmake/FuruiFfmpeg.cmake` 调 `src/scripts/build_ffmpeg.sh` 自编译静态库，按编译器指纹放 `build_output/ffmpeg-mux-<tag>/`，已存在就复用；
+- Windows 需要 Git Bash 和与 Qt 配套的 MinGW `gcc.exe`。脚本用 `MSYS=winsymlinks:lnk` + in-tree 构建绕开符号链接/out-of-tree 限制，不需要 nasm/yasm；
+- 只启用 `mov` demuxer、`mp4` muxer、`aac_adtstoasc` BSF 与 `file,pipe,fd` protocol，全程 stream copy，不重新编码。
+
+下载策略：
+
+1. 有 FFmpeg：请求 `fnval=16`，依次下载 fMP4 视频轨与音频轨，再 remux 成普通 MP4；
+2. 无 FFmpeg：回退 `fnval=1` 的 `durl` 单文件 MP4。
+
+FFmpeg 的文件 IO 走 `QFile` + 自定义 `AVIOContext`，不使用 `fopen`，因此中文目录/文件名不会因 ANSI 代码页而失败。可用 `--merge-test="video|audio|out"` 单独验证合并。
+
+Android 目前未提供 NDK 交叉编译产物，`BILI_HAVE_FFMPEG` 为 OFF，仍走单文件 MP4 回退；后续把产物放到 `build_output/ffmpeg-android/<abi>/` 即可自动启用。
+
 ## 已知限制
 
 - **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
-- **下载只做单文件 MP4，不做 DASH 合并**：`fnval=1` 的 `durl` 是音视频合一文件，各端都能直接播放；1080P+ 的高码率档只有 DASH（音视频分离），合并需要 FFmpeg，而 FFmpeg 在 Android 上没有一个可靠的随包分发方式，所以没有引入。需要更高画质时下载会落到服务端给的 MP4 档位。
+- **Android 下载暂不支持 DASH 合并**：桌面端已内置 FFmpeg，能下载并合并 `fnval=16` 的双轨 DASH；Android 尚无 NDK 版 FFmpeg，仍回退 `fnval=1` 的单文件 MP4，1080P+ 的高码率档会落到服务端给的 MP4 档位。
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
 - **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。

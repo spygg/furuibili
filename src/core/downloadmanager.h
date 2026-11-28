@@ -9,6 +9,7 @@
 
 class BiliClient;
 class QFile;
+class QJsonObject;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QNetworkRequest;
@@ -16,9 +17,9 @@ class QTimer;
 
 // 视频下载
 //
-// 走 playurl 的 fnval=1 单文件 MP4 直链（durl），不做 DASH 音视频分离合并：
-// 合并需要 FFmpeg，而 FFmpeg 在不同平台上没有可靠的分发方式（Android 尤其），
-// 单文件 MP4 在所有端都能直接播放，够用且零依赖。
+// 优先走 playurl 的 fnval=16 DASH：视频轨 + 音频轨分别下载，再由内置 FFmpeg
+// stream copy 合并成 MP4（没有重新编码，速度接近拷贝）。没有 DASH 数据、
+// 或当前构建没带 FFmpeg 时回退 fnval=1 的单文件 MP4 直链（durl）。
 //
 // 能力：多任务队列 + 并发上限、断点续传（.part + Range）、暂停/继续/重试、
 // 分段（durl 多段）顺次追加、任务列表持久化（重启后变暂停态，可继续）。
@@ -98,12 +99,19 @@ private:
         qint64 lastReceived = 0; // 速度采样
         QString file;
         QString error;
-        QStringList segments;    // durl 列表
+        QStringList segments;    // durl 列表；DASH 时只有视频轨一条
         QVector<qint64> segSizes;
         int segIndex = 0;
         bool codeChecked = false;
 
+        bool dash = false;          // 是否走 DASH 双轨
+        QString audioUrl;           // DASH 音频轨直链
+        qint64 audioSize = 0;
+        qint64 audioReceived = 0;
+        bool audioDone = false;
+
         QString partPath() const { return file + QStringLiteral(".part"); }
+        QString audioPartPath() const { return file + QStringLiteral(".audio.part"); }
     };
 
     int rowOf(const QString &id) const;
@@ -115,8 +123,11 @@ private:
     void startNext();
     void startTask(const QString &id);
     void resolveMeta(const QString &id);
-    void resolveSegments(const QString &id);
+    void resolveSegments(const QString &id, int fnval = 0);
+    bool resolveDash(const QString &id, const QJsonObject &data, int qn = 0);
     void fetchSegment(const QString &id);
+    void fetchAudio(const QString &id);
+    void mergeDash(const QString &id);
     void onSegmentFinished(const QString &id);
     void failTask(const QString &id, const QString &message);
     void stopTask(const QString &id);

@@ -14,6 +14,7 @@
 #include "core/appsettings.h"
 #include "core/biliclient.h"
 #include "core/downloadmanager.h"
+#include "core/ffmpegmuxer.h"
 #include "core/imageprovider.h"
 #include "core/logger.h"
 #include "core/mediaproxy.h"
@@ -80,11 +81,27 @@ int main(int argc, char *argv[])
     QCommandLineOption updateManifestOption(QStringLiteral("update-manifest"),
                                             QStringLiteral("覆盖更新清单地址（排障用）"),
                                             QStringLiteral("url"));
+    QCommandLineOption mergeTestOption(QStringLiteral("merge-test"),
+                                       QStringLiteral("合并两段本地 DASH 分片后退出（video|audio|out）"),
+                                       QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
                        loginOption, maxOption, downloadOption, delayOption, logOption,
                        apiPortOption, apiLanOption, apiTokenOption, pwdOption, resetOption,
-                       updateCheckOption, updateManifestOption});
+                       updateCheckOption, updateManifestOption, mergeTestOption});
     parser.process(app);
+
+    if (parser.isSet(mergeTestOption)) {
+        const QStringList parts = parser.value(mergeTestOption).split(QLatin1Char('|'));
+        if (parts.size() >= 2) {
+            const QString out = parts.size() >= 3 ? parts.at(2) : parts.at(0) + QStringLiteral(".merged.mp4");
+            const FfmpegMuxer::Result r = FfmpegMuxer::merge(parts.at(0), parts.at(1), out);
+            fprintf(stderr, "merge ok=%d error=%s out=%s\n", int(r.ok),
+                    qUtf8Printable(r.error), qUtf8Printable(out));
+            return r.ok ? 0 : 1;
+        }
+        fprintf(stderr, "merge-test 需要 video|audio|out 三个路径\n");
+        return 2;
+    }
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 

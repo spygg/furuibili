@@ -40,6 +40,10 @@ endif()
 
 qt_standard_project_setup(REQUIRES 6.5)
 
+# 内置 FFmpeg（DASH 合并后端）：configure 阶段自编译最小静态库，
+# 失败只告警不阻断主构建，运行时自动回退单文件 MP4 下载。
+include(cmake/FuruiFfmpeg.cmake)
+
 qt_add_executable(FuruiBilibili
     ui/main.cpp
 
@@ -71,6 +75,8 @@ qt_add_executable(FuruiBilibili
     core/danmaku.cpp
     core/downloadmanager.h
     core/downloadmanager.cpp
+    core/ffmpegmuxer.h
+    core/ffmpegmuxer.cpp
     core/variantlistmodel.h
     core/variantlistmodel.cpp
 
@@ -86,7 +92,12 @@ target_link_libraries(FuruiBilibili PRIVATE
     Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2
     Qt6::Network Qt6::Multimedia Qt6::Svg
     ${BILI_ZLIB}
+    ${BILI_FFMPEG_TARGETS}
 )
+if(BILI_HAVE_FFMPEG)
+    target_compile_definitions(FuruiBilibili PRIVATE BILI_HAVE_FFMPEG=1)
+    target_include_directories(FuruiBilibili PRIVATE "${BILI_FFMPEG_INCLUDE}")
+endif()
 
 qt_add_qml_module(FuruiBilibili
     URI BiliQml
