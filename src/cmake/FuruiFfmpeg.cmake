@@ -39,17 +39,142 @@ if(ANDROID)
     set(_bili_ff_inc "${_bili_ff_abi_dir}/include")
     set(_bili_ff_lib "${_bili_ff_abi_dir}/lib")
 
-    if(EXISTS "${_bili_ff_inc}/libavformat/avformat.h" AND
-       EXISTS "${_bili_ff_lib}/libavformat.so" AND
-       EXISTS "${_bili_ff_lib}/libavcodec.so" AND
-       EXISTS "${_bili_ff_lib}/libavutil.so")
+    # 产物齐全就复用；BILI_AUTO_BUILD_FFMPEG=ON 时 configure 阶段自动交叉编译。
+    set(_bili_ff_ready TRUE)
+    if(NOT EXISTS "${_bili_ff_inc}/libavformat/avformat.h")
+        set(_bili_ff_ready FALSE)
+    endif()
+    foreach(_lib avformat avcodec avutil)
+        if(NOT EXISTS "${_bili_ff_lib}/lib${_lib}.a")
+            set(_bili_ff_ready FALSE)
+        endif()
+    endforeach()
+
+    set(_bili_ff_api "24")
+    if(ANDROID_PLATFORM MATCHES "android-([0-9]+)")
+        set(_bili_ff_api "${CMAKE_MATCH_1}")
+    endif()
+
+    if(BILI_AUTO_BUILD_FFMPEG AND NOT _bili_ff_ready)
+        set(_bili_ff_ndk "${CMAKE_ANDROID_NDK}")
+        if(NOT _bili_ff_ndk AND DEFINED ANDROID_NDK_ROOT)
+            set(_bili_ff_ndk "${ANDROID_NDK_ROOT}")
+        endif()
+        if(NOT _bili_ff_ndk AND DEFINED ENV{ANDROID_NDK_ROOT})
+            set(_bili_ff_ndk "$ENV{ANDROID_NDK_ROOT}")
+        endif()
+        if(NOT _bili_ff_ndk AND DEFINED ENV{ANDROID_SDK_ROOT})
+            file(GLOB _bili_ff_ndks "$ENV{ANDROID_SDK_ROOT}/ndk/*")
+            if(_bili_ff_ndks)
+                list(GET _bili_ff_ndks -1 _bili_ff_ndk)
+            endif()
+        endif()
+
+        # POSIX shell：Windows 用 Git Bash（与桌面脚本同一套探测逻辑）。
+        set(_bili_ff_sh "")
+        if(WIN32)
+            if(DEFINED ENV{GIT_BASH} AND EXISTS "$ENV{GIT_BASH}")
+                set(_bili_ff_bash "$ENV{GIT_BASH}")
+            endif()
+            find_program(_bili_ff_bash NAMES bash.exe
+                         HINTS "$ENV{ProgramFiles}/Git/bin" "$ENV{LOCALAPPDATA}/Programs/Git/bin")
+            if(NOT _bili_ff_bash)
+                find_program(_bili_ff_git NAMES git.exe)
+                if(_bili_ff_git)
+                    get_filename_component(_bili_ff_git_cmd "${_bili_ff_git}" DIRECTORY)
+                    find_program(_bili_ff_bash NAMES bash.exe
+                                 HINTS "${_bili_ff_git_cmd}/../bin" "${_bili_ff_git_cmd}/../usr/bin")
+                endif()
+            endif()
+            if(_bili_ff_bash)
+                set(_bili_ff_sh "${_bili_ff_bash}")
+            endif()
+        else()
+            set(_bili_ff_sh "/bin/sh")
+        endif()
+
+        # FFmpeg 只产 Makefile，需要 GNU make；优先 Qt 自带的 mingw32-make。
+        set(_bili_ff_make "${FURUI_FFMPEG_MAKE}")
+        if(NOT _bili_ff_make)
+            set(_bili_ff_make_hints "")
+            if(CMAKE_PREFIX_PATH)
+                list(GET CMAKE_PREFIX_PATH 0 _bili_ff_qt_prefix)
+                get_filename_component(_bili_ff_qt_ver "${_bili_ff_qt_prefix}" DIRECTORY)
+                get_filename_component(_bili_ff_qt_root "${_bili_ff_qt_ver}" DIRECTORY)
+                file(GLOB _bili_ff_make_hints "${_bili_ff_qt_root}/Tools/mingw*/bin")
+            endif()
+            find_program(_bili_ff_make NAMES mingw32-make.exe make.exe make
+                         HINTS ${_bili_ff_make_hints})
+        endif()
+
+        if(NOT _bili_ff_ndk OR NOT _bili_ff_sh)
+            message(WARNING "Android FFmpeg 无法自编译：找不到 NDK（${_bili_ff_ndk}）或 POSIX shell（${_bili_ff_sh}）；将回退单文件 MP4 下载")
+        else()
+            set(_bili_ff_script "${CMAKE_CURRENT_LIST_DIR}/../scripts/build_ffmpeg_android.sh")
+            set(_bili_ff_build "${CMAKE_BINARY_DIR}/ffmpeg-android-${ANDROID_ABI}")
+            set(_bili_ff_stamp "${CMAKE_BINARY_DIR}/ffmpeg-android-${ANDROID_ABI}.toolchain")
+            file(WRITE "${_bili_ff_stamp}"
+                 "ndk=${_bili_ff_ndk}\nabi=${ANDROID_ABI}\napi=${_bili_ff_api}\nffmpeg=${BILI_FFMPEG_VERSION}\n")
+            set(_bili_ff_reconfigure "0")
+            if(EXISTS "${_bili_ff_abi_dir}/.toolchain")
+                file(READ "${_bili_ff_abi_dir}/.toolchain" _bili_ff_old_stamp)
+                file(READ "${_bili_ff_stamp}" _bili_ff_new_stamp)
+                if(NOT _bili_ff_old_stamp STREQUAL _bili_ff_new_stamp)
+                    set(_bili_ff_reconfigure "1")
+                endif()
+            endif()
+
+            file(TO_CMAKE_PATH "${_bili_ff_script}" _bili_ff_script_cmake)
+            message(STATUS "Android FFmpeg：NDK 交叉编译 ${ANDROID_ABI} (api ${_bili_ff_api}) → ${_bili_ff_abi_dir}")
+            execute_process(
+                COMMAND "${_bili_ff_sh}" "${_bili_ff_script_cmake}"
+                RESULT_VARIABLE _bili_ff_result
+                OUTPUT_VARIABLE _bili_ff_out
+                ERROR_VARIABLE _bili_ff_err
+                ENVIRONMENT
+                    "MSYS=winsymlinks:lnk"
+                    "FURUI_FFMPEG_NDK=${_bili_ff_ndk}"
+                    "FURUI_FFMPEG_ABI=${ANDROID_ABI}"
+                    "FURUI_FFMPEG_API=${_bili_ff_api}"
+                    "FURUI_FFMPEG_ROOT=${_bili_ff_abi_dir}"
+                    "FURUI_FFMPEG_BUILD=${_bili_ff_build}"
+                    "FURUI_FFMPEG_SRC=${_bili_ff_src}"
+                    "FURUI_FFMPEG_VERSION=${BILI_FFMPEG_VERSION}"
+                    "FURUI_FFMPEG_JOBS=${BILI_FFMPEG_JOBS}"
+                    "FURUI_FFMPEG_STAMP_FILE=${_bili_ff_stamp}"
+                    "FURUI_FFMPEG_RECONFIGURE=${_bili_ff_reconfigure}"
+                    "FURUI_FFMPEG_MAKE=${_bili_ff_make}"
+            )
+            if(NOT _bili_ff_result EQUAL 0)
+                message(WARNING "Android FFmpeg 交叉编译失败（DASH 合并将不可用）：\n${_bili_ff_out}\n${_bili_ff_err}")
+            endif()
+        endif()
+    endif()
+
+    set(_bili_ff_ready TRUE)
+    if(NOT EXISTS "${_bili_ff_inc}/libavformat/avformat.h")
+        set(_bili_ff_ready FALSE)
+    endif()
+    foreach(_lib avformat avcodec avutil)
+        if(NOT EXISTS "${_bili_ff_lib}/lib${_lib}.a")
+            set(_bili_ff_ready FALSE)
+        endif()
+    endforeach()
+
+    if(_bili_ff_ready)
         foreach(_lib avformat avcodec avutil)
-            add_library(bili_${_lib} SHARED IMPORTED)
+            add_library(bili_${_lib} STATIC IMPORTED)
             set_target_properties(bili_${_lib} PROPERTIES
-                IMPORTED_LOCATION "${_bili_ff_lib}/lib${_lib}.so"
+                IMPORTED_LOCATION "${_bili_ff_lib}/lib${_lib}.a"
                 INTERFACE_INCLUDE_DIRECTORIES "${_bili_ff_inc}")
             list(APPEND BILI_FFMPEG_TARGETS bili_${_lib})
         endforeach()
+        # avformat/avcodec/avutil 之间有循环依赖，末尾再补一次 avutil。
+        list(APPEND BILI_FFMPEG_TARGETS bili_avutil)
+        add_library(bili_ffmpeg_sys INTERFACE IMPORTED)
+        set_target_properties(bili_ffmpeg_sys PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;z;${CMAKE_DL_LIBS}")
+        list(APPEND BILI_FFMPEG_TARGETS bili_ffmpeg_sys)
         set(BILI_HAVE_FFMPEG ON)
         set(BILI_FFMPEG_INCLUDE "${_bili_ff_inc}")
         message(STATUS "Android FFmpeg: ${_bili_ff_lib}")

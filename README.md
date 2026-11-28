@@ -230,12 +230,12 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 
 FFmpeg 的文件 IO 走 `QFile` + 自定义 `AVIOContext`，不使用 `fopen`，因此中文目录/文件名不会因 ANSI 代码页而失败。可用 `--merge-test="video|audio|out"` 单独验证合并。
 
-Android 目前未提供 NDK 交叉编译产物，`BILI_HAVE_FFMPEG` 为 OFF，仍走单文件 MP4 回退；后续把产物放到 `build_output/ffmpeg-android/<abi>/` 即可自动启用。
+Android 也用同一份源码做 NDK 交叉编译：`src/scripts/build_ffmpeg_android.sh` 按 `ANDROID_ABI` 生成 `build_output/ffmpeg-android/<abi>/`，CMake configure 阶段自动调用；产物是静态 `.a`，直接链进 `libFuruiBilibili_<abi>.so`，不在 APK 里额外增加 `.so`。目前 arm64-v8a（正式包）与 x86_64（模拟器）均已构建通过，脚本也支持 armeabi-v7a / x86，但当前 Release 只打 arm64-v8a。
 
 ## 已知限制
 
 - **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
-- **Android 下载暂不支持 DASH 合并**：桌面端已内置 FFmpeg，能下载并合并 `fnval=16` 的双轨 DASH；Android 尚无 NDK 版 FFmpeg，仍回退 `fnval=1` 的单文件 MP4，1080P+ 的高码率档会落到服务端给的 MP4 档位。
+- **Android 正式包只含 arm64-v8a**：x86_64 仅供模拟器回归；armeabi-v7a / x86 的 FFmpeg 脚本已支持，但当前 Release 流程没有为这两个 ABI 出包。
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
 - **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
