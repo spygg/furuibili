@@ -282,11 +282,25 @@ jobs:
             "ndk;${ANDROID_NDK_VER}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-34" > /dev/null
           echo "ANDROID_NDK_ROOT=$SDK/ndk/${ANDROID_NDK_VER}" >> "$GITHUB_ENV"
 
+          # Qt for Android 不带 OpenSSL：APK 里少了 libssl_3 / libcrypto_3，
+          # QSslSocket 会报 "No functional TLS backend was found"，
+          # 表现是首页空、二维码不出、更新检查说网络不可达 —— 全是 https 失败。
+          # 放到 RUNNER_TEMP 而不是写 $SDK，免去权限问题；CMake 认这个环境变量。
+          git clone --depth 1 https://github.com/KDAB/android_openssl.git "$RUNNER_TEMP/android_openssl"
+          test -f "$RUNNER_TEMP/android_openssl/ssl_3/arm64-v8a/libssl_3.so" \
+            || { echo "::error::android_openssl 里没有 arm64-v8a 的 libssl_3.so"; exit 1; }
+          echo "ANDROID_OPENSSL_DIR=$RUNNER_TEMP/android_openssl" >> "$GITHUB_ENV"
+
       - name: Build APK
         run: |
           set -euo pipefail
           bash src/scripts/build_android_linux.sh
           test -f "bin_android/$ARTIFACT"
+          # 打包后必须能看到 TLS 库，否则装到真机上就是个连不上网的壳
+          unzip -l "bin_android/$ARTIFACT" | grep -q "lib/arm64-v8a/libssl_3.so" \
+            || { echo "::error::APK 缺少 libssl_3.so —— 真机上所有 https 请求都会失败"; exit 1; }
+          unzip -l "bin_android/$ARTIFACT" | grep -q "lib/arm64-v8a/libcrypto_3.so" \
+            || { echo "::error::APK 缺少 libcrypto_3.so"; exit 1; }
 
       - name: Sign APK
         env:

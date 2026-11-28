@@ -71,6 +71,7 @@ src\scripts\build_android.bat        # Windows 主机
 
 - 目标 `FuruiBilibili_make_apk`，产物 `bin_android/FuruiBilibili-android-arm64-v8a.apk`（已 `zipalign` + `apksigner` 签名并 `verify` 复检）。
 - 包名 `cn.furui.bilibili`，`minSdk 24` / `targetSdk 34`，只打 arm64-v8a。
+- **需要自备 Android 版 OpenSSL**：Qt 安装包出于许可证考虑不带 `libssl` / `libcrypto`，只有 `libplugins_tls_qopensslbackend` 这个壳。缺了它的 APK 能装能开，但**所有 https 请求都会失败**，日志里是 `Failed to load libssl/libcrypto` + `No functional TLS backend was found`，表现成「首页空着、二维码不出、更新检查说网络不可达」。把 [KDAB/android_openssl](https://github.com/KDAB/android_openssl) 放到 `$ANDROID_SDK_ROOT/android_openssl`，或用 `-DANDROID_OPENSSL_DIR=<目录>` / 同名环境变量指定；CMake 会把 `ssl_3/<abi>/libssl_3.so`、`libcrypto_3.so` 打进 APK（体积 +5 MB）。文件名必须带 `_3` —— Qt 用 `ANDROID_OPENSSL_SUFFIX` 拼库名。
 - **给 `qt-cmake` 传 `-DCMAKE_TOOLCHAIN_FILE=<ndk>` 会让 configure 挂掉**：`qt-cmake.bat` 自己导出了 `CMAKE_TOOLCHAIN_FILE=qt.toolchain.cmake`，覆盖它之后报的是 `The detected version of Ninja () is less than 1.3` 这种完全不相干的错。默认参数即可。
 - Gradle 的 `-Xmx` 在 `src/platform/android-qt6/gradle.properties` 里压到 1536m，避免小页面文件的 Windows 机器上守护进程启动即 `commit_memory failed`。
 
@@ -219,7 +220,7 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
 - **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
-- **移动端未在真机复测**：Android APK 可编译、可签名、清单校验通过，但本轮改动（无边框仅在桌面生效、扫码登录、断点重构）尚未在真机上跑过。
+- **移动端真机只在「能联网」这一层验证过**：v1.2.0 装机后曾因 APK 缺 OpenSSL 导致所有 https 失败（已修，见上方「需要自备 Android 版 OpenSSL」）。修复后的包仍缺一次完整真机走查：扫码登录、拉起系统安装器、后台播放这几条只有真机才能确认。
 - **在线升级的桌面端不自动替换程序**：发布物是压缩包，程序只负责下载并打开所在目录，覆盖正在运行的 exe 由用户自己完成（Windows 也锁不住已运行的 exe，自动替换风险更大）。
 - **Android 覆盖安装要求签名一致**：CI 与本地打包都用仓库里的固定 debug keystore，换成别的签名会装不上，安装器只会给一句含糊的「应用未安装」。
 - **只适配竖屏/横屏两种系统朝向**：不监听 `orientation` 做旋转动画，靠窗口尺寸变化自然重排。
