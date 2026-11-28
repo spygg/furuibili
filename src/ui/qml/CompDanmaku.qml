@@ -3,7 +3,7 @@ import BiliQml
 
 // 弹幕层：按播放进度把弹幕“投放”到空闲轨道，靠 QML 动画从右往左滚动
 Item {
-    id: layer
+    id: dmLayer
 
     property var items: []
     property real positionMs: 0
@@ -30,7 +30,7 @@ Item {
         dm.clear()
         laneEnd = []
         cursor = 0
-        var list = layer.items
+        var list = dmLayer.items
         while (cursor < list.length && list[cursor].t < sec - 0.2)
             cursor++
         lastPos = sec
@@ -40,7 +40,7 @@ Item {
         if (dm.count > 100)
             return
 
-        var lc = layer.laneCount
+        var lc = dmLayer.laneCount
         var now = lastPos
         var lane = -1
         for (var i = 0; i < lc; i++) {
@@ -57,9 +57,9 @@ Item {
             text = text.substring(0, 60)
 
         laneEnd[lane] = now + 7.0
-        layer.uidSeq++
+        dmLayer.uidSeq++
         dm.append({
-            "uid": layer.uidSeq,
+            "uid": dmLayer.uidSeq,
             "text": text,
             "color": item.color || "#FFFFFF",
             "mode": item.mode || 1,
@@ -103,19 +103,21 @@ Item {
             id: itemText
             text: model.text
             color: model.color
-            font.pixelSize: layer.fontSize
+            font.pixelSize: dmLayer.fontSize
             font.bold: true
             style: Text.Outline
             styleColor: "#66000000"
-            opacity: layer.textOpacity
-            visible: layer.active
+            opacity: dmLayer.textOpacity
+            visible: dmLayer.active
             width: contentWidth
 
-            property real lineHeight: layer.laneHeight
+            property real lineHeight: dmLayer.laneHeight
             y: model.mode === 5
-               ? Math.max(0, layer.height - (model.lane + 1) * lineHeight)
-               : Math.min(layer.height - lineHeight, model.lane * lineHeight + 3)
-            x: layer.width
+               ? Math.max(0, dmLayer.height - (model.lane + 1) * lineHeight)
+               : Math.min(dmLayer.height - lineHeight, model.lane * lineHeight + 3)
+            // 组件刚创建、父层还没完成布局时 width 可能尚未确定；
+            // 直接绑定 undefined 会刷 QML 警告，兜底成 0 由随后的动画接管。
+            x: dmLayer.width || 0
 
             NumberAnimation {
                 id: slide
@@ -128,21 +130,21 @@ Item {
             Timer {
                 id: life
                 repeat: false
-                onTriggered: layer.removeByUid(model.uid)
+                onTriggered: dmLayer.removeByUid(model.uid)
             }
 
             Component.onCompleted: {
                 if (model.mode === 1) {
-                    var distance = layer.width + itemText.width
-                    var pxPerSecond = (layer.width / 7.5) * Math.max(0.5, layer.speed)
+                    var distance = dmLayer.width + itemText.width
+                    var pxPerSecond = (dmLayer.width / 7.5) * Math.max(0.5, dmLayer.speed)
                     var duration = Math.max(2500, distance / pxPerSecond * 1000)
-                    slide.from = layer.width
+                    slide.from = dmLayer.width
                     slide.to = -itemText.width - 4
                     slide.duration = duration
                     slide.start()
                     life.interval = duration + 80
                 } else {
-                    itemText.x = Math.max(0, (layer.width - itemText.width) / 2)
+                    itemText.x = Math.max(0, (dmLayer.width - itemText.width) / 2)
                     life.interval = 4200
                 }
                 life.start()

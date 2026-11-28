@@ -292,7 +292,11 @@ Item {
         Rectangle {
             anchors.fill: parent
             radius: width / 2
-            color: "#59000000"
+            // 35% 黑压在深色视频画面上几乎看不出圆底（实测真机/模拟器都一样），
+            // 弹幕滚到左上角时按钮就像消失了一样：加深底色并补一圈半透明白描边。
+            color: "#99000000"
+            border.width: 1
+            border.color: "#66FFFFFF"
         }
 
         Glyph {

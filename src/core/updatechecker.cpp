@@ -22,6 +22,7 @@
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSysInfo>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
@@ -62,13 +63,33 @@ QString platformKey()
 #endif
 }
 
+// Android ABI 必须读运行时架构，不能写死 arm64-v8a：用 x86_64 系统镜像跑
+// 模拟器验证时，写死会让设置页和 API 把设备谎报成 arm64（下载到装不上的包）。
+QString androidAbi()
+{
+#if defined(Q_OS_ANDROID)
+    const QString arch = QSysInfo::currentCpuArchitecture();
+    if (arch == QLatin1String("arm64") || arch == QLatin1String("aarch64"))
+        return QStringLiteral("arm64-v8a");
+    if (arch.startsWith(QLatin1String("arm")))
+        return QStringLiteral("armeabi-v7a");
+    if (arch == QLatin1String("x86_64"))
+        return QStringLiteral("x86_64");
+    if (arch == QLatin1String("x86") || arch.startsWith(QLatin1String("i386")))
+        return QStringLiteral("x86");
+    return arch;
+#else
+    return QString();
+#endif
+}
+
 // CI（.github/workflows/release.yml）上传到 Release 的产物名，下载直链按它拼
 QString releaseAsset()
 {
     if (platformKey() == QLatin1String("windows"))
         return QStringLiteral("FuruiBilibili-windows-x64.zip");
     if (platformKey() == QLatin1String("android"))
-        return QStringLiteral("FuruiBilibili-android-arm64-v8a.apk");
+        return QStringLiteral("FuruiBilibili-android-%1.apk").arg(androidAbi());
     if (platformKey() == QLatin1String("macos"))
         return QStringLiteral("FuruiBilibili-macos-x86_64.zip");
     return QStringLiteral("FuruiBilibili-linux-x86_64.AppImage");
@@ -240,7 +261,7 @@ QString UpdateChecker::platformName() const
     if (key == QLatin1String("windows"))
         return QStringLiteral("Windows x64");
     if (key == QLatin1String("android"))
-        return QStringLiteral("Android arm64-v8a");
+        return QStringLiteral("Android %1").arg(androidAbi());
     if (key == QLatin1String("macos"))
         return QStringLiteral("macOS x86_64");
     return QStringLiteral("Linux x86_64");

@@ -129,7 +129,13 @@ private:
             if (m_cancelled)
                 return;
 
+            // 失败必须留痕：封面图走的是异步 provider，静默 emit finished() 时
+            // 界面上只表现为「灰色占位」，很容易被误判成 QML 遮罩/渲染问题。
             if (reply->error() != QNetworkReply::NoError) {
+                qWarning("[img] 加载失败：%s（%s / HTTP %d）",
+                         qUtf8Printable(m_url),
+                         qUtf8Printable(reply->errorString()),
+                         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt());
                 emit finished();
                 return;
             }
@@ -137,12 +143,15 @@ private:
             const QByteArray data = reply->readAll();
             QImage image;
             if (!image.loadFromData(data) || image.isNull()) {
+                qWarning("[img] 解码失败：%s（%d 字节）", qUtf8Printable(m_url), int(data.size()));
                 emit finished();
                 return;
             }
 
             if (image.width() > 1280 || image.height() > 1280)
                 image = image.scaled(1280, 1280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            qDebug("[img] 成功 %dx%d（%d 字节） %s", image.width(), image.height(),
+                   int(data.size()), qUtf8Printable(m_url));
             image.save(file, "JPG", 88);
             finishWith(image);
         });
@@ -162,7 +171,12 @@ QQuickImageResponse *ThumbProvider::requestImageResponse(const QString &id, cons
     QByteArray raw = id.toLatin1();
     raw.replace('-', '+').replace('_', '/');
     const QByteArray decoded = QByteArray::fromBase64(raw);
-    return new ThumbResponse(QString::fromUtf8(decoded));
+    const QString url = QString::fromUtf8(decoded);
+    if (url.isEmpty())
+        qWarning("[img] provider 收到无法解码的 id：%s", qUtf8Printable(id.left(80)));
+    else
+        qDebug("[img] 请求 %s", qUtf8Printable(url));
+    return new ThumbResponse(url);
 }
 
 // ---------------------------------------------------------------- QR code ----
