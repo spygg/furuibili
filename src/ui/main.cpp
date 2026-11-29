@@ -182,6 +182,7 @@ int main(int argc, char *argv[])
         if (!account.loggedIn()) {
             lastSyncedMid.clear();
             client.clearFavorites();
+            client.refreshUnread(); // 退出登录时把未读角标清掉
             return;
         }
         const QString mid = account.userMid();
@@ -191,6 +192,8 @@ int main(int argc, char *argv[])
         Logger::write(QStringLiteral("I"),
                       QStringLiteral("[fav] 登录态就绪（UID %1），同步云端收藏夹").arg(mid));
         client.refreshFavorites();
+        // 未读数不依赖消息页是否打开：启动时就拉一次，底部导航才能显示红点
+        client.refreshUnread();
     };
     QObject::connect(&account, &AccountManager::profileChanged, &app, syncFavoritesOnLogin);
     QObject::connect(&account, &AccountManager::loginSucceeded, &app, syncFavoritesOnLogin);

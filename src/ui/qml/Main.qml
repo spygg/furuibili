@@ -22,7 +22,7 @@ ApplicationWindow {
     readonly property real safeTop: mobile && insets ? insets.top : 0
     readonly property real safeBottom: mobile && insets ? insets.bottom : 0
 
-    readonly property var tabTitles: [qsTr("首页"), qsTr("排行"), qsTr("关注"),
+    readonly property var tabTitles: [qsTr("首页"), qsTr("关注"), qsTr("消息"),
                                       qsTr("下载"), qsTr("我的")]
 
     // 形态断点：
@@ -256,20 +256,17 @@ ApplicationWindow {
                             id: homePage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
-                            onRankRequested: (rid) => {
-                                window.currentTab = 1
-                                rankPage.selectRid(rid)
-                            }
-                        }
-
-                        PageRank {
-                            id: rankPage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
                         }
 
                         PageFollowing {
                             id: followingPage
+                            wide: window.wide
+                            onVideoRequested: (bvid) => window.openVideo(bvid)
+                            onLoginRequested: window.openLogin()
+                        }
+
+                        PageMessage {
+                            id: messagePage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                             onLoginRequested: window.openLogin()

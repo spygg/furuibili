@@ -9,8 +9,8 @@ Item {
 
     readonly property var tabs: [
         { label: "首页", icon: "assets/ic_home.svg" },
-        { label: "排行", icon: "assets/ic_rank.svg" },
         { label: "关注", icon: "assets/ic_star.svg" },
+        { label: "消息", icon: "assets/ic_message.svg" },
         { label: "下载", icon: "assets/ic_download.svg" },
         { label: "我的", icon: "assets/ic_mine.svg" }
     ]
@@ -47,10 +47,11 @@ Item {
                         color: nav.current === index ? Theme.pink : Theme.sub
                     }
 
-                    // 下载 tab：有排队或在跑的任务时点一个小红点
+                    // 角标：下载有任务 / 消息有未读时点一个小红点
                     Rectangle {
-                        visible: nav.tabs[index].label === "下载"
-                                 && (Download.activeCount + Download.waitingCount) > 0
+                        visible: (nav.tabs[index].label === "下载"
+                                  && (Download.activeCount + Download.waitingCount) > 0)
+                                 || (nav.tabs[index].label === "消息" && Bili.unreadTotal > 0)
                         width: Theme.px(7)
                         height: width
                         radius: width / 2

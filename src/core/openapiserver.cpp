@@ -107,6 +107,7 @@ bool isControlPath(const QString &path)
         QStringLiteral("/select-tab"), QStringLiteral("/download"),
         QStringLiteral("/search"),    QStringLiteral("/load-more"),
         QStringLiteral("/sync-favorites"), QStringLiteral("/load-following"),
+        QStringLiteral("/load-messages"),
         QStringLiteral("/check-update"), QStringLiteral("/download-update")
     };
     return controls.contains(path);
@@ -414,8 +415,10 @@ QByteArray OpenApiServer::helpJson() const
         QStringLiteral("/comments?limit=<n>"),
         QStringLiteral("/following?limit=<n>"), QStringLiteral("/favorite-folders?limit=<n>"),
         QStringLiteral("/favorite-videos?limit=<n>"),
+        QStringLiteral("/messages?limit=<n>"),
         QStringLiteral("/refresh"),
         QStringLiteral("/search?keyword=<text>"),
+        QStringLiteral("/load-messages?kind=reply|at|like"),
         QStringLiteral("/open-video?bvid=<BV>"),
         QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
         QStringLiteral("/select-tab?index=<0-4>"),
@@ -533,6 +536,7 @@ a{color:#00aeec}
 <li><code>/refresh</code> 刷新首页推荐；<code>/load-more</code> 加载下一页推荐</li>
 <li><code>/following</code> / <code>/favorite-folders</code> / <code>/favorite-videos</code> 关注动态与云端收藏夹</li>
 <li><code>/load-following</code> / <code>/sync-favorites</code> 触发同步关注与收藏夹</li>
+<li><code>/messages?limit=</code> 当前消息列表；<code>/load-messages?kind=reply|at|like</code> 切换分类</li>
 <li><code>/search?keyword=</code> 触发搜索</li>
 <li><code>/open-video?bvid=BV...</code> 打开视频页</li>
 <li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-4</code></li>
@@ -625,7 +629,7 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         || path == QLatin1String("/search-results") || path == QLatin1String("/related")
         || path == QLatin1String("/comments") || path == QLatin1String("/popular")
         || path == QLatin1String("/following") || path == QLatin1String("/favorite-folders")
-        || path == QLatin1String("/favorite-videos")) {
+        || path == QLatin1String("/favorite-videos") || path == QLatin1String("/messages")) {
         // snapshot 的名字与路径不同名（search-results → search）
         if (path == QLatin1String("/search-results")) {
             QJsonArray arr;
@@ -673,6 +677,13 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         if (m_client)
             m_client->loadFollowing();
         result = QStringLiteral("loading following");
+    } else if (path == QLatin1String("/load-messages")) {
+        QString kind = query.queryItemValue(QStringLiteral("kind")).trimmed();
+        if (kind != QLatin1String("at") && kind != QLatin1String("like"))
+            kind = QStringLiteral("reply");
+        if (m_client)
+            m_client->loadMessages(kind);
+        result = QStringLiteral("loading messages ") + kind;
     } else if (path == QLatin1String("/search")) {
         const QString keyword =
             query.queryItemValue(QStringLiteral("keyword"), QUrl::FullyDecoded).trimmed();

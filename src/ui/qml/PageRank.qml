@@ -44,8 +44,8 @@ Item {
         Bili.loadRanking(rid)
     }
 
+    // 现在作为首页的一个子页存在：可见时才拉榜单，避免启动就多打一次接口
     onVisibleChanged: if (visible) ensureLoaded()
-    Component.onCompleted: ensureLoaded()
 
     Column {
         anchors.fill: parent

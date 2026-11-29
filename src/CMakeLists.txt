@@ -123,6 +123,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageRank.qml
         ui/qml/PageSearch.qml
         ui/qml/PageFollowing.qml
+        ui/qml/PageMessage.qml
         ui/qml/PageMine.qml
         ui/qml/PageVideo.qml
         ui/qml/PageLogin.qml
@@ -142,6 +143,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/assets/ic_setting.svg
         ui/qml/assets/ic_history.svg
         ui/qml/assets/ic_star.svg
+        ui/qml/assets/ic_message.svg
         ui/qml/assets/ic_comment.svg
         ui/qml/assets/ic_arrow.svg
         ui/qml/assets/ic_login.svg

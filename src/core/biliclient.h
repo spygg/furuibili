@@ -30,6 +30,15 @@ class BiliClient : public QObject
     Q_PROPERTY(VariantListModel *favoriteFolders READ favoriteFolders CONSTANT)
     Q_PROPERTY(VariantListModel *favoriteVideos READ favoriteVideos CONSTANT)
     Q_PROPERTY(VariantListModel *following READ following CONSTANT)
+    Q_PROPERTY(VariantListModel *messages READ messages CONSTANT)
+    Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageKindChanged)
+    Q_PROPERTY(bool messageLoading READ messageLoading NOTIFY messageLoadingChanged)
+    Q_PROPERTY(bool messageHasMore READ messageHasMore NOTIFY messageHasMoreChanged)
+    Q_PROPERTY(QString messageError READ messageError NOTIFY messageErrorChanged)
+    Q_PROPERTY(int unreadReply READ unreadReply NOTIFY unreadChanged)
+    Q_PROPERTY(int unreadAt READ unreadAt NOTIFY unreadChanged)
+    Q_PROPERTY(int unreadLike READ unreadLike NOTIFY unreadChanged)
+    Q_PROPERTY(int unreadTotal READ unreadTotal NOTIFY unreadChanged)
 
     Q_PROPERTY(QVariantList banners READ banners NOTIFY bannersChanged)
     Q_PROPERTY(QVariantList qualityOptions READ qualityOptions NOTIFY qualityOptionsChanged)
@@ -62,6 +71,16 @@ public:
     VariantListModel *favoriteFolders() { return &m_favoriteFolders; }
     VariantListModel *favoriteVideos() { return &m_favoriteVideos; }
     VariantListModel *following() { return &m_following; }
+    VariantListModel *messages() { return &m_messages; }
+
+    QString messageKind() const { return m_messageKind; }
+    bool messageLoading() const { return m_messageLoading; }
+    bool messageHasMore() const { return m_messageHasMore; }
+    QString messageError() const { return m_messageError; }
+    int unreadReply() const { return m_unreadReply; }
+    int unreadAt() const { return m_unreadAt; }
+    int unreadLike() const { return m_unreadLike; }
+    int unreadTotal() const { return m_unreadReply + m_unreadAt + m_unreadLike; }
 
     QVariantList banners() const { return m_banners; }
     QVariantList qualityOptions() const { return m_qualityOptions; }
@@ -97,6 +116,13 @@ public:
     Q_INVOKABLE void refreshHome();
     Q_INVOKABLE void loadMoreHome();
     Q_INVOKABLE void loadFollowing();
+
+    // 消息中心：reply（回复我的）/ at（@我的）/ like（收到的赞）
+    Q_INVOKABLE void loadMessages(const QString &kind = QStringLiteral("reply"));
+    Q_INVOKABLE void loadMoreMessages();
+    Q_INVOKABLE void refreshUnread();
+    // 动态 / 消息里的 uri（bilibili://video/123、/video/av123）转成 BV 号
+    Q_INVOKABLE QString bvidFromUri(const QString &uri) const;
     Q_INVOKABLE void loadRanking(const QString &rid = QStringLiteral("0"));
     Q_INVOKABLE void search(const QString &keyword, int page = 1);
     Q_INVOKABLE void loadPopular(int page = 1);
@@ -132,6 +158,11 @@ signals:
     void favoriteHasMoreChanged();
     void followingLoadingChanged();
     void followingErrorChanged();
+    void messageKindChanged();
+    void messageLoadingChanged();
+    void messageHasMoreChanged();
+    void messageErrorChanged();
+    void unreadChanged();
     void homeHasMoreChanged();
     void lastErrorChanged();
     void searchPageChanged();
@@ -170,6 +201,13 @@ private:
     void setFollowingLoading(bool on);
     void setFollowingError(const QString &message);
 
+    void requestMessages(const QString &kind, qint64 cursorId, qint64 cursorTime);
+    void setMessageLoading(bool on);
+    void setMessageError(const QString &message);
+    void setMessageKind(const QString &kind);
+    QVariantMap messageCard(const QJsonObject &item, const QString &kind) const;
+    static QString aidToBvid(qint64 aid);
+
     MediaProxy *m_proxy = nullptr;
     QNetworkAccessManager m_nam;
     BiliCookieJar *m_cookies = nullptr;
@@ -183,6 +221,7 @@ private:
     VariantListModel m_favoriteFolders;
     VariantListModel m_favoriteVideos;
     VariantListModel m_following;
+    VariantListModel m_messages;
 
     QVariantList m_banners;
     QVariantList m_qualityOptions;
@@ -214,6 +253,18 @@ private:
 
     bool m_followingLoading = false;
     QString m_followingError;
+
+    QString m_messageKind = QStringLiteral("reply");
+    bool m_messageLoading = false;
+    bool m_messageHasMore = true;
+    QString m_messageError;
+    qint64 m_messageCursorId = 0;
+    qint64 m_messageCursorTime = 0;
+    int m_messageSeq = 0;
+    int m_unreadReply = 0;
+    int m_unreadAt = 0;
+    int m_unreadLike = 0;
+
     int m_homeFreshIdx = 1;
     bool m_homeHasMore = true;
 };

@@ -34,6 +34,10 @@ constexpr const char *kFavFolderListPath = "/x/v3/fav/folder/created/list-all";
 constexpr const char *kFavFolderPagedPath = "/x/v3/fav/folder/created/list";
 constexpr const char *kFavResourceListPath = "/x/v3/fav/resource/list";
 constexpr const char *kFollowingPath = "/x/polymer/web-dynamic/v1/feed/all";
+constexpr const char *kMsgReplyPath = "/x/msgfeed/reply";
+constexpr const char *kMsgAtPath = "/x/msgfeed/at";
+constexpr const char *kMsgLikePath = "/x/msgfeed/like";
+constexpr const char *kMsgUnreadPath = "/x/msgfeed/unread";
 
 QString formatCount(qint64 value)
 {
@@ -88,6 +92,26 @@ QString formatDate(qint64 timestamp)
     if (timestamp <= 0)
         return QString();
     return QDateTime::fromSecsSinceEpoch(timestamp).toString(QStringLiteral("yyyy-MM-dd"));
+}
+
+// 消息列表用相对时间：B 站消息流跨度大，直接显示「2023-08-01」会看不出新旧。
+QString formatTimeAgo(qint64 timestamp)
+{
+    if (timestamp <= 0)
+        return QString();
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 diff = now - timestamp;
+    if (diff < 0)
+        return QStringLiteral("刚刚");
+    if (diff < 60)
+        return QStringLiteral("刚刚");
+    if (diff < 3600)
+        return QStringLiteral("%1 分钟前").arg(diff / 60);
+    if (diff < 86400)
+        return QStringLiteral("%1 小时前").arg(diff / 3600);
+    if (diff < 86400 * 30)
+        return QStringLiteral("%1 天前").arg(diff / 86400);
+    return formatDate(timestamp);
 }
 
 // 日志里只留 path：query 里的 w_rid / wts / 搜索词又长又没诊断价值，
@@ -839,6 +863,321 @@ void BiliClient::loadFollowing()
     });
 }
 
+// ---------------------------------------------------------------- 消息中心 ----
+// 消息中心没有匿名可用的公开接口（reply / at / like / unread 一律 -101），
+// 但都是标准 web 接口：只要带上 SESSDATA 就能用，路径与网页版一致。
+// 国际版 APK 的消息页走的是 IM 长连接（bplus/im），与本工程无复用价值。
+
+QString BiliClient::aidToBvid(qint64 aid)
+{
+    // av → BV 的公开换算：先异或再加偏移，然后按 58 进制填进固定模板的 6 个位置。
+    // 消息里的 uri 只有 bilibili://video/<aid>，靠这个才能直接进视频页。
+    if (aid <= 0)
+        return QString();
+    static const char kTable[] = "fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF";
+    static const int kPos[6] = {11, 10, 3, 8, 4, 6};
+    qint64 n = (aid ^ 177451812LL) + 8728348608LL;
+    QString out = QStringLiteral("BV1  4 1 7  ");
+    for (int i = 0; i < 6; ++i) {
+        out[kPos[i]] = QLatin1Char(kTable[n % 58]);
+        n /= 58;
+    }
+    return out;
+}
+
+QString BiliClient::bvidFromUri(const QString &uri) const
+{
+    if (uri.isEmpty())
+        return QString();
+    static const QRegularExpression bvRe(QStringLiteral("BV[0-9A-Za-z]{10}"));
+    const QRegularExpressionMatch bvMatch = bvRe.match(uri);
+    if (bvMatch.hasMatch())
+        return bvMatch.captured(0);
+
+    static const QRegularExpression avRe(QStringLiteral("(?:/av|video/)(\\d{1,15})"));
+    const QRegularExpressionMatch avMatch = avRe.match(uri);
+    if (avMatch.hasMatch())
+        return aidToBvid(avMatch.captured(1).toLongLong());
+    return QString();
+}
+
+// 当前版 msgfeed 的一条记录长这样（2026-11 实测）：
+//   { id, counts, is_multi, reply_time, user{mid,nickname,avatar}, item{...} }
+//   item: title=被评论的视频标题、uri=https://www.bilibili.com/video/BV...、
+//         source_content=对方发的这条内容、root_reply_content=我原来的评论、
+//         image=封面（评论类业务常常给空串）
+// 早几版把回复放在 top-level reply.content.message 里，这里保留该回退路径，
+// 免得服务端灰度回退时整页空白。
+QVariantMap BiliClient::messageCard(const QJsonObject &item, const QString &kind) const
+{
+    const QJsonObject subject = item.value(QStringLiteral("item")).toObject();
+    // 点赞消息可能是一批人（users 数组），回复 / @ 只有单个 user
+    QJsonObject who = item.value(QStringLiteral("user")).toObject();
+    const QJsonArray users = item.value(QStringLiteral("users")).toArray();
+    if (who.isEmpty() && !users.isEmpty())
+        who = users.first().toObject();
+
+    const QJsonObject legacyReply = item.value(QStringLiteral("reply")).toObject();
+    const QJsonObject legacyUser = legacyReply.value(QStringLiteral("user")).toObject();
+    if (who.isEmpty() && !legacyUser.isEmpty())
+        who = legacyUser;
+    const QJsonObject legacyContent = legacyReply.value(QStringLiteral("content")).toObject();
+
+    QString text = subject.value(QStringLiteral("source_content")).toString();
+    if (text.isEmpty())
+        text = subject.value(QStringLiteral("message")).toString();
+    if (text.isEmpty())
+        text = legacyContent.value(QStringLiteral("message")).toString();
+    if (text.isEmpty())
+        text = item.value(QStringLiteral("source_content")).toString();
+
+    QString uri = subject.value(QStringLiteral("uri")).toString();
+    if (uri.isEmpty())
+        uri = subject.value(QStringLiteral("native_uri")).toString();
+    if (uri.isEmpty())
+        uri = item.value(QStringLiteral("uri")).toString();
+
+    qint64 ctime = qint64(item.value(QStringLiteral("reply_time")).toDouble());
+    if (ctime <= 0)
+        ctime = qint64(item.value(QStringLiteral("ctime")).toDouble());
+    if (ctime <= 0)
+        ctime = qint64(legacyReply.value(QStringLiteral("ctime")).toDouble());
+
+    QString cover = subject.value(QStringLiteral("image")).toString();
+    if (cover.isEmpty())
+        cover = item.value(QStringLiteral("image")).toString();
+
+    // 评论类业务里 item.title 放的是「被回复的那条评论」，和 root_reply_content 基本同文，
+    // 当成标题显示会让人误以为是视频标题。两者相同就清掉标题，改由 quote 单独展示。
+    QString title = subject.value(QStringLiteral("title")).toString();
+    const QString quote = subject.value(QStringLiteral("root_reply_content")).toString();
+    if (!title.isEmpty() && !quote.isEmpty()
+        && title.left(18) == quote.left(18)) {
+        title.clear();
+    }
+
+    int count = item.value(QStringLiteral("counts")).toInt();
+    if (count <= 0)
+        count = int(users.size());
+
+    QVariantMap card;
+    card.insert(QStringLiteral("id"), qint64(item.value(QStringLiteral("id")).toDouble()));
+    card.insert(QStringLiteral("kind"), kind);
+    card.insert(QStringLiteral("user"), who.value(QStringLiteral("nickname")).toString());
+    card.insert(QStringLiteral("userMid"), qint64(who.value(QStringLiteral("mid")).toDouble()));
+    card.insert(QStringLiteral("avatar"), normalizeUrl(who.value(QStringLiteral("avatar")).toString()));
+    card.insert(QStringLiteral("text"), stripTags(text));
+    card.insert(QStringLiteral("title"), title);
+    card.insert(QStringLiteral("quote"), stripTags(quote));
+    card.insert(QStringLiteral("cover"), normalizeUrl(cover));
+    card.insert(QStringLiteral("uri"), uri);
+    card.insert(QStringLiteral("bvid"), bvidFromUri(uri));
+    card.insert(QStringLiteral("time"), formatTimeAgo(ctime));
+    card.insert(QStringLiteral("count"), count);
+    return card;
+}
+
+void BiliClient::setMessageKind(const QString &kind)
+{
+    if (m_messageKind == kind)
+        return;
+    m_messageKind = kind;
+    emit messageKindChanged();
+}
+
+void BiliClient::setMessageLoading(bool on)
+{
+    if (m_messageLoading == on)
+        return;
+    m_messageLoading = on;
+    emit messageLoadingChanged();
+}
+
+void BiliClient::setMessageError(const QString &message)
+{
+    if (m_messageError == message)
+        return;
+    m_messageError = message;
+    emit messageErrorChanged();
+}
+
+void BiliClient::loadMessages(const QString &kind)
+{
+    const QString k = (kind == QLatin1String("at") || kind == QLatin1String("like"))
+                          ? kind
+                          : QStringLiteral("reply");
+    setMessageKind(k);
+
+    if (cookieValue(QStringLiteral("SESSDATA")).isEmpty()) {
+        m_messages.clear();
+        setMessageError(QStringLiteral("请先登录，再查看消息"));
+        setMessageLoading(false);
+        return;
+    }
+
+    // 换分类时旧请求可能还在路上：用序号把它废掉，否则会串到新分类的列表里
+    ++m_messageSeq;
+    m_messages.clear();
+    m_messageCursorId = 0;
+    m_messageCursorTime = 0;
+    m_messageHasMore = true;
+    emit messageHasMoreChanged();
+    setMessageError(QString());
+    requestMessages(k, 0, 0);
+}
+
+void BiliClient::loadMoreMessages()
+{
+    if (m_messageLoading || !m_messageHasMore || m_messageCursorId <= 0)
+        return;
+    requestMessages(m_messageKind, m_messageCursorId, m_messageCursorTime);
+}
+
+void BiliClient::requestMessages(const QString &kind, qint64 cursorId, qint64 cursorTime)
+{
+    setMessageLoading(true);
+
+    const char *path = kMsgReplyPath;
+    if (kind == QLatin1String("at"))
+        path = kMsgAtPath;
+    else if (kind == QLatin1String("like"))
+        path = kMsgLikePath;
+
+    const int seq = m_messageSeq;
+    ensureWbi([this, kind, cursorId, cursorTime, path, seq] {
+        QUrlQuery params;
+        params.addQueryItem(QStringLiteral("mobi_app"), QStringLiteral("web"));
+        params.addQueryItem(QStringLiteral("platform"), QStringLiteral("web"));
+        params.addQueryItem(QStringLiteral("build"), QStringLiteral("0"));
+        params.addQueryItem(QStringLiteral("web_location"), QStringLiteral("333.1365"));
+        if (cursorId > 0) {
+            params.addQueryItem(QStringLiteral("id"), QString::number(cursorId));
+            if (cursorTime > 0)
+                params.addQueryItem(QStringLiteral("time"), QString::number(cursorTime));
+        }
+        const QString url = QStringLiteral("%1%2?%3")
+                                .arg(kApiHome, QLatin1String(path),
+                                     WbiSigner::sign(params, m_mixinKey));
+
+        getJson(
+            url,
+            [this, kind, seq, path, cursorId](const QJsonObject &doc) {
+                if (seq != m_messageSeq)
+                    return; // 已经切到别的分类，丢弃这批结果
+
+                const int code = doc.value(QStringLiteral("code")).toInt(-1);
+                if (code == -101) {
+                    m_messages.clear();
+                    setMessageLoading(false);
+                    setMessageError(QStringLiteral("登录已失效，请重新登录"));
+                    return;
+                }
+                if (code != 0) {
+                    setMessageLoading(false);
+                    setMessageError(QStringLiteral("消息加载失败：%1")
+                                        .arg(doc.value(QStringLiteral("message"))
+                                                 .toString(QStringLiteral("接口返回异常"))));
+                    return;
+                }
+
+                const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+                const QJsonArray items = data.value(QStringLiteral("items")).toArray();
+                const QJsonObject cursor = data.value(QStringLiteral("cursor")).toObject();
+
+                QVariantList cards;
+                cards.reserve(items.size());
+                for (const QJsonValue &value : items)
+                    cards.append(messageCard(value.toObject(), kind));
+
+                if (cursorId <= 0)
+                    m_messages.setItems(cards);
+                else
+                    m_messages.appendItems(cards);
+
+                m_messageCursorId = qint64(cursor.value(QStringLiteral("id")).toDouble());
+                m_messageCursorTime = qint64(cursor.value(QStringLiteral("time")).toDouble());
+                const bool isEnd = cursor.value(QStringLiteral("is_end")).toBool();
+                const bool hasMore = !isEnd && !cards.isEmpty() && m_messageCursorId > 0;
+                if (m_messageHasMore != hasMore) {
+                    m_messageHasMore = hasMore;
+                    emit messageHasMoreChanged();
+                }
+                setMessageLoading(false);
+                setMessageError(QString());
+                qInfo("[msg] %s 就绪：%d 条，hasMore=%d",
+                      path, int(cards.size()), hasMore ? 1 : 0);
+
+                // 结构漂移的兜底提示：卡片全空说明字段名又换了，把首条字段名记下来
+                const bool blank = !cards.isEmpty()
+                                   && cards.first().toMap().value(QStringLiteral("user")).toString().isEmpty()
+                                   && cards.first().toMap().value(QStringLiteral("text")).toString().isEmpty();
+                if (blank && !items.isEmpty()) {
+                    qWarning("[msg] 首条解析为空，字段：%s",
+                             items.first().toObject().keys().join(QLatin1Char(',')).toUtf8().constData());
+                }
+            },
+            [this, seq](const QString &message) {
+                if (seq != m_messageSeq)
+                    return;
+                setMessageLoading(false);
+                setMessageError(QStringLiteral("消息加载失败：%1").arg(message));
+            });
+    });
+}
+
+void BiliClient::refreshUnread()
+{
+    if (cookieValue(QStringLiteral("SESSDATA")).isEmpty()) {
+        if (m_unreadReply || m_unreadAt || m_unreadLike) {
+            m_unreadReply = m_unreadAt = m_unreadLike = 0;
+            emit unreadChanged();
+        }
+        return;
+    }
+
+    ensureWbi([this] {
+        QUrlQuery params;
+        params.addQueryItem(QStringLiteral("mobi_app"), QStringLiteral("web"));
+        params.addQueryItem(QStringLiteral("platform"), QStringLiteral("web"));
+        params.addQueryItem(QStringLiteral("build"), QStringLiteral("0"));
+        const QString url = QStringLiteral("%1%2?%3")
+                                .arg(kApiHome, kMsgUnreadPath,
+                                     WbiSigner::sign(params, m_mixinKey));
+        getJson(
+            url,
+            [this](const QJsonObject &doc) {
+                const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+                // 网页版把三个计数放在 data.unread 里，也有版本直接平铺在 data 下
+                const QJsonObject unread = data.value(QStringLiteral("unread")).toObject();
+                auto pick = [&data, &unread](const char *key) {
+                    if (unread.contains(QLatin1String(key)))
+                        return unread.value(QLatin1String(key)).toInt();
+                    return data.value(QLatin1String(key)).toInt();
+                };
+                const int reply = pick("reply");
+                const int at = pick("at");
+                const int like = pick("like");
+                // 首次把原始结构记下来（字段名以后再变，能一眼看出来）
+                static bool loggedRaw = false;
+                if (!loggedRaw) {
+                    loggedRaw = true;
+                    qInfo("[msg] unread 原始：%s",
+                          QJsonDocument(doc).toJson(QJsonDocument::Compact).left(240).constData());
+                }
+                // 只在上报的计数变化时更新：启动 + 切页都会拉一次，没必要刷屏
+                if (reply == m_unreadReply && at == m_unreadAt && like == m_unreadLike)
+                    return;
+                m_unreadReply = reply;
+                m_unreadAt = at;
+                m_unreadLike = like;
+                emit unreadChanged();
+                qInfo("[msg] 未读：回复=%d @=%d 赞=%d（原始 %s）", reply, at, like,
+                      QJsonDocument(data).toJson(QJsonDocument::Compact).left(160).constData());
+            },
+            [](const QString &) {});
+    });
+}
+
 void BiliClient::refreshHome()
 {
     if (m_homeLoading)
@@ -1375,6 +1714,8 @@ QVariantList BiliClient::snapshot(const QString &name, int limit) const
         model = &m_popular;
     else if (name == QLatin1String("following"))
         model = &m_following;
+    else if (name == QLatin1String("messages"))
+        model = &m_messages;
     else if (name == QLatin1String("favorite-folders"))
         model = &m_favoriteFolders;
     else if (name == QLatin1String("favorite-videos"))

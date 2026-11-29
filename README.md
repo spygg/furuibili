@@ -11,12 +11,19 @@
 - **一份代码三种形态**：`ApplicationWindow` 按 `width/height` 与比例判定布局，车机横屏、车机竖屏、分屏（横屏一半）都是同一套 QML 的自然结果，不是三份界面。
 - **能排障**：运行日志（内存环形缓冲 + 可选落盘）与开放 API（本机 HTTP/JSON）都是内建能力，不是事后补的调试开关。
 
+## 界面结构
+
+底部（窄屏）/ 侧边（宽屏）导航五项：**首页 · 关注 · 消息 · 下载 · 我的**。首页内部再用「推荐 / 排行」切换——排行和推荐同属「刷视频」，占一个 tab 不划算，合并后正好把位置让给消息；排行原来占的槽位在搜索页之外，搜索改为顶部搜索框聚焦后以覆盖层打开。
+
 ## 已实现能力
 
 | 能力 | 说明 |
 |---|---|
-| 首页推荐流 | `wbi/index/top/feed/rcmd`，带 WBI 签名（`mixinKey` 重排 + `w_rid`）；首屏轮播复用推荐前 6 条 |
-| 排行榜 | 全站走 `web-interface/popular`，分区走 `ranking/region?rid=X&day=3`（`ranking/v2` 对游客返回 `-352`，已避开） |
+| 首页推荐流 | `wbi/index/top/feed/rcmd`，带 WBI 签名（`mixinKey` 重排 + `w_rid`）；首屏轮播复用推荐前 6 条；`fresh_idx` 翻页 + bvid 去重，下滑无限加载 |
+| 排行榜 | 与推荐流合并在首页，用顶部「推荐 / 排行」切换；全站走 `web-interface/popular`，分区走 `ranking/region?rid=X&day=3`（`ranking/v2` 对游客返回 `-352`，已避开） |
+| 我的关注 | `polymer/web-dynamic/v1/feed/all`（`type=video`）：取已关注 UP 主的最新投稿，字段按 `module_author` / `duration_text` / `stat.play` 解析，支持转发动态取 `orig` |
+| 消息中心 | `msgfeed/reply` `msgfeed/at` `msgfeed/like` + `msgfeed/unread`：回复我的 / @我的 / 收到的赞三分类，卡片点开按 `uri` 里的 BV 进视频页；未读在底部导航点红点。国际版 APK 走 IM 长连接（`bplus/im`），与网页接口不通用，这里用 web 接口 |
+| 云端收藏夹 | `fav/folder/created/list`（`list-all` 无签名时返回 `data:null`，故回退分页接口）+ `fav/resource/list`：登录后自动同步，`id`（qint64）才是 `media_id`，卡片字段是 `cover` / `cnt_info.play` |
 | 搜索 | `search/type`（视频），支持翻页与「加载更多」，搜索历史本地持久化 |
 | 视频播放 | `view` 取 cid → `player/playurl?fnval=1` 拿 MP4 直链；**本地 HTTP 中转**补 `Referer`/`UA` 绕过 CDN 防盗链，透传 `Range` 让 `QMediaPlayer` 能拖动进度 |
 | 弹幕 | `v1/dm/list.so`（deflate 压缩的 XML），三档 lane 滚动渲染，可调不透明度与字号 |
@@ -29,7 +36,7 @@
 | 在线升级 | 设置页检查更新：先问 GitHub API 拿最新 tag，再按 tag 并行拉多镜像的 `version.json` 取最大版本；点分版本比较，不会把旧缓存误报成新版本。下载前 Range 探测各线路选最快的，失败顺着队列回退；Android 经 `FileProvider` 拉起系统安装器，桌面打开下载目录 |
 | 本地库 | 观看历史、收藏、搜索历史，全部存 `QSettings`，不需要账号 |
 | 视频下载 | `playurl?fnval=1` 单文件 MP4 直链下载：任务队列 + 并发上限、`.part` + `Range` 断点续传、暂停/继续/重试/移除、`durl` 多段顺次追加、任务列表持久化；视频页可下当前分P，首页/搜索的卡片只给 BV 号时先拉 `view` 补 cid 与标题 |
-| 车机适配 | 横屏（1920×720）/ 竖屏（720×1920）/ 分屏（960×720）三形态断点；侧栏导航 ↔ 底部标签栏自动切换；字号可「车机模式」整体放大 |
+| 车机适配 | 横屏（1920×720）/ 竖屏（720×1920）/ 分屏（960×720）三形态断点；侧栏导航 ↔ 底部标签栏自动切换；大屏横屏（≥7 英寸且横置）自动放大字号，无需手动开关 |
 | 桌面无边框 | `Qt.FramelessWindowHint` + 自绘标题栏（拖动 / 双击最大化 / 最小化-最大化-关闭）+ 八向缩放热区；`startSystemMove/Resize` 不可用时退化为手工移动 |
 | 播放器 UI | 沉浸式播放区、进度条、倍速挡位、弹幕开关、全屏、相关推荐侧栏 |
 
@@ -169,6 +176,8 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 | `/logs?lines=&download=1` | 最近日志（纯文本，`download=1` 存成文件） |
 | `/history` `/favorites` `/downloads` | 本地历史、收藏、下载任务 |
 | `/recommend` `/ranking` `/search-results` `/related` `/comments` | 当前列表快照（`?limit=`） |
+| `/following` `/favorite-folders` `/favorite-videos` `/messages` | 关注动态、云端收藏夹、消息列表快照 |
+| `/load-messages?kind=reply\|at\|like` | 切换并拉取消息分类 |
 | `/refresh` | 刷新首页推荐 |
 | `/search?keyword=` | 触发搜索（结果用 `/search-results` 读） |
 | `/open-video?bvid=` `/open-settings` `/open-login` `/select-tab?index=N` | 界面导航 |
