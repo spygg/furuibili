@@ -38,6 +38,12 @@ constexpr const char *kMsgReplyPath = "/x/msgfeed/reply";
 constexpr const char *kMsgAtPath = "/x/msgfeed/at";
 constexpr const char *kMsgLikePath = "/x/msgfeed/like";
 constexpr const char *kMsgUnreadPath = "/x/msgfeed/unread";
+// 互动：has/like、coins、like、coin/add 都挂在 web-interface 下，
+// 关注关系在 /x/relation，写操作一律 POST + csrf。
+constexpr const char *kHasLikePath = "/x/web-interface/archive/has/like";
+constexpr const char *kLikeActionPath = "/x/web-interface/archive/like";
+constexpr const char *kRelationPath = "/x/relation";
+constexpr const char *kRelationModifyPath = "/x/relation/modify";
 
 QString formatCount(qint64 value)
 {
@@ -158,7 +164,20 @@ public:
 
     void addCookies(const QList<QNetworkCookie> &extra)
     {
-        QList<QNetworkCookie> cookies = allCookies();
+        // 同名旧值先剔掉：早期版本写进去的 buvid3 没有 domain，
+        // 留着会和带 domain 的新值并存，干扰 hasBuvid() 的判断。
+        QList<QNetworkCookie> cookies;
+        for (const QNetworkCookie &existing : allCookies()) {
+            bool replaced = false;
+            for (const QNetworkCookie &incoming : extra) {
+                if (existing.name() == incoming.name()) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                cookies.append(existing);
+        }
         cookies.append(extra);
         setAllCookies(cookies);
         save();
@@ -230,7 +249,18 @@ BiliClient::BiliClient(MediaProxy *proxy, QObject *parent)
 
 bool BiliClient::hasBuvid() const
 {
-    return !cookieValue(QStringLiteral("buvid3")).isEmpty();
+    if (!m_cookies)
+        return false;
+    // 必须按 api.bilibili.com 真正会带上的 Cookie 判断：
+    // 老版本存过没有 domain 的 buvid3，取值非空但请求根本不会带。
+    const QList<QNetworkCookie> cookies =
+        static_cast<const PersistentCookieJar *>(m_cookies)
+            ->cookiesForUrl(QUrl(QStringLiteral("https://api.bilibili.com")));
+    for (const QNetworkCookie &cookie : cookies) {
+        if (cookie.name() == "buvid3" && !cookie.value().isEmpty())
+            return true;
+    }
+    return false;
 }
 
 void BiliClient::refreshBuvid(std::function<void(bool)> done)
@@ -248,12 +278,21 @@ void BiliClient::refreshBuvid(std::function<void(bool)> done)
 
         bool ok = false;
         if (!b3.isEmpty()) {
+            // 手工构造的 QNetworkCookie 默认没有 domain，Qt 的 cookiesForUrl()
+            // 按 host 匹配时不会把它发给 api.bilibili.com —— 之前 buvid3 一直
+            // "存了但没发出去"，coin/add 这类强风控接口就会判定 buvid 为空。
+            auto siteCookie = [](const QByteArray &name, const QByteArray &value) {
+                QNetworkCookie cookie(name, value);
+                cookie.setDomain(QStringLiteral(".bilibili.com"));
+                cookie.setPath(QStringLiteral("/"));
+                return cookie;
+            };
             QList<QNetworkCookie> cookies;
-            cookies.append(QNetworkCookie("buvid3", b3));
+            cookies.append(siteCookie("buvid3", b3));
             if (!b4.isEmpty())
-                cookies.append(QNetworkCookie("buvid4", b4));
-            cookies.append(QNetworkCookie("b_nut",
-                                          QByteArray::number(QDateTime::currentSecsSinceEpoch())));
+                cookies.append(siteCookie("buvid4", b4));
+            cookies.append(siteCookie("b_nut",
+                                      QByteArray::number(QDateTime::currentSecsSinceEpoch())));
             m_cookies->addCookies(cookies);
             ok = true;
             qInfo("[net] buvid 已就绪（buvid3 长度 %d）", int(b3.size()));
@@ -385,6 +424,188 @@ void BiliClient::getBinary(const QString &url, std::function<void(const QByteArr
         qInfo("[api] %s OK（%d 字节）", qUtf8Printable(tag), int(data.size()));
         if (onOk)
             onOk(data);
+    });
+}
+
+void BiliClient::postForm(const QString &url, const QUrlQuery &body,
+                          std::function<void(const QJsonObject &)> onOk,
+                          std::function<void(const QString &)> onFail,
+                          const QString &referer)
+{
+    const QString tag = urlForLog(url);
+    const QString csrf = cookieValue(QStringLiteral("bili_jct"));
+    if (csrf.isEmpty()) {
+        const QString message = QStringLiteral("请先登录");
+        qWarning("[api] %s 被拦下：Cookie 里没有 bili_jct", qUtf8Printable(tag));
+        if (onFail)
+            onFail(message);
+        else
+            setError(message);
+        return;
+    }
+
+    QUrlQuery form = body;
+    form.addQueryItem(QStringLiteral("csrf"), csrf);
+
+    QNetworkRequest request{QUrl(url)};
+    prepare(request);
+    if (!referer.isEmpty())
+        request.setRawHeader("Referer", referer.toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader,
+                      QStringLiteral("application/x-www-form-urlencoded; charset=UTF-8"));
+    QNetworkReply *reply = m_nam.post(request, form.toString(QUrl::FullyEncoded).toUtf8());
+    connect(reply, &QNetworkReply::finished, this, [this, reply, onOk, onFail, tag] {
+        const QByteArray data = reply->readAll();
+        const auto netError = reply->error();
+        const QString netErrorText = reply->errorString();
+        const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+
+        auto fail = [&](const QString &message) {
+            qWarning("[api] %s 失败：%s", qUtf8Printable(tag), qUtf8Printable(message));
+            if (onFail)
+                onFail(message);
+            else
+                setError(message);
+        };
+
+        if (netError != QNetworkReply::NoError) {
+            fail(QStringLiteral("网络请求失败：%1").arg(netErrorText));
+            return;
+        }
+
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
+        if (parseError.error != QJsonParseError::NoError) {
+            fail(QStringLiteral("数据解析失败（HTTP %1，响应 %2）")
+                     .arg(http)
+                     .arg(QString::fromUtf8(data.left(80))));
+            return;
+        }
+
+        const QJsonObject obj = doc.object();
+        const int code = obj.value(QStringLiteral("code")).toInt(-1);
+        const QString message = obj.value(QStringLiteral("message")).toString();
+        if (code != 0) {
+            // 写接口的失败原因经常只有「非法访问」四个字，把 code 和原始响应一起记下来
+            qWarning("[api] %s 返回 code=%d，响应：%s", qUtf8Printable(tag), code,
+                     QJsonDocument(obj).toJson(QJsonDocument::Compact).left(240).constData());
+            fail(message.isEmpty() ? QStringLiteral("接口返回 %1").arg(code) : message);
+            return;
+        }
+        qInfo("[api] %s OK（code=0）", qUtf8Printable(tag));
+        if (onOk)
+            onOk(obj);
+    });
+}
+
+void BiliClient::setInteractionBusy(bool on)
+{
+    if (m_interactionBusy == on)
+        return;
+    m_interactionBusy = on;
+    emit interactionChanged();
+}
+
+void BiliClient::loadInteraction(const QString &bvid, qint64 upMid)
+{
+    m_interactionBvid = bvid;
+    m_interactionUpMid = upMid;
+    m_videoLiked = false;
+    m_upFollowed = false;
+    emit interactionChanged();
+
+    if (bvid.isEmpty() || cookieValue(QStringLiteral("SESSDATA")).isEmpty())
+        return;
+
+    getJson(QStringLiteral("%1%2?bvid=%3").arg(kApiHome, kHasLikePath, bvid),
+            [this, bvid](const QJsonObject &doc) {
+                if (bvid != m_interactionBvid)
+                    return;
+                // 两个版本：老接口 data 直接是 0/1，新接口包成 {like: 0/1}
+                const QJsonValue value = doc.value(QStringLiteral("data"));
+                m_videoLiked = value.isObject()
+                                   ? value.toObject().value(QStringLiteral("like")).toInt() == 1
+                                   : value.toInt() == 1;
+                emit interactionChanged();
+            });
+
+    if (upMid > 0) {
+        getJson(QStringLiteral("%1%2?fid=%3")
+                    .arg(kApiHome, kRelationPath, QString::number(upMid)),
+                [this, upMid](const QJsonObject &doc) {
+                    if (upMid != m_interactionUpMid)
+                        return;
+                    // attribute：0 未关注 / 2 已关注 / 6 互关 / 1 悄悄关注
+                    const int attribute = doc.value(QStringLiteral("data"))
+                                              .toObject()
+                                              .value(QStringLiteral("attribute"))
+                                              .toInt();
+                    m_upFollowed = (attribute == 2 || attribute == 6 || attribute == 1);
+                    emit interactionChanged();
+                });
+    }
+}
+
+void BiliClient::toggleVideoLike(const QString &bvid)
+{
+    if (bvid.isEmpty() || m_interactionBusy)
+        return;
+    // like=0 在 web 端现在固定返回 -400「请求错误」（已点赞的号实测同样如此），
+    // 取消点赞只能走 App 的 appkey 签名接口，这里不装作能取消，直接给提示。
+    if (m_videoLiked) {
+        setError(QStringLiteral("已点赞。网页接口不支持取消，需要取消请用 B 站客户端"));
+        return;
+    }
+
+    setInteractionBusy(true);
+    ensureBuvid([this, bvid] {
+        QUrlQuery body;
+        body.addQueryItem(QStringLiteral("bvid"), bvid);
+        body.addQueryItem(QStringLiteral("like"), QStringLiteral("1"));
+        const QString referer = QStringLiteral("https://www.bilibili.com/video/%1").arg(bvid);
+        postForm(QStringLiteral("%1%2").arg(kApiHome, kLikeActionPath), body,
+                 [this](const QJsonObject &) {
+                     m_videoLiked = true;
+                     setInteractionBusy(false);
+                     emit interactionChanged();
+                     qInfo("[like] 已点赞");
+                 },
+                 [this](const QString &message) {
+                     setInteractionBusy(false);
+                     setError(QStringLiteral("点赞失败：%1").arg(message));
+                 },
+                 referer);
+    });
+}
+
+void BiliClient::toggleUpFollow(qint64 upMid)
+{
+    if (upMid <= 0 || m_interactionBusy)
+        return;
+    const bool target = !m_upFollowed;
+
+    setInteractionBusy(true);
+    ensureBuvid([this, upMid, target] {
+        QUrlQuery body;
+        body.addQueryItem(QStringLiteral("fid"), QString::number(upMid));
+        body.addQueryItem(QStringLiteral("act"), target ? QStringLiteral("1")
+                                                        : QStringLiteral("2"));
+        body.addQueryItem(QStringLiteral("re_src"), QStringLiteral("14"));
+        const QString referer =
+            QStringLiteral("https://space.bilibili.com/%1").arg(QString::number(upMid));
+        postForm(QStringLiteral("%1%2").arg(kApiHome, kRelationModifyPath), body,
+                 [this, target](const QJsonObject &) {
+                     m_upFollowed = target;
+                     setInteractionBusy(false);
+                     emit interactionChanged();
+                     qInfo("[follow] %s", target ? "已关注" : "已取消关注");
+                 },
+                 [this](const QString &message) {
+                     setInteractionBusy(false);
+                     setError(QStringLiteral("关注失败：%1").arg(message));
+                 },
+                 referer);
     });
 }
 

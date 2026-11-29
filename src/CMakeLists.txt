@@ -143,6 +143,8 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/assets/ic_setting.svg
         ui/qml/assets/ic_history.svg
         ui/qml/assets/ic_star.svg
+        ui/qml/assets/ic_like.svg
+        ui/qml/assets/ic_speed.svg
         ui/qml/assets/ic_message.svg
         ui/qml/assets/ic_comment.svg
         ui/qml/assets/ic_arrow.svg

@@ -26,6 +26,8 @@
 | 云端收藏夹 | `fav/folder/created/list`（`list-all` 无签名时返回 `data:null`，故回退分页接口）+ `fav/resource/list`：登录后自动同步，`id`（qint64）才是 `media_id`，卡片字段是 `cover` / `cnt_info.play` |
 | 搜索 | `search/type`（视频），支持翻页与「加载更多」，搜索历史本地持久化 |
 | 视频播放 | `view` 取 cid → `player/playurl?fnval=1` 拿 MP4 直链；**本地 HTTP 中转**补 `Referer`/`UA` 绕过 CDN 防盗链，透传 `Range` 让 `QMediaPlayer` 能拖动进度 |
+| 播放互动 | 点赞 `web-interface/archive/like`、关注 UP 主 `relation/modify`（均 POST + `csrf=bili_jct`，且必须先把 `buvid3` 写进 Cookie 罐，否则强风控接口回 `-401 非法访问`）。**取消点赞 / 投币在 web 端已不可用**：`like=0` 固定 `-400`，`coin/add` 固定 `-401`（Gaia 风控要设备 token），所以 UI 只放点赞与倍速，投币等操作请到官方客户端 |
+| 倍速播放 | 操作栏胶囊循环 1 → 1.25 → 1.5 → 2 → 0.75 倍，纯本地 `MediaPlayer.playbackRate` |
 | 弹幕 | `v1/dm/list.so`（deflate 压缩的 XML），三档 lane 滚动渲染，可调不透明度与字号 |
 | 评论 / 相关推荐 | `v2/reply`（含楼中楼结构）、`archive/related` |
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |

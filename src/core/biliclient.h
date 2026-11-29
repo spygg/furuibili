@@ -55,6 +55,11 @@ class BiliClient : public QObject
     Q_PROPERTY(QString followingError READ followingError NOTIFY followingErrorChanged)
     Q_PROPERTY(bool homeHasMore READ homeHasMore NOTIFY homeHasMoreChanged)
 
+    // 视频互动态：点赞 / 投币 / 已关注 UP 主（当前打开的那个视频）
+    Q_PROPERTY(bool videoLiked READ videoLiked NOTIFY interactionChanged)
+    Q_PROPERTY(bool upFollowed READ upFollowed NOTIFY interactionChanged)
+    Q_PROPERTY(bool interactionBusy READ interactionBusy NOTIFY interactionChanged)
+
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(int searchPage READ searchPage NOTIFY searchPageChanged)
     Q_PROPERTY(bool searchHasMore READ searchHasMore NOTIFY searchHasMoreChanged)
@@ -97,6 +102,10 @@ public:
     QString followingError() const { return m_followingError; }
     bool homeHasMore() const { return m_homeHasMore; }
 
+    bool videoLiked() const { return m_videoLiked; }
+    bool upFollowed() const { return m_upFollowed; }
+    bool interactionBusy() const { return m_interactionBusy; }
+
     QString lastError() const { return m_lastError; }
     int searchPage() const { return m_searchPage; }
     bool searchHasMore() const { return m_searchHasMore; }
@@ -131,6 +140,12 @@ public:
     Q_INVOKABLE void loadComments(qint64 aid, int page = 1, int sort = 2);
     Q_INVOKABLE void loadDanmaku(qint64 cid);
 
+    // 视频互动：点赞 / 投币 / 关注 UP 主。
+    // 写接口要带 csrf（Cookie 里的 bili_jct），未登录会被服务端拒掉。
+    Q_INVOKABLE void loadInteraction(const QString &bvid, qint64 upMid);
+    Q_INVOKABLE void toggleVideoLike(const QString &bvid);
+    Q_INVOKABLE void toggleUpFollow(qint64 upMid);
+
     // 云端收藏夹：所有请求走共享 Cookie 罐，登录后自动带 SESSDATA。
     Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个
     Q_INVOKABLE void loadFavoriteFolder(qint64 fid, int page = 1);
@@ -163,6 +178,7 @@ signals:
     void messageHasMoreChanged();
     void messageErrorChanged();
     void unreadChanged();
+    void interactionChanged();
     void homeHasMoreChanged();
     void lastErrorChanged();
     void searchPageChanged();
@@ -181,6 +197,13 @@ private:
     void getBinary(const QString &url,
                    std::function<void(const QByteArray &)> onOk,
                    std::function<void(const QString &)> onFail = nullptr);
+    // 表单 POST：自动补 csrf=bili_jct，写操作（赞/币/关注）统一走这里。
+    // 写接口对来源页比只读接口敏感，referer 非空时覆盖默认的首页 Referer。
+    void postForm(const QString &url, const QUrlQuery &body,
+                  std::function<void(const QJsonObject &)> onOk,
+                  std::function<void(const QString &)> onFail = nullptr,
+                  const QString &referer = QString());
+    void setInteractionBusy(bool on);
     void ensureWbi(std::function<void()> then);
     void refreshBuvid(std::function<void(bool)> done);
     void requestRecommend(int attempt, bool append = false);
@@ -267,4 +290,10 @@ private:
 
     int m_homeFreshIdx = 1;
     bool m_homeHasMore = true;
+
+    bool m_videoLiked = false;
+    bool m_upFollowed = false;
+    bool m_interactionBusy = false;
+    QString m_interactionBvid;
+    qint64 m_interactionUpMid = 0;
 };

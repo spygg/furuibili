@@ -22,6 +22,7 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
+    property real playbackRate: 1.0
 
     signal backRequested()
 
@@ -40,6 +41,7 @@ Item {
         id: player
         audioOutput: AudioOutput { id: audioOutput; volume: 1.0 }
         videoOutput: videoOut
+        playbackRate: page.playbackRate
 
         onPositionChanged: page.posMs = position
         onDurationChanged: page.durMs = duration
@@ -87,6 +89,8 @@ Item {
             })
             page.commentPage = 1
             Bili.loadComments(data.aid, 1, 2)
+            // 赞 / 币 / 关注状态跟着视频走，未登录时这个调用只清状态不发请求
+            Bili.loadInteraction(data.bvid, data.ownerMid || 0)
             page.playPage(0)
         }
 
@@ -173,6 +177,15 @@ Item {
         toast.text = message
         toast.opacity = 1
         toastTimer.restart()
+    }
+
+    // 循环切换播放倍速：1 → 1.25 → 1.5 → 2 → 0.75 → 1
+    function cyclePlaybackRate() {
+        var steps = [1.0, 1.25, 1.5, 2.0, 0.75]
+        var i = steps.indexOf(playbackRate)
+        var next = steps[(i + 1) % steps.length]
+        playbackRate = next
+        showToast(next === 1.0 ? qsTr("恢复正常速度") : qsTr("%1 倍速").arg(next))
     }
 
     Timer {
@@ -374,10 +387,90 @@ Item {
 
             // 操作
             Row {
+                id: actionRow
+                width: parent.width
                 spacing: Theme.px(8)
 
+                // 五个胶囊平分一行：手机 360dp 下每个约 60dp，
+                // 「已收藏」+ 图标刚好放得下，不需要换行。
+                readonly property real itemWidth: (width - spacing * 4) / 5
+
+                // 点赞
                 Rectangle {
-                    width: Theme.px(84)
+                    width: actionRow.itemWidth
+                    height: Theme.px(32)
+                    radius: height / 2
+                    color: Bili.videoLiked ? Theme.pinkSoft : Theme.card
+                    border.width: 1
+                    border.color: Bili.videoLiked ? Theme.pink : Theme.line
+                    opacity: Bili.interactionBusy ? 0.6 : 1.0
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: Theme.px(4)
+                        Glyph {
+                            source: "assets/ic_like.svg"
+                            size: Theme.px(12)
+                            color: Bili.videoLiked ? Theme.pink : Theme.sub
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Bili.videoLiked ? qsTr("已赞") : qsTr("点赞")
+                            color: Bili.videoLiked ? Theme.pink : Theme.text
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (!Account.loggedIn) {
+                                page.showToast(qsTr("请先登录"))
+                                return
+                            }
+                            Bili.toggleVideoLike(page.info.bvid)
+                        }
+                    }
+                }
+
+                // 倍速（B 站投币接口现在要过 Gaia 风控，纯 HTTP 请求一律 -401，
+                // 所以这一格放纯本地的播放控制，比一个点了就报错的按钮有用）
+                Rectangle {
+                    width: actionRow.itemWidth
+                    height: Theme.px(32)
+                    radius: height / 2
+                    color: page.playbackRate !== 1.0 ? Theme.pinkSoft : Theme.card
+                    border.width: 1
+                    border.color: page.playbackRate !== 1.0 ? Theme.pink : Theme.line
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: Theme.px(4)
+                        Glyph {
+                            source: "assets/ic_speed.svg"
+                            size: Theme.px(12)
+                            color: page.playbackRate !== 1.0 ? Theme.pink : Theme.sub
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: page.playbackRate === 1.0
+                                  ? qsTr("倍速")
+                                  : ("" + page.playbackRate + "x")
+                            color: page.playbackRate !== 1.0 ? Theme.pink : Theme.text
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: page.cyclePlaybackRate()
+                    }
+                }
+
+                Rectangle {
+                    width: actionRow.itemWidth
                     height: Theme.px(32)
                     radius: height / 2
                     color: page.favorite ? Theme.pinkSoft : Theme.card
@@ -420,7 +513,7 @@ Item {
 
                 // 下载当前分P（走单文件 MP4 直链，带断点续传）
                 Rectangle {
-                    width: Theme.px(84)
+                    width: actionRow.itemWidth
                     height: Theme.px(32)
                     radius: height / 2
                     color: Theme.card
@@ -461,7 +554,7 @@ Item {
                 }
 
                 Rectangle {
-                    width: Theme.px(84)
+                    width: actionRow.itemWidth
                     height: Theme.px(32)
                     radius: height / 2
                     color: Theme.card
@@ -519,16 +612,60 @@ Item {
 
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(0, parent.width - Theme.px(36) - Theme.px(10)
+                                        - followBtn.width - Theme.px(10))
                         spacing: Theme.px(2)
                         Text {
+                            width: parent.width
                             text: page.info.ownerName || qsTr("UP主")
                             color: Theme.text
                             font.pixelSize: Theme.px(13)
+                            elide: Text.ElideRight
                         }
                         Text {
+                            width: parent.width
                             text: (page.info.tname || "") + "   ·   " + (page.info.like || "0") + " 赞"
                             color: Theme.faint
                             font.pixelSize: Theme.px(10)
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    // 关注 / 已关注（写接口需要 bili_jct，未登录先拦一层）
+                    Rectangle {
+                        id: followBtn
+                        width: Theme.px(64)
+                        height: Theme.px(26)
+                        radius: height / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Bili.upFollowed ? Theme.card : Theme.pink
+                        border.width: 1
+                        border.color: Bili.upFollowed ? Theme.line : Theme.pink
+                        opacity: Bili.interactionBusy ? 0.6 : 1.0
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bili.upFollowed ? qsTr("已关注") : qsTr("关注")
+                            color: Bili.upFollowed ? Theme.sub : "white"
+                            font.pixelSize: Theme.px(11)
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                if (!Account.loggedIn) {
+                                    page.showToast(qsTr("请先登录"))
+                                    return
+                                }
+                                var mid = page.info.ownerMid || 0
+                                if (mid <= 0) {
+                                    page.showToast(qsTr("UP主信息缺失"))
+                                    return
+                                }
+                                // 请求是异步的，先按当前状态提示，成功后按钮会跟着变
+                                page.showToast(Bili.upFollowed ? qsTr("已取消关注") : qsTr("已关注"))
+                                Bili.toggleUpFollow(mid)
+                            }
                         }
                     }
                 }
