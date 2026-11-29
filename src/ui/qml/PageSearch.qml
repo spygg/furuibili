@@ -6,6 +6,7 @@ Item {
     id: page
     property bool wide: false
     signal videoRequested(string bvid)
+    signal backRequested()
 
     property string keyword: ""
 
@@ -17,6 +18,12 @@ Item {
         "原神", "演唱会", "考研数学", "罗翔", "汽车评测", "纪录片",
         "装机", "美食探店", "街舞", "电影解说", "数码测评", "钢琴"
     ]
+
+    // 搜索页现在是覆盖层，必须自己铺不透明背景，否则会透出底下的 tab 页面。
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.bg
+    }
 
     function startSearch(text) {
         var kw = (text || "").trim()
@@ -37,9 +44,29 @@ Item {
             width: parent.width
             height: Theme.px(58)
 
+            // 返回：搜索页是覆盖层，需要显式返回按钮（同设置页/登录页）
+            Item {
+                anchors.left: parent.left
+                anchors.leftMargin: page.wide ? 28 : Theme.margin
+                anchors.verticalCenter: parent.verticalCenter
+                width: Theme.px(34)
+                height: Theme.px(34)
+                z: 2
+                Glyph {
+                    anchors.centerIn: parent
+                    source: "assets/ic_back.svg"
+                    size: Theme.px(19)
+                    color: Theme.text
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: page.backRequested()
+                }
+            }
+
             Rectangle {
                 anchors.fill: parent
-                anchors.leftMargin: page.wide ? 28 : Theme.margin
+                anchors.leftMargin: (page.wide ? 28 : Theme.margin) + Theme.px(40)
                 anchors.rightMargin: page.wide ? 28 : Theme.margin
                 anchors.topMargin: Theme.px(9)
                 anchors.bottomMargin: Theme.px(9)

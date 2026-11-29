@@ -22,7 +22,7 @@ ApplicationWindow {
     readonly property real safeTop: mobile && insets ? insets.top : 0
     readonly property real safeBottom: mobile && insets ? insets.bottom : 0
 
-    readonly property var tabTitles: [qsTr("首页"), qsTr("排行"), qsTr("搜索"),
+    readonly property var tabTitles: [qsTr("首页"), qsTr("排行"), qsTr("关注"),
                                       qsTr("下载"), qsTr("我的")]
 
     // 形态断点：
@@ -30,21 +30,17 @@ ApplicationWindow {
     //   车机竖屏 720x1920、手机 430x920        → 底部标签栏 + 单/双列
     // 光看宽度不够：720 宽的竖屏会被误判成宽屏，所以再加一条「宽大于高」的条件。
     readonly property bool wide: (width >= 900 && width >= height * 1.02)
-                                 || (Settings.carMode && width >= 700)
+                                 || (Platform.carMode && width >= 700)
 
     property int currentTab: 0
     // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
     property string overlayTitle: ""
 
     function applyScale() {
-        Theme.uiScale = Settings.carMode ? 1.14 : 1.0
+        Theme.uiScale = Platform.carMode ? 1.14 : 1.0
     }
 
     Component.onCompleted: applyScale()
-    Connections {
-        target: Settings
-        function onCarModeChanged() { window.applyScale() }
-    }
 
     function openVideo(bvid) {
         if (!bvid || bvid.length === 0)
@@ -52,6 +48,12 @@ ApplicationWindow {
         overlayTitle = qsTr("详情")
         console.log("[nav] 打开视频 " + bvid + "，depth=" + overlay.depth)
         overlay.push(videoComponent, { "bvid": bvid })
+    }
+
+    function openSearch(keyword) {
+        overlayTitle = qsTr("搜索")
+        console.log("[nav] 打开搜索，depth=" + overlay.depth)
+        overlay.push(searchComponent, keyword ? { "keyword": keyword } : {})
     }
 
     function openSettings() {
@@ -236,12 +238,10 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         wide: window.wide
                         extraTop: window.safeTop
-                        showSearch: window.currentTab !== 2
+                        showSearch: true
                         title: window.tabTitles[window.currentTab]
-                        onSearchRequested: (keyword) => {
-                            window.currentTab = 2
-                            searchPage.startSearch(keyword)
-                        }
+                        onSearchOpened: window.openSearch()
+                        onSearchRequested: (keyword) => window.openSearch(keyword)
                         onSettingsRequested: window.openSettings()
                         onLoginRequested: window.openLogin()
                     }
@@ -268,10 +268,11 @@ ApplicationWindow {
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                         }
 
-                        PageSearch {
-                            id: searchPage
+                        PageFollowing {
+                            id: followingPage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
+                            onLoginRequested: window.openLogin()
                         }
 
                         PageDownload {
@@ -368,6 +369,22 @@ ApplicationWindow {
             onBackRequested: {
                 console.log("[nav] 视频页返回，depth=" + overlay.depth)
                 overlay.pop()
+            }
+        }
+    }
+
+    Component {
+        id: searchComponent
+        PageSearch {
+            wide: window.wide
+            onBackRequested: {
+                console.log("[nav] 搜索页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            Component.onCompleted: {
+                if (keyword)
+                    startSearch(keyword)
             }
         }
     }

@@ -122,6 +122,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageHome.qml
         ui/qml/PageRank.qml
         ui/qml/PageSearch.qml
+        ui/qml/PageFollowing.qml
         ui/qml/PageMine.qml
         ui/qml/PageVideo.qml
         ui/qml/PageLogin.qml

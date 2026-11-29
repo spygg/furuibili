@@ -10,7 +10,7 @@ Item {
     readonly property var tabs: [
         { label: "首页", icon: "assets/ic_home.svg" },
         { label: "排行", icon: "assets/ic_rank.svg" },
-        { label: "搜索", icon: "assets/ic_search.svg" },
+        { label: "关注", icon: "assets/ic_star.svg" },
         { label: "下载", icon: "assets/ic_download.svg" },
         { label: "我的", icon: "assets/ic_mine.svg" }
     ]

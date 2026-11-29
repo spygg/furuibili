@@ -10,6 +10,7 @@ Item {
     property real extraTop: 0
     property string title: ""
     signal searchRequested(string keyword)
+    signal searchOpened()
     signal settingsRequested()
     signal loginRequested()
 
@@ -104,6 +105,11 @@ Item {
                     leftPadding: 0
                     selectByMouse: true
                     verticalAlignment: TextInput.AlignVCenter
+                    // 顶部搜索框一聚焦就进搜索页（搜索页自带输入框，避免同屏两个框）
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            bar.searchOpened()
+                    }
                     onAccepted: {
                         if (text.trim().length > 0)
                             bar.searchRequested(text.trim())

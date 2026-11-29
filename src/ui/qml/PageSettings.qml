@@ -329,40 +329,12 @@ Item {
                     anchors.margins: Theme.px(14)
                     spacing: Theme.px(16)
 
-                    Item {
+                    Text {
                         width: parent.width
-                        height: Math.max(carLabels.height, carSwitch.height)
-
-                        Column {
-                            id: carLabels
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - Theme.px(76)
-                            spacing: Theme.px(3)
-
-                            Text {
-                                text: qsTr("车机模式")
-                                color: Theme.text
-                                font.pixelSize: Theme.px(13)
-                            }
-                            Text {
-                                width: parent.width
-                                text: qsTr("强制横屏宽布局、放大字号，适配中控大屏")
-                                color: Theme.faint
-                                font.pixelSize: Theme.px(10)
-                                wrapMode: Text.Wrap
-                                elide: Text.ElideRight
-                                maximumLineCount: 2
-                            }
-                        }
-
-                        CompSwitch {
-                            id: carSwitch
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            checked: Settings.carMode
-                            onToggled: Settings.carMode = checked
-                        }
+                        text: qsTr("布局按屏幕自动匹配：大屏横屏自动启用车机宽布局与放大字号")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
                     }
 
                     Item {

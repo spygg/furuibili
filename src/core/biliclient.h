@@ -27,6 +27,9 @@ class BiliClient : public QObject
     Q_PROPERTY(VariantListModel *related READ related CONSTANT)
     Q_PROPERTY(VariantListModel *comments READ comments CONSTANT)
     Q_PROPERTY(VariantListModel *popular READ popular CONSTANT)
+    Q_PROPERTY(VariantListModel *favoriteFolders READ favoriteFolders CONSTANT)
+    Q_PROPERTY(VariantListModel *favoriteVideos READ favoriteVideos CONSTANT)
+    Q_PROPERTY(VariantListModel *following READ following CONSTANT)
 
     Q_PROPERTY(QVariantList banners READ banners NOTIFY bannersChanged)
     Q_PROPERTY(QVariantList qualityOptions READ qualityOptions NOTIFY qualityOptionsChanged)
@@ -35,6 +38,13 @@ class BiliClient : public QObject
     Q_PROPERTY(bool videoLoading READ videoLoading NOTIFY videoLoadingChanged)
     Q_PROPERTY(bool searchLoading READ searchLoading NOTIFY searchLoadingChanged)
     Q_PROPERTY(bool playLoading READ playLoading NOTIFY playLoadingChanged)
+    Q_PROPERTY(bool favoriteLoading READ favoriteLoading NOTIFY favoriteLoadingChanged)
+    Q_PROPERTY(QString favoriteError READ favoriteError NOTIFY favoriteErrorChanged)
+    Q_PROPERTY(qint64 currentFavoriteId READ currentFavoriteId NOTIFY currentFavoriteIdChanged)
+    Q_PROPERTY(bool favoriteHasMore READ favoriteHasMore NOTIFY favoriteHasMoreChanged)
+    Q_PROPERTY(bool followingLoading READ followingLoading NOTIFY followingLoadingChanged)
+    Q_PROPERTY(QString followingError READ followingError NOTIFY followingErrorChanged)
+    Q_PROPERTY(bool homeHasMore READ homeHasMore NOTIFY homeHasMoreChanged)
 
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(int searchPage READ searchPage NOTIFY searchPageChanged)
@@ -49,6 +59,9 @@ public:
     VariantListModel *related() { return &m_related; }
     VariantListModel *comments() { return &m_comments; }
     VariantListModel *popular() { return &m_popular; }
+    VariantListModel *favoriteFolders() { return &m_favoriteFolders; }
+    VariantListModel *favoriteVideos() { return &m_favoriteVideos; }
+    VariantListModel *following() { return &m_following; }
 
     QVariantList banners() const { return m_banners; }
     QVariantList qualityOptions() const { return m_qualityOptions; }
@@ -57,6 +70,13 @@ public:
     bool videoLoading() const { return m_videoLoading; }
     bool searchLoading() const { return m_searchLoading; }
     bool playLoading() const { return m_playLoading; }
+    bool favoriteLoading() const { return m_favoriteLoading; }
+    QString favoriteError() const { return m_favoriteError; }
+    qint64 currentFavoriteId() const { return m_currentFavoriteId; }
+    bool favoriteHasMore() const { return m_favoriteHasMore; }
+    bool followingLoading() const { return m_followingLoading; }
+    QString followingError() const { return m_followingError; }
+    bool homeHasMore() const { return m_homeHasMore; }
 
     QString lastError() const { return m_lastError; }
     int searchPage() const { return m_searchPage; }
@@ -75,6 +95,8 @@ public:
     void clearSiteCookies();
 
     Q_INVOKABLE void refreshHome();
+    Q_INVOKABLE void loadMoreHome();
+    Q_INVOKABLE void loadFollowing();
     Q_INVOKABLE void loadRanking(const QString &rid = QStringLiteral("0"));
     Q_INVOKABLE void search(const QString &keyword, int page = 1);
     Q_INVOKABLE void loadPopular(int page = 1);
@@ -82,6 +104,12 @@ public:
     Q_INVOKABLE void resolvePlay(const QString &bvid, qint64 cid, int qn = 0);
     Q_INVOKABLE void loadComments(qint64 aid, int page = 1, int sort = 2);
     Q_INVOKABLE void loadDanmaku(qint64 cid);
+
+    // 云端收藏夹：所有请求走共享 Cookie 罐，登录后自动带 SESSDATA。
+    Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个
+    Q_INVOKABLE void loadFavoriteFolder(qint64 fid, int page = 1);
+    Q_INVOKABLE void loadMoreFavoriteVideos();
+    Q_INVOKABLE void clearFavorites();
 
     // 开放 API 用：把模型内容导出成 QVariantList
     Q_INVOKABLE QVariantList snapshot(const QString &name, int limit = 50) const;
@@ -98,6 +126,13 @@ signals:
     void videoLoadingChanged();
     void searchLoadingChanged();
     void playLoadingChanged();
+    void favoriteLoadingChanged();
+    void favoriteErrorChanged();
+    void currentFavoriteIdChanged();
+    void favoriteHasMoreChanged();
+    void followingLoadingChanged();
+    void followingErrorChanged();
+    void homeHasMoreChanged();
     void lastErrorChanged();
     void searchPageChanged();
     void searchHasMoreChanged();
@@ -117,7 +152,7 @@ private:
                    std::function<void(const QString &)> onFail = nullptr);
     void ensureWbi(std::function<void()> then);
     void refreshBuvid(std::function<void(bool)> done);
-    void requestRecommend(int attempt);
+    void requestRecommend(int attempt, bool append = false);
     void loadFallbackHome(const QString &reason);
     void finishHome();
     void setError(const QString &message);
@@ -126,6 +161,14 @@ private:
     QVariantMap videoCardFromRank(const QJsonObject &obj) const;
     QVariantMap videoCardFromSearch(const QJsonObject &obj) const;
     QVariantMap videoCardFromArchive(const QJsonObject &obj) const;
+    QVariantMap videoCardFromFavorite(const QJsonObject &obj) const;
+
+    void requestFavoriteFolders();
+    void requestFavoriteVideos(qint64 fid, int page);
+    void setFavoriteLoading(bool on);
+    void setFavoriteError(const QString &message);
+    void setFollowingLoading(bool on);
+    void setFollowingError(const QString &message);
 
     MediaProxy *m_proxy = nullptr;
     QNetworkAccessManager m_nam;
@@ -137,6 +180,9 @@ private:
     VariantListModel m_related;
     VariantListModel m_comments;
     VariantListModel m_popular;
+    VariantListModel m_favoriteFolders;
+    VariantListModel m_favoriteVideos;
+    VariantListModel m_following;
 
     QVariantList m_banners;
     QVariantList m_qualityOptions;
@@ -159,4 +205,15 @@ private:
     bool m_videoLoading = false;
     bool m_searchLoading = false;
     bool m_playLoading = false;
+
+    bool m_favoriteLoading = false;
+    QString m_favoriteError;
+    qint64 m_currentFavoriteId = 0;
+    int m_favoritePage = 0;
+    bool m_favoriteHasMore = false;
+
+    bool m_followingLoading = false;
+    QString m_followingError;
+    int m_homeFreshIdx = 1;
+    bool m_homeHasMore = true;
 };

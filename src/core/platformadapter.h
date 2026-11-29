@@ -23,6 +23,8 @@ class PlatformAdapter : public QObject
     Q_PROPERTY(QString titleBarStyle READ titleBarStyle CONSTANT)
     Q_PROPERTY(QString osName READ osName CONSTANT)
     Q_PROPERTY(bool isAndroid READ isAndroid CONSTANT)
+    // 车机/中控大屏自动判定：物理屏 >= 7 英寸且横屏，设置页不再提供手动开关
+    Q_PROPERTY(bool carMode READ carMode CONSTANT)
 
 public:
     explicit PlatformAdapter(QObject *parent = nullptr);
@@ -32,6 +34,7 @@ public:
     QString titleBarStyle() const;
     QString osName() const;
     bool isAndroid() const;
+    bool carMode() const;
 
     // 返回 false 表示当前窗口系统不支持（Wayland 等），调用方需自行退化处理
     Q_INVOKABLE bool startSystemMove(QQuickWindow *window);

@@ -25,11 +25,17 @@ Item {
     onVisibleChanged: if (visible) ensureLoaded()
 
     Flickable {
+        id: homeFlick
         anchors.fill: parent
         contentWidth: width
         contentHeight: column.height + Theme.px(28)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        // 下滑到底自动加载下一页推荐（无限滚动）
+        onAtYEndChanged: {
+            if (atYEnd && Bili.homeHasMore && !Bili.homeLoading && Bili.recommend.count > 0)
+                Bili.loadMoreHome()
+        }
 
         Column {
             id: column
@@ -196,6 +202,22 @@ Item {
                             onClicked: Bili.refreshHome()
                         }
                     }
+                }
+            }
+
+            // 无限滚动底部状态：加载中 / 到底提示
+            Item {
+                width: parent.width
+                height: Theme.px(46)
+                visible: Bili.recommend.count > 0
+
+                Text {
+                    anchors.centerIn: parent
+                    text: Bili.homeLoading ? qsTr("正在加载更多推荐…")
+                                           : (Bili.homeHasMore ? qsTr("继续下滑加载更多")
+                                                               : qsTr("已经到底啦"))
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(11)
                 }
             }
         }

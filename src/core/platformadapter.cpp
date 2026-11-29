@@ -1,7 +1,10 @@
 #include "platformadapter.h"
 
+#include <QGuiApplication>
+#include <QScreen>
 #include <QQuickWindow>
 #include <QSysInfo>
+#include <QtMath>
 
 PlatformAdapter::PlatformAdapter(QObject *parent)
     : QObject(parent)
@@ -40,6 +43,28 @@ bool PlatformAdapter::isAndroid() const
 #if defined(Q_OS_ANDROID)
     return true;
 #else
+    return false;
+#endif
+}
+
+bool PlatformAdapter::carMode() const
+{
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    // 移动端按「物理屏幕对角线 >= 7 英寸 且 当前横屏」自动判定车机/平板大屏。
+    // 手机竖屏不会被误判；车机中控横屏 10 英寸以上必定命中。
+    const QScreen *screen = QGuiApplication::primaryScreen();
+    if (!screen)
+        return false;
+    const QSizeF mm = screen->physicalSize();
+    const qreal diagonalInches = std::hypot(mm.width(), mm.height()) / 25.4;
+    const QRect geo = screen->geometry();
+    const bool landscape = geo.width() > geo.height();
+    const bool car = landscape && diagonalInches >= 7.0;
+    qInfo("[platform] 屏幕 %.1f 英寸 %s → 车机模式 %s", diagonalInches,
+          landscape ? "横屏" : "竖屏", car ? "开" : "关");
+    return car;
+#else
+    // 桌面交给窗口宽度判断（Main.qml 的 wide），不强制放大字号
     return false;
 #endif
 }

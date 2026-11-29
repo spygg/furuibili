@@ -121,7 +121,11 @@ int main(int argc, char *argv[])
         QTimer::singleShot(0, &client, [&client] { client.clearSiteCookies(); });
     }
 
-    Theme::setInitialScale(settings.carMode() ? 1.15 : 1.0);
+    // 车机模式按屏幕物理尺寸自动判定，设置页不再有手动开关
+    const bool autoCarMode = PlatformAdapter().carMode();
+    Theme::setInitialScale(autoCarMode ? 1.15 : 1.0);
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[ui] 车机模式自动判定：%1").arg(autoCarMode ? QStringLiteral("开") : QStringLiteral("关")));
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("bili"), new ThumbProvider());
@@ -171,25 +175,31 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("AppVersion"),
                                 QString::fromUtf8(FURUI_APP_VERSION));
 
+    // 登录态恢复（profileChanged）和扫码/密码登录（loginSucceeded）都要同步云端收藏夹。
+    // 用 mid 去重，避免同一次登录重复请求；登出时把云端数据清掉，别残留上一个账号的收藏。
+    QString lastSyncedMid;
+    auto syncFavoritesOnLogin = [&] {
+        if (!account.loggedIn()) {
+            lastSyncedMid.clear();
+            client.clearFavorites();
+            return;
+        }
+        const QString mid = account.userMid();
+        if (mid.isEmpty() || mid == lastSyncedMid)
+            return;
+        lastSyncedMid = mid;
+        Logger::write(QStringLiteral("I"),
+                      QStringLiteral("[fav] 登录态就绪（UID %1），同步云端收藏夹").arg(mid));
+        client.refreshFavorites();
+    };
+    QObject::connect(&account, &AccountManager::profileChanged, &app, syncFavoritesOnLogin);
+    QObject::connect(&account, &AccountManager::loginSucceeded, &app, syncFavoritesOnLogin);
+    syncFavoritesOnLogin();
+
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
 
     engine.loadFromModule("BiliQml", "Main");
-
-    // 车机模式切换时缩放基准变化，重建界面（字号绑定才会重新求值）
-    QObject::connect(&settings, &AppSettings::carModeChanged, &app, [&engine, &settings, &app] {
-        const bool car = settings.carMode();
-        QTimer::singleShot(0, &app, [&engine, car] {
-            if (auto *theme = engine.singletonInstance<Theme *>("BiliQml", "Theme"))
-                theme->setUiScale(car ? 1.15 : 1.0);
-
-            const auto roots = engine.rootObjects();
-            for (QObject *r : roots)
-                delete r;
-
-            engine.loadFromModule("BiliQml", "Main");
-        });
-    });
 
     auto *root = engine.rootObjects().value(0);
     if (!root)

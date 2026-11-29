@@ -200,43 +200,197 @@ Item {
                 }
             }
 
-            // 我的收藏
+            // 我的收藏：登录后同步 B 站云端收藏夹，未登录保留本机收藏
             Item {
                 width: parent.width
                 height: Theme.px(26)
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("我的收藏")
+                    text: qsTr("我的收藏") + (Account.loggedIn ? qsTr(" · 云端") : qsTr(" · 本地"))
                     color: Theme.text
                     font.pixelSize: Theme.px(15)
                     font.bold: true
                 }
                 Text {
+                    anchors.right: favRefresh.left
+                    anchors.rightMargin: Theme.px(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: Account.loggedIn
+                    text: Bili.favoriteLoading ? qsTr("同步中…")
+                                              : (Bili.favoriteFolders.count + qsTr(" 个收藏夹"))
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(11)
+                }
+                Text {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
+                    visible: !Account.loggedIn
                     text: Settings.favorites.length + qsTr(" 个视频")
                     color: Theme.sub
                     font.pixelSize: Theme.px(11)
+                }
+                Rectangle {
+                    id: favRefresh
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Theme.px(46)
+                    height: Theme.px(24)
+                    radius: height / 2
+                    color: Theme.pinkSoft
+                    visible: Account.loggedIn
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("刷新")
+                        color: Theme.pinkDark
+                        font.pixelSize: Theme.px(11)
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: Bili.refreshFavorites()
+                    }
+                }
+            }
+
+            // 收藏夹切换（折叠夹类似横向标签）
+            Flickable {
+                id: favTabs
+                width: parent.width
+                height: Account.loggedIn && Bili.favoriteFolders.count > 0 ? Theme.px(38) : 0
+                visible: height > 0
+                contentWidth: favTabsRow.width
+                flickableDirection: Flickable.HorizontalFlick
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                Row {
+                    id: favTabsRow
+                    spacing: Theme.px(8)
+                    Repeater {
+                        model: Bili.favoriteFolders
+                        delegate: Rectangle {
+                            property bool selected: model.fid === Bili.currentFavoriteId
+                            width: Math.max(Theme.px(76), favTabLabel.implicitWidth + Theme.px(22))
+                            height: Theme.px(30)
+                            radius: height / 2
+                            color: selected ? Theme.pink : Theme.card
+                            border.width: selected ? 0 : 1
+                            border.color: Theme.pinkSoft
+
+                            Text {
+                                id: favTabLabel
+                                anchors.centerIn: parent
+                                text: model.title + " (" + model.count + ")"
+                                color: selected ? "white" : Theme.text
+                                font.pixelSize: Theme.px(11)
+                                elide: Text.ElideRight
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Bili.loadFavoriteFolder(model.fid)
+                            }
+                        }
+                    }
                 }
             }
 
             CompVideoGrid {
                 width: parent.width
-                visible: Settings.favorites.length > 0
+                visible: Account.loggedIn && Bili.favoriteVideos.count > 0
+                model: Bili.favoriteVideos
+                minCellWidth: page.cellMinWidth
+                onItemActivated: (video) => page.videoRequested(video.bvid)
+            }
+
+            CompVideoGrid {
+                width: parent.width
+                visible: !Account.loggedIn && Settings.favorites.length > 0
                 varModel: true
                 model: Settings.favorites
                 minCellWidth: page.cellMinWidth
                 onItemActivated: (video) => page.videoRequested(video.bvid)
             }
 
+            Rectangle {
+                width: parent.width
+                height: Theme.px(34)
+                radius: Theme.radiusSmall
+                color: Theme.pinkSoft
+                visible: Account.loggedIn && Bili.favoriteHasMore && !Bili.favoriteLoading
+                Text {
+                    anchors.centerIn: parent
+                    text: qsTr("加载更多")
+                    color: Theme.pinkDark
+                    font.pixelSize: Theme.px(12)
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: Bili.loadMoreFavoriteVideos()
+                }
+            }
+
             Item {
                 width: parent.width
                 height: Theme.px(52)
-                visible: Settings.favorites.length === 0
-
+                visible: Account.loggedIn && Bili.favoriteLoading && Bili.favoriteVideos.count === 0
                 Text {
                     anchors.centerIn: parent
-                    text: qsTr("在视频页点击星标即可收藏")
+                    text: qsTr("正在同步云端收藏夹…")
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(12)
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: Theme.px(60)
+                visible: Account.loggedIn && !Bili.favoriteLoading
+                         && Bili.favoriteError.length > 0
+                Column {
+                    anchors.centerIn: parent
+                    spacing: Theme.px(4)
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Bili.favoriteError
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(11)
+                        elide: Text.ElideRight
+                        width: Math.min(page.width - Theme.px(40), Theme.px(320))
+                    }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: qsTr("点击重试")
+                        color: Theme.pinkDark
+                        font.pixelSize: Theme.px(11)
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            onClicked: Bili.refreshFavorites()
+                        }
+                    }
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: Theme.px(52)
+                visible: Account.loggedIn && !Bili.favoriteLoading
+                         && Bili.favoriteError.length === 0 && Bili.favoriteVideos.count === 0
+                Text {
+                    anchors.centerIn: parent
+                    text: Bili.favoriteFolders.count > 0 ? qsTr("这个收藏夹还是空的")
+                                                         : qsTr("账号下还没有收藏夹")
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(12)
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: Theme.px(52)
+                visible: !Account.loggedIn && Settings.favorites.length === 0
+                Text {
+                    anchors.centerIn: parent
+                    text: qsTr("登录后同步云端收藏夹；未登录时星标仅保存在本机")
                     color: Theme.sub
                     font.pixelSize: Theme.px(12)
                 }
@@ -250,7 +404,7 @@ Item {
                 Repeater {
                     model: [
                         { label: "我的下载", hint: qsTr("任务队列与已下载文件"), action: "download" },
-                        { label: "设置", hint: qsTr("画质 / 弹幕 / 车机模式"), action: "settings" },
+                        { label: "设置", hint: qsTr("画质 / 弹幕 / 更新"), action: "settings" },
                         { label: "关于福瑞哔哩哔哩", hint: qsTr("Qt 6 + QML 客户端"), action: "settings" }
                     ]
 
