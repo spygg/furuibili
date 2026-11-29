@@ -79,14 +79,45 @@ void AccountManager::applyProfile(const QJsonObject &data, bool loggedIn)
                       .value(QStringLiteral("current_level"))
                       .toInt();
         m_vip = data.value(QStringLiteral("vipStatus")).toInt() == 1;
+        // nav 里 money 是硬币数，wallet 才是 B 币余额（与国际版「B币 / 硬币」一致）
+        m_coins = data.value(QStringLiteral("money")).toInt();
+        m_bCoins = data.value(QStringLiteral("wallet")).toDouble();
+        refreshRelation();
     } else {
         m_userName.clear();
         m_userFace.clear();
         m_userMid.clear();
         m_level = 0;
         m_vip = false;
+        m_coins = 0;
+        m_bCoins = 0;
+        m_followingCount = 0;
+        m_followerCount = 0;
     }
     emit profileChanged();
+}
+
+void AccountManager::refreshRelation()
+{
+    if (!m_client || m_userMid.isEmpty())
+        return;
+
+    const QUrl url(QStringLiteral("https://api.bilibili.com/x/relation/stat?vmid=%1")
+                       .arg(m_userMid));
+    QNetworkRequest request{url};
+    m_client->prepareRequest(request);
+    QNetworkReply *reply = m_client->network()->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        const QJsonObject data = QJsonDocument::fromJson(reply->readAll())
+                                     .object()
+                                     .value(QStringLiteral("data"))
+                                     .toObject();
+        m_followingCount = data.value(QStringLiteral("following")).toInt();
+        m_followerCount = data.value(QStringLiteral("follower")).toInt();
+        qInfo("[account] relation: following=%d follower=%d", m_followingCount, m_followerCount);
+        emit profileChanged();
+    });
 }
 
 void AccountManager::startQrLogin()

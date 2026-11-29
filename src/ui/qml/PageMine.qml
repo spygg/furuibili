@@ -11,7 +11,14 @@ Item {
     readonly property int cellMinWidth: wide ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
 
+    function scrollTo(target) {
+        if (!target)
+            return
+        flick.contentY = Math.max(0, target.y - Theme.px(8))
+    }
+
     Flickable {
+        id: flick
         anchors.fill: parent
         contentWidth: width
         contentHeight: column.height + Theme.px(30)
@@ -26,10 +33,10 @@ Item {
 
             Item { width: 1; height: Theme.px(4) }
 
-            // 用户卡片：未登录是渐变引导卡，已登录显示头像 / 昵称 / 等级
+            // 用户卡片：参考国际版「我的」，头像 / 昵称 / 等级 / 硬币 / 关注粉丝统计
             Rectangle {
                 width: parent.width
-                height: Theme.px(104)
+                height: Theme.px(Account.loggedIn ? 178 : 116)
                 radius: Theme.radius
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
@@ -37,78 +44,121 @@ Item {
                     GradientStop { position: 1.0; color: "#E8F6FF" }
                 }
 
-                Row {
-                    anchors.left: parent.left
-                    anchors.leftMargin: Theme.px(18)
-                    anchors.right: loginAction.left
-                    anchors.rightMargin: Theme.px(12)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.px(14)
+                Item {
+                    x: Theme.px(18)
+                    y: Theme.px(18)
+                    width: Theme.px(64)
+                    height: Theme.px(64)
 
-                    Item {
-                        width: Theme.px(56)
-                        height: Theme.px(56)
-                        anchors.verticalCenter: parent.verticalCenter
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: "white"
+                        border.width: 2
+                        border.color: Theme.pink
+                        visible: !Account.loggedIn
 
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: width / 2
-                            color: "white"
-                            border.width: 2
-                            border.color: Theme.pink
-                            visible: !Account.loggedIn
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: "未"
-                                color: Theme.pink
-                                font.pixelSize: Theme.px(20)
-                                font.bold: true
-                            }
-                        }
-
-                        RoundedImage {
-                            anchors.fill: parent
-                            radius: width / 2
-                            visible: Account.loggedIn
-                            source: Account.loggedIn && Account.userFace.length > 0
-                                    ? Bili.img(Account.userFace) : ""
-                            placeholder: Theme.pinkSoft
+                        Text {
+                            anchors.centerIn: parent
+                            text: "未"
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(20)
+                            font.bold: true
                         }
                     }
 
-                    Column {
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Theme.px(5)
-                        width: parent.width - Theme.px(70)
+                    RoundedImage {
+                        anchors.fill: parent
+                        radius: width / 2
+                        visible: Account.loggedIn
+                        source: Account.loggedIn && Account.userFace.length > 0
+                                ? Bili.img(Account.userFace) : ""
+                        placeholder: Theme.pinkSoft
+                    }
+                }
+
+                Column {
+                    x: Theme.px(98)
+                    y: Theme.px(20)
+                    width: parent.width - x - Theme.px(18)
+                    spacing: Theme.px(6)
+
+                    Row {
+                        width: parent.width
+                        spacing: Theme.px(8)
 
                         Text {
                             text: Account.loggedIn ? Account.userName : qsTr("未登录")
                             color: Theme.text
-                            font.pixelSize: Theme.px(18)
+                            font.pixelSize: Theme.px(19)
                             font.bold: true
                             elide: Text.ElideRight
-                            width: parent.width
+                            width: Math.min(implicitWidth, parent.width - Theme.px(44))
                         }
 
-                        Text {
-                            text: Account.loggedIn
-                                  ? qsTr("UID %1 · LV%2 · 大会员").arg(Account.userMid).arg(Account.level)
-                                  : qsTr("游客模式 · 扫码登录后同步账号")
-                            color: "#7A7F87"
-                            font.pixelSize: Theme.px(11)
-                            elide: Text.ElideRight
-                            width: parent.width
+                        Rectangle {
+                            visible: Account.loggedIn
+                            width: Theme.px(30)
+                            height: Theme.px(16)
+                            radius: Theme.px(3)
+                            color: "#FF6699"
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "LV" + Account.level
+                                color: "white"
+                                font.pixelSize: Theme.px(9)
+                                font.bold: true
+                            }
                         }
+                    }
+
+                    Rectangle {
+                        visible: Account.loggedIn
+                        width: memberLabel.implicitWidth + Theme.px(14)
+                        height: Theme.px(18)
+                        radius: Theme.px(3)
+                        color: "#FFF0F5"
+                        border.width: 1
+                        border.color: "#FFC2D6"
+
+                        Text {
+                            id: memberLabel
+                            anchors.centerIn: parent
+                            text: Account.vip ? qsTr("大会员") : qsTr("正式会员")
+                            color: Theme.pinkDark
+                            font.pixelSize: Theme.px(9)
+                        }
+                    }
+
+                    Text {
+                        text: Account.loggedIn
+                              ? qsTr("UID %1").arg(Account.userMid)
+                              : qsTr("游客模式 · 扫码登录后同步账号")
+                        color: "#7A7F87"
+                        font.pixelSize: Theme.px(11)
+                        elide: Text.ElideRight
+                        width: parent.width
+                    }
+
+                    Text {
+                        visible: Account.loggedIn
+                        text: qsTr("B币 %1    硬币 %2")
+                                  .arg(Account.bCoins.toFixed(1))
+                                  .arg(Account.coins)
+                        color: "#7A7F87"
+                        font.pixelSize: Theme.px(11)
                     }
                 }
 
-                // 右侧动作：未登录「登录」，已登录「退出」
+                // 登录 / 退出
                 Rectangle {
                     id: loginAction
                     anchors.right: parent.right
                     anchors.rightMargin: Theme.px(16)
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: Theme.px(20)
                     width: Theme.px(Account.loggedIn ? 64 : 60)
                     height: Theme.px(30)
                     radius: height / 2
@@ -134,10 +184,114 @@ Item {
                         }
                     }
                 }
+
+                // 动态 / 关注 / 粉丝
+                Row {
+                    visible: Account.loggedIn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: Theme.px(18)
+                    anchors.rightMargin: Theme.px(18)
+                    anchors.bottomMargin: Theme.px(12)
+
+                    Repeater {
+                        model: [
+                            { value: "0", label: qsTr("动态") },
+                            { value: Account.followingCount, label: qsTr("关注") },
+                            { value: Account.followerCount, label: qsTr("粉丝") }
+                        ]
+
+                        delegate: Column {
+                            width: parent.width / 3
+                            spacing: Theme.px(2)
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: modelData.value
+                                color: Theme.text
+                                font.pixelSize: Theme.px(16)
+                                font.bold: true
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: modelData.label
+                                color: "#7A7F87"
+                                font.pixelSize: Theme.px(10)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 快捷入口
+            Rectangle {
+                width: parent.width
+                height: Theme.px(80)
+                radius: Theme.radius
+                color: Theme.card
+
+                Row {
+                    anchors.fill: parent
+
+                    Repeater {
+                        model: [
+                            { icon: "assets/ic_history.svg", label: qsTr("历史记录"), action: "history" },
+                            { icon: "assets/ic_star.svg", label: qsTr("我的收藏"), action: "fav" },
+                            { icon: "assets/ic_download.svg", label: qsTr("离线缓存"), action: "download" }
+                        ]
+
+                        delegate: Item {
+                            width: parent.width / 3
+                            height: parent.height
+
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: Theme.px(6)
+
+                                Rectangle {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: Theme.px(40)
+                                    height: Theme.px(40)
+                                    radius: width / 2
+                                    color: Theme.pinkSoft
+
+                                    Glyph {
+                                        anchors.centerIn: parent
+                                        source: modelData.icon
+                                        size: Theme.px(20)
+                                        color: Theme.pink
+                                    }
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modelData.label
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(11)
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: {
+                                    if (modelData.action === "download")
+                                        page.downloadRequested()
+                                    else if (modelData.action === "history")
+                                        page.scrollTo(historyHeader)
+                                    else
+                                        page.scrollTo(favHeader)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 继续观看
             Item {
+                id: historyHeader
                 width: parent.width
                 height: Theme.px(26)
                 Text {
@@ -202,6 +356,7 @@ Item {
 
             // 我的收藏：登录后同步 B 站云端收藏夹，未登录保留本机收藏
             Item {
+                id: favHeader
                 width: parent.width
                 height: Theme.px(26)
                 Text {
@@ -396,30 +551,57 @@ Item {
                 }
             }
 
-            // 入口
+            // 我的服务
+            Text {
+                text: qsTr("我的服务")
+                color: Theme.text
+                font.pixelSize: Theme.px(15)
+                font.bold: true
+            }
+
             Column {
                 width: parent.width
                 spacing: 1
 
                 Repeater {
-                    model: [
-                        { label: "我的下载", hint: qsTr("任务队列与已下载文件"), action: "download" },
-                        { label: "设置", hint: qsTr("画质 / 弹幕 / 更新"), action: "settings" },
-                        { label: "关于福瑞哔哩哔哩", hint: qsTr("Qt 6 + QML 客户端"), action: "settings" }
-                    ]
+                    model: {
+                        var items = [
+                            { label: qsTr("设置"), hint: qsTr("画质 / 弹幕 / 更新"), action: "settings", icon: "assets/ic_setting.svg" },
+                            { label: qsTr("关于福瑞哔哩哔哩"), hint: qsTr("Qt 6 + QML 客户端"), action: "settings", icon: "assets/logo.svg" }
+                        ]
+                        if (Account.loggedIn) {
+                            items.push({
+                                label: qsTr("退出登录"),
+                                hint: Account.userName,
+                                action: "logout",
+                                icon: "assets/ic_login.svg"
+                            })
+                        }
+                        return items
+                    }
 
                     delegate: Rectangle {
                         width: parent.width
-                        height: Theme.px(52)
+                        height: Theme.px(54)
                         radius: Theme.radiusSmall
                         color: Theme.card
 
-                        Text {
+                        Glyph {
+                            id: rowIcon
                             anchors.left: parent.left
                             anchors.leftMargin: Theme.px(14)
                             anchors.verticalCenter: parent.verticalCenter
+                            source: modelData.icon
+                            size: Theme.px(17)
+                            color: modelData.action === "logout" ? Theme.pink : Theme.sub
+                        }
+
+                        Text {
+                            anchors.left: rowIcon.right
+                            anchors.leftMargin: Theme.px(10)
+                            anchors.verticalCenter: parent.verticalCenter
                             text: modelData.label
-                            color: Theme.text
+                            color: modelData.action === "logout" ? Theme.pinkDark : Theme.text
                             font.pixelSize: Theme.px(13)
                         }
 
@@ -445,8 +627,8 @@ Item {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: {
-                                if (modelData.action === "download")
-                                    page.downloadRequested()
+                                if (modelData.action === "logout")
+                                    Account.logout()
                                 else
                                     page.settingsRequested()
                             }

@@ -27,6 +27,10 @@ class AccountManager : public QObject
     Q_PROPERTY(QString userMid READ userMid NOTIFY profileChanged)
     Q_PROPERTY(int level READ level NOTIFY profileChanged)
     Q_PROPERTY(bool vip READ vip NOTIFY profileChanged)
+    Q_PROPERTY(int coins READ coins NOTIFY profileChanged)
+    Q_PROPERTY(double bCoins READ bCoins NOTIFY profileChanged)
+    Q_PROPERTY(int followingCount READ followingCount NOTIFY profileChanged)
+    Q_PROPERTY(int followerCount READ followerCount NOTIFY profileChanged)
 
     // idle / loading / waiting(未扫码) / scanned(已扫码待确认) / success / expired / error
     Q_PROPERTY(QString qrState READ qrState NOTIFY qrChanged)
@@ -47,6 +51,10 @@ public:
     QString userMid() const { return m_userMid; }
     int level() const { return m_level; }
     bool vip() const { return m_vip; }
+    int coins() const { return m_coins; }
+    double bCoins() const { return m_bCoins; }
+    int followingCount() const { return m_followingCount; }
+    int followerCount() const { return m_followerCount; }
 
     QString qrState() const { return m_qrState; }
     QString qrImage() const { return m_qrImage; }
@@ -75,6 +83,7 @@ private:
     void pollOnce();
     void setQr(const QString &state, const QString &message, const QString &image);
     void applyProfile(const QJsonObject &data, bool loggedIn);
+    void refreshRelation();
     void stopTimer();
     void setBusy(bool on);
     void setLoginError(const QString &message);
@@ -95,6 +104,10 @@ private:
     QString m_userMid;
     int m_level = 0;
     bool m_vip = false;
+    int m_coins = 0;
+    double m_bCoins = 0;
+    int m_followingCount = 0;
+    int m_followerCount = 0;
 
     QString m_qrState = QStringLiteral("idle");
     QString m_qrImage;
