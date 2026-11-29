@@ -31,17 +31,6 @@ Item {
                 radius: nav.wide ? Theme.radius : 0
             }
 
-            // 选中指示
-            Rectangle {
-                visible: nav.current === index
-                width: nav.wide ? Theme.px(4) : Theme.px(22)
-                height: nav.wide ? Theme.px(22) : Theme.px(3)
-                radius: width / 2
-                color: Theme.pink
-                x: nav.wide ? 2 : (parent.width - width) / 2
-                y: nav.wide ? (parent.height - height) / 2 : 0
-            }
-
             Column {
                 anchors.centerIn: parent
                 spacing: nav.wide ? Theme.px(4) : Theme.px(3)
