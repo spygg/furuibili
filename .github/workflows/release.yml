@@ -164,7 +164,12 @@ jobs:
             export PATH="$IQTA_TOOLS/mingw1310_64/bin:$PATH"
           fi
           echo "QT_ROOT_DIR=$QT_ROOT_DIR  IQTA_TOOLS=$IQTA_TOOLS"
+          # CI 关掉内置 FFmpeg 自编译：FuruiFfmpeg.cmake 会在 configure 阶段
+          # execute_process 调 build_ffmpeg.sh，在 Linux/Windows runner 上直接报
+          # CMake Error（macOS 正常）。它只是 DASH 音视频合并后端，关掉后运行时
+          # 自动回退单文件 MP4 下载，不影响播放与发版；本机构建仍默认开启。
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBILI_AUTO_BUILD_FFMPEG=OFF \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" $EXTRA 2>&1 | tee cmake-configure.log
 
       # 日志下载 API 对匿名请求要求仓库 admin 权限；把关键错误行写成 annotation，
@@ -175,7 +180,7 @@ jobs:
         run: |
           {
             echo "QT_ROOT_DIR=$QT_ROOT_DIR  IQTA_TOOLS=$IQTA_TOOLS"
-            grep -Ei "CMake Error|Could NOT find|not found|FATAL|error:|No such file" cmake-configure.log | head -n 12 || true
+            grep -A 5 -Ei "CMake Error|Could NOT find|not found|FATAL|error:|No such file" cmake-configure.log | head -n 24 || true
           } | while IFS= read -r line; do
             line="${line//%/%25}"
             echo "::error::$line"
@@ -351,16 +356,19 @@ jobs:
           echo "ANDROID_OPENSSL_DIR=$RUNNER_TEMP/android_openssl" >> "$GITHUB_ENV"
 
       - name: Build APK
+        id: build_apk
         run: |
           set -euo pipefail
           # 直接用前面存到 $GITHUB_ENV 的两个 kit 路径，别让脚本去猜 QT_ROOT_DIR
           #（它已被第二次 install-qt-action 覆盖成桌面 kit）。
           export QT_ANDROID="$QT_ANDROID_KIT"
           export QT_HOST="$QT_HOST_KIT"
+          # 与桌面 configure 同理：CI 不做 FFmpeg NDK 交叉编译
+          export BILI_ANDROID_FFMPEG=OFF
           test -x "$QT_ANDROID/bin/qt-cmake" \
             || { echo "::error::Android Qt kit 路径无效：$QT_ANDROID"; exit 1; }
           test -d "$QT_HOST" || { echo "::error::桌面 Qt kit 路径无效：$QT_HOST"; exit 1; }
-          bash src/scripts/build_android_linux.sh
+          bash src/scripts/build_android_linux.sh 2>&1 | tee android-build.log
           # 脚本产出的是「未签名」包（-unsigned.apk），签名后才是 ARTIFACT。
           # 之前这里检查的是最终包名，CI 会在这一步必然失败。
           UNSIGNED_APK="bin_android/FuruiBilibili-android-arm64-v8a-unsigned.apk"
@@ -370,6 +378,18 @@ jobs:
             || { echo "::error::APK 缺少 libssl_3.so —— 真机上所有 https 请求都会失败"; exit 1; }
           unzip -l "$UNSIGNED_APK" | grep -q "lib/arm64-v8a/libcrypto_3.so" \
             || { echo "::error::APK 缺少 libcrypto_3.so"; exit 1; }
+
+      - name: Build APK failure diagnostics
+        if: failure() && steps.build_apk.outcome == 'failure'
+        run: |
+          {
+            echo "QT_ANDROID_KIT=$QT_ANDROID_KIT  QT_HOST_KIT=$QT_HOST_KIT"
+            grep -Ei "error|failed|not found|No such file|CMake Error|Exception|ninja:|FAILED:" android-build.log | tail -n 20 || true
+            tail -n 20 android-build.log || true
+          } | while IFS= read -r line; do
+            line="${line//%/%25}"
+            echo "::error::$line"
+          done
 
       - name: Sign APK
         env:

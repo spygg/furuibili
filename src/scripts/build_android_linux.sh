@@ -27,8 +27,14 @@ echo "[ndk]  $ANDROID_NDK_ROOT"
 # 注意：不要传 -DCMAKE_TOOLCHAIN_FILE=<ndk>。qt-cmake 自己导出了
 # CMAKE_TOOLCHAIN_FILE=qt.toolchain.cmake，覆盖它会让 configure 报
 # "The detected version of Ninja () is less than 1.3" 这种完全不相干的错。
+# 内置 FFmpeg 是 DASH 音视频合并后端，本地默认自编译。
+# GitHub Actions 的 runner 上 configure 阶段调 build_ffmpeg_android.sh 会失败，
+# 所以 CI 可以设 BILI_ANDROID_FFMPEG=OFF 跳过（运行时回退单文件 MP4 下载）。
+FFMPEG_FLAG="-DBILI_AUTO_BUILD_FFMPEG=${BILI_ANDROID_FFMPEG:-ON}"
+
 "$QT_ANDROID/bin/qt-cmake" -S "$ROOT" -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
+    "$FFMPEG_FLAG" \
     -DQT_HOST_PATH="$QT_HOST" \
     -DANDROID_ABI="$ANDROID_ABI" \
     -DANDROID_PLATFORM=android-24 \
