@@ -1,7 +1,11 @@
 name: Build & Release
 
-# 推 v* 标签：构建三桌面产物 + Android APK，由独立 release job 汇总到同一个 Release。
-# workflow_dispatch（手动）：只产出 workflow artifacts，方便先验证流水线再打 tag。
+# 两条路径都会构建三桌面产物 + Android APK，由独立 release job 汇总到同一个 Release：
+#   1. push v* 标签 —— 常规发版入口；
+#   2. workflow_dispatch 且带 tag 输入 —— 供 tag.yml 在「用 GITHUB_TOKEN 创建 tag」后
+#      显式触发。GitHub 规定 GITHUB_TOKEN 推的 tag 不会再触发 push 事件（防循环），
+#      所以自动打 tag 必须走 dispatch，否则只有 tag 没有产物。
+# 手动运行且不带 tag：只产出 workflow artifacts，方便先验证流水线再打 tag。
 #
 # 结构参照 free_music_hunyuan 的 .github/workflows/release.yml：各构建 job 只上传
 # artifact，release job 统一发布，避免并发写同一个 release 互相覆盖。
@@ -11,12 +15,25 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（如 v1.2.0）；留空则只构建 artifacts，不发 Release'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
 
+# push 事件与 dispatch 事件的 github.ref 不同（前者是 tag、后者是分支），
+# 用「实际发布的 tag」做分组，避免不同 tag 的发布互相排队或互相取消。
+# 统一写 github.event.inputs.tag 而不是 inputs.tag：inputs 上下文只在
+# workflow_dispatch / workflow_call 下存在，push tag 触发时取它会有解析风险。
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -27,18 +44,23 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref }}
 
       - name: Check version.h
         run: |
           v=$(sed -n 's/^#define FURUI_APP_VERSION "\([0-9][0-9.]*\)".*/\1/p' src/core/version.h | head -n 1)
           test -n "$v" || { echo "::error::src/core/version.h 缺少 FURUI_APP_VERSION"; exit 1; }
           echo "version.h=$v"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG#v}"
+          if [ -n "$tag" ]; then
             if [ "$tag" != "$v" ]; then
-              echo "::error::git tag ($tag) 与 version.h ($v) 不一致"
+              echo "::error::发布 tag ($tag) 与 version.h ($v) 不一致"
               exit 1
             fi
+            echo "release tag=$RELEASE_TAG"
+          else
+            echo "artifact-only run，跳过 tag / version.h 一致性校验"
           fi
 
       # 在线升级的清单由客户端直接读取，版本号必须和 version.h 对得上：
@@ -108,6 +130,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref }}
 
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
@@ -161,7 +185,7 @@ jobs:
           # 不加 --qmldir 时 QtQuick / Controls 模块不会被复制，程序启动即白屏
           windeployqt --no-translations --qmldir src\ui\qml dist\FuruiBilibili.exe
           Compress-Archive -Path dist\* -DestinationPath ${{ matrix.artifact }} -Force
-          Get-Item ${{ matrix.config.artifact }} -ErrorAction SilentlyContinue | Select-Object Name,Length
+          Get-Item ${{ matrix.artifact }} -ErrorAction SilentlyContinue | Select-Object Name,Length
 
       # ---------------- Linux：linuxdeploy + AppImage ----------------
       - name: Deploy (Linux)
@@ -246,6 +270,8 @@ jobs:
       ARTIFACT: FuruiBilibili-android-arm64-v8a.apk
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref }}
 
       - name: JDK 17 (Gradle)
         uses: actions/setup-java@v4
@@ -263,6 +289,11 @@ jobs:
           modules: 'qtmultimedia'
           cache: false
 
+      # 下一次 install-qt-action 会把 QT_ROOT_DIR 覆盖成桌面 kit 的路径，
+      # 所以这里先把 Android kit 的位置存进自定义变量，供 build_android_linux.sh 用。
+      - name: Save Android Qt kit path
+        run: echo "QT_ANDROID_KIT=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+
       - name: Install Qt host kit (QT_HOST_PATH)
         uses: jurplel/install-qt-action@v4
         with:
@@ -271,6 +302,9 @@ jobs:
           target: desktop
           arch: linux_gcc_64
           cache: false
+
+      - name: Save host Qt kit path
+        run: echo "QT_HOST_KIT=$QT_ROOT_DIR" >> "$GITHUB_ENV"
 
       - name: Install NDK + build-tools
         run: |
@@ -294,12 +328,22 @@ jobs:
       - name: Build APK
         run: |
           set -euo pipefail
+          # 直接用前面存到 $GITHUB_ENV 的两个 kit 路径，别让脚本去猜 QT_ROOT_DIR
+          #（它已被第二次 install-qt-action 覆盖成桌面 kit）。
+          export QT_ANDROID="$QT_ANDROID_KIT"
+          export QT_HOST="$QT_HOST_KIT"
+          test -x "$QT_ANDROID/bin/qt-cmake" \
+            || { echo "::error::Android Qt kit 路径无效：$QT_ANDROID"; exit 1; }
+          test -d "$QT_HOST" || { echo "::error::桌面 Qt kit 路径无效：$QT_HOST"; exit 1; }
           bash src/scripts/build_android_linux.sh
-          test -f "bin_android/$ARTIFACT"
+          # 脚本产出的是「未签名」包（-unsigned.apk），签名后才是 ARTIFACT。
+          # 之前这里检查的是最终包名，CI 会在这一步必然失败。
+          UNSIGNED_APK="bin_android/FuruiBilibili-android-arm64-v8a-unsigned.apk"
+          test -f "$UNSIGNED_APK"
           # 打包后必须能看到 TLS 库，否则装到真机上就是个连不上网的壳
-          unzip -l "bin_android/$ARTIFACT" | grep -q "lib/arm64-v8a/libssl_3.so" \
+          unzip -l "$UNSIGNED_APK" | grep -q "lib/arm64-v8a/libssl_3.so" \
             || { echo "::error::APK 缺少 libssl_3.so —— 真机上所有 https 请求都会失败"; exit 1; }
-          unzip -l "bin_android/$ARTIFACT" | grep -q "lib/arm64-v8a/libcrypto_3.so" \
+          unzip -l "$UNSIGNED_APK" | grep -q "lib/arm64-v8a/libcrypto_3.so" \
             || { echo "::error::APK 缺少 libcrypto_3.so"; exit 1; }
 
       - name: Sign APK
@@ -312,7 +356,9 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT}"
           BT="$SDK/build-tools/${ANDROID_BUILD_TOOLS}"
-          UNSIGNED="build/android/android-build/build/outputs/apk/release/android-build-release-unsigned.apk"
+          # 用脚本统一拷贝出来的未签名包，不写死 Qt 的 android-build 目录
+          #（Qt 6.8 在 build/android/android-build，本机 6.11 在 build/android/src/android-build）。
+          UNSIGNED="bin_android/FuruiBilibili-android-arm64-v8a-unsigned.apk"
           test -f "$UNSIGNED"
           OUT="bin_android/${ARTIFACT}"
 
@@ -347,7 +393,7 @@ jobs:
   # -------------------------------------------------------------- Release ----
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.tag != ''
     needs: [manifest, build, build-android]
     runs-on: ubuntu-22.04
     steps:
@@ -357,6 +403,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          # dispatch 时 github.ref 是分支，必须显式指定要发布到哪个 tag
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
             artifacts/**/*.zip

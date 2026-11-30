@@ -92,6 +92,7 @@ src\scripts\build_android.bat        # Windows 主机
 ├── CMakeLists.txt                     # 根入口：解析版本号 + add_subdirectory(src)
 ├── README.md  LICENSE  .gitignore
 ├── .github/workflows/release.yml      # 多平台产物 + Android APK，汇总到同一个 Release
+├── .github/workflows/tag.yml          # 手动填版本号 → 校验 → 打 tag → 触发 release.yml
 ├── bin_qt6/  bin_android/             # 可分发产物（本地生成，不入库）
 ├── build*/                            # 增量构建目录（不入库）
 └── src/
@@ -222,8 +223,18 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 
 1. 改 `src/core/version.h` 的 `FURUI_APP_VERSION`；
 2. 同步 `src/version.json` 的 `version` / `desc`（把上一版的 `desc` 挪进 `history`）；
-3. 打 tag 触发 CI，产出四个平台产物；
-4. 用户端下次检查即可看到新版本。
+3. 把改动合并/推送到默认分支 `main`；
+4. 打 tag，两种方式二选一：
+   - **推荐：GitHub Actions 手动跑 `Create Release Tag`**（`.github/workflows/tag.yml`），
+     填版本号（不带 `v`）。它会校验三处版本一致、tag 未被占用，创建并推送 `v*` tag，
+     再显式触发 `release.yml`。可以勾 `dry_run` 只校验。
+   - 本地 `git tag -a v1.2.0 -m "Release v1.2.0" && git push origin v1.2.0`，
+     由 `release.yml` 的 `push: tags: ['v*']` 直接触发。
+   - 注意：用 `GITHUB_TOKEN` 推的 tag **不会**再触发 push 事件，所以自动打 tag 的
+     workflow 必须显式 dispatch `release.yml`；这也是 `release.yml` 支持 `tag` 输入的原因。
+     手动运行 `Build & Release` 且不填 tag 时只产出 workflow artifacts，不发 Release。
+5. CI 产出 Windows / Linux / macOS / Android 四个产物并汇总到同一个 Release 后，
+   用户端下次检查即可看到新版本。
 
 ## 下载与 DASH 合并
 

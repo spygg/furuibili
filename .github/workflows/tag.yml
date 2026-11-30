@@ -1,0 +1,114 @@
+name: Create Release Tag
+
+# 手动填版本号 → 校验 → 创建 v* tag → 显式触发 release.yml 发布。
+#
+# 为什么还要 dispatch 一次 release.yml：GitHub 规定用 GITHUB_TOKEN 推送的 tag
+# 不会再触发 push 事件（防止 workflow 无限递归）。所以「自动打 tag」如果只做
+# git tag && git push，结果就是 tag 有了、Release 和四个平台的产物一个都没有。
+# 这里改用显式 workflow_dispatch，把 tag 名作为输入传给 release.yml，
+# 由它 checkout 到该 tag 并发布到同名 Release；不需要额外配 PAT secret。
+#
+# 若以后改用 PAT / GitHub App token 推 tag，push 事件本身就会触发 release.yml，
+# 那时请删掉下面的 dispatch 步骤，否则会跑两遍。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号，不带 v（如 1.2.0）；必须与 version.h / version.json 一致'
+        required: true
+        type: string
+      dry_run:
+        description: '只校验版本与 tag 是否可用，不创建 tag、不触发发布'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: create-release-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Validate & tag
+    runs-on: ubuntu-22.04
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version
+        run: |
+          set -euo pipefail
+          v="$INPUT_VERSION"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号格式不对：$v（应为 1.2.0 这种三段数字，且不带 v）"
+            exit 1
+          fi
+          if [ "${{ github.ref }}" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::请从默认分支 $DEFAULT_BRANCH 运行打 tag workflow，当前 ref=${{ github.ref }}"
+            exit 1
+          fi
+
+          # 发版三处版本必须一致：tag / version.h / version.json。
+          # release.yml 的 manifest job 会再校验一次，这里提前拦掉更容易定位。
+          h=$(sed -n 's/^#define FURUI_APP_VERSION "\([0-9][0-9.]*\)".*/\1/p' src/core/version.h | head -n 1)
+          m=$(python3 -c "import json;print(json.load(open('src/version.json'))['version'])")
+          echo "input=$v  version.h=$h  version.json=$m"
+          [ "$h" = "$v" ] || { echo "::error::src/core/version.h 是 $h，不是 $v"; exit 1; }
+          [ "$m" = "$v" ] || { echo "::error::src/version.json 是 $m，不是 $v"; exit 1; }
+
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open('src/version.json'))
+          need = {'windows', 'android', 'linux', 'macos'}
+          missing = need - set(d.get('downloads') or {})
+          if missing:
+              raise SystemExit('::error::src/version.json 缺少平台直链: %s' % ', '.join(sorted(missing)))
+          if not d.get('desc', '').strip():
+              raise SystemExit('::error::src/version.json 的 desc 为空，客户端升级说明会显示占位文案')
+          print('version.json ok, downloads =', ', '.join(sorted(d['downloads'])))
+          PY
+
+      - name: Check tag availability
+        run: |
+          set -euo pipefail
+          tag="v$INPUT_VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "::error::远端已存在 $tag；发版请递增版本号，不要覆盖已有 tag"
+            exit 1
+          fi
+          echo "$tag 可用"
+
+      - name: Create and push tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          tag="v$INPUT_VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release $tag"
+          git push origin "refs/tags/$tag:refs/tags/$tag"
+          echo "已推送 $tag"
+
+      - name: Trigger release workflow
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$INPUT_VERSION"
+          # GITHUB_TOKEN 推的 tag 不会触发 push 事件，必须显式拉起 release.yml。
+          # --ref 指向默认分支，保证用的是刚合入的 workflow 定义。
+          gh workflow run release.yml --ref "$DEFAULT_BRANCH" -f "tag=$tag"
+          echo "已触发 release.yml（tag=$tag），构建进度："
+          echo "https://github.com/${{ github.repository }}/actions/workflows/release.yml"
+
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        run: echo "dry run 完成：校验通过，未创建 tag、未触发发布"

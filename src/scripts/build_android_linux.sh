@@ -42,7 +42,19 @@ if [ -x "$BUILD/android-build/gradlew" ]; then
     ( cd "$BUILD/android-build" && ./gradlew --stop >/dev/null 2>&1 || true )
 fi
 
-UNSIGNED="$BUILD/android-build/build/outputs/apk/release/android-build-release-unsigned.apk"
+# Qt 6.8 把 android-build 放在 $BUILD/ 下，Qt 6.11 放在 $BUILD/src/ 下，
+# 两处都找，避免换 Qt 版本后 CI 静默拿到旧包或 cp 失败。
+UNSIGNED=""
+for candidate in \
+    "$BUILD/android-build/build/outputs/apk/release/android-build-release-unsigned.apk" \
+    "$BUILD/src/android-build/build/outputs/apk/release/android-build-release-unsigned.apk"; do
+    if [ -f "$candidate" ]; then
+        UNSIGNED="$candidate"
+        break
+    fi
+done
+[ -n "$UNSIGNED" ] || { echo "[error] 找不到 androiddeployqt 产出的未签名 APK（已试 $BUILD/android-build 与 $BUILD/src/android-build）"; exit 1; }
+
 mkdir -p "$ROOT/bin_android"
 cp "$UNSIGNED" "$ROOT/bin_android/FuruiBilibili-android-$ANDROID_ABI-unsigned.apk"
 echo "未签名 APK：$ROOT/bin_android/FuruiBilibili-android-$ANDROID_ABI-unsigned.apk"
