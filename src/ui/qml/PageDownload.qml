@@ -49,6 +49,13 @@ Item {
         return state
     }
 
+    // 覆盖层页面必须自带不透明背景：push 时下面还垫着「我的」页，
+    // 没有这层就会透出来叠影
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.bg
+    }
+
     // ---------------------------------------------------------- 返回栏 ----
     Rectangle {
         id: backHeader

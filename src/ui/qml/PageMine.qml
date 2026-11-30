@@ -204,23 +204,31 @@ Item {
                             { value: Account.followerCount, label: qsTr("粉丝"), action: "following" }
                         ]
 
-                        delegate: Column {
+                        // delegate 必须是 Item：Column 的子项不能用 fill/centerIn 锚定
+                        //（之前直接拿 Column 当 delegate、里面塞 anchors.fill 的
+                        // MouseArea，触发 "Column will not function"，整行统计都不渲染）
+                        delegate: Item {
                             width: parent.width / 3
-                            spacing: Theme.px(2)
+                            height: Theme.px(40)
 
-                            Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: modelData.value
-                                color: statMouse.containsPress ? Theme.pink : Theme.text
-                                font.pixelSize: Theme.px(16)
-                                font.bold: true
-                            }
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: Theme.px(2)
 
-                            Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: modelData.label
-                                color: statMouse.containsPress ? Theme.pink : "#7A7F87"
-                                font.pixelSize: Theme.px(10)
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modelData.value
+                                    color: statMouse.containsPress ? Theme.pink : Theme.text
+                                    font.pixelSize: Theme.px(16)
+                                    font.bold: true
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modelData.label
+                                    color: statMouse.containsPress ? Theme.pink : "#7A7F87"
+                                    font.pixelSize: Theme.px(10)
+                                }
                             }
 
                             MouseArea {
