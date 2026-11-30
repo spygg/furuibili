@@ -79,33 +79,10 @@ Item {
         }
     }
 
-    // 中间播放键
-    Item {
-        anchors.centerIn: parent
-        width: Theme.px(60)
-        height: Theme.px(60)
-        visible: bar.controlsVisible
-
-        Rectangle {
-            anchors.fill: parent
-            radius: width / 2
-            color: "#66000000"
-            border.width: 1
-            border.color: "#55FFFFFF"
-
-            Glyph {
-                anchors.centerIn: parent
-                source: bar.playing ? "assets/ic_pause.svg" : "assets/ic_play.svg"
-                size: Theme.px(26)
-                color: "white"
-            }
-        }
-
-        MouseArea {
-            anchors.fill: parent
-            onClicked: bar.togglePlay()
-        }
-    }
+    // 中间播放键已移除：
+    // 它和底部工具条的播放/暂停完全重复，而控制层淡出有 180ms 的过渡，
+    // 播放开始后那半秒里中央大按钮还悬在画面正中间，观感很脏。
+    // 现在只保留底部工具条一处，点画面切换控制层显隐，逻辑更干净。
 
     // 底部渐变 + 控制条
     Rectangle {

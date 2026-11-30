@@ -1,4 +1,4 @@
-# 福瑞哔哩哔哩 —— 主构建
+# 福瑞哔哩 —— 主构建
 #
 # 目标：
 #   FuruiBilibili  桌面可执行文件 / Android 共享库（qt_add_executable 按平台切换）
@@ -191,7 +191,7 @@ if(ANDROID)
         QT_ANDROID_VERSION_CODE ${FURUI_VERSION_CODE}
         QT_ANDROID_MIN_SDK_VERSION 24
         QT_ANDROID_TARGET_SDK_VERSION 34
-        QT_ANDROID_APP_NAME "福瑞哔哩哔哩"
+        QT_ANDROID_APP_NAME "福瑞哔哩"
     )
 
     # ------------------------------------------------ Android OpenSSL ----

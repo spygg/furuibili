@@ -567,7 +567,7 @@ Item {
                     model: {
                         var items = [
                             { label: qsTr("设置"), hint: qsTr("画质 / 弹幕 / 更新"), action: "settings", icon: "assets/ic_setting.svg" },
-                            { label: qsTr("关于福瑞哔哩哔哩"), hint: qsTr("Qt 6 + QML 客户端"), action: "settings", icon: "assets/logo.svg" }
+                            { label: qsTr("关于福瑞哔哩"), hint: qsTr("Qt 6 + QML 客户端"), action: "settings", icon: "assets/logo.svg" }
                         ]
                         if (Account.loggedIn) {
                             items.push({

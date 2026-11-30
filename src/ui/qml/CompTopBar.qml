@@ -48,7 +48,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
-                text: qsTr("哔哩哔哩")
+                text: qsTr("福瑞哔哩")
                 font.pixelSize: Theme.px(19)
                 font.bold: true
                 color: Theme.text

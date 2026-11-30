@@ -1,4 +1,4 @@
-# 福瑞哔哩哔哩（FuruiBilibili）
+# 福瑞哔哩（FuruiBilibili）
 
 一套用 **Qt 6 + QML** 写的跨端哔哩哔哩客户端：桌面（Windows / Linux / macOS）与 Android **共用同一套 QML 界面与 C++ 后端**，界面按窗口宽高比自动在「手机窄屏 / 分屏 / 车机横屏」三套外壳之间切换。
 

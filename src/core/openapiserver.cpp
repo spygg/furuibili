@@ -507,7 +507,7 @@ QByteArray OpenApiServer::consoleHtml() const
     QString html = QStringLiteral(R"HTML(<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>福瑞哔哩哔哩 · 开放 API</title>
+<title>福瑞哔哩 · 开放 API</title>
 <style>
 :root{color-scheme:light dark}
 body{margin:0;padding:24px;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
@@ -524,7 +524,7 @@ code{background:#eef1f5;border-radius:4px;padding:1px 5px}
 ul{padding-left:20px;margin:6px 0}
 a{color:#00aeec}
 </style></head><body>
-<h1>福瑞哔哩哔哩 · 开放 API</h1>
+<h1>福瑞哔哩 · 开放 API</h1>
 <div style="color:#61666d">本机 HTTP/JSON 服务。脚本用 <code>curl %ADDR%/status</code> 即可接入。</div>
 <h2>状态</h2><div class="card"><table>%ROWS%</table></div>
 <h2>接口</h2><div class="card"><ul>

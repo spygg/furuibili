@@ -11,7 +11,7 @@ ApplicationWindow {
     minimumWidth: 360
     minimumHeight: 520
     color: Theme.bg
-    title: qsTr("福瑞哔哩哔哩")
+    title: qsTr("福瑞哔哩")
 
     // 桌面去系统边框，标题栏与缩放热区自绘；移动端保留系统窗口
     flags: Platform.framelessSupported ? (Qt.Window | Qt.FramelessWindowHint) : Qt.Window

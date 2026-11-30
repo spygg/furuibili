@@ -47,7 +47,7 @@ Item {
         onDurationChanged: page.durMs = duration
 
         // 自动播放（onPlayResolved / autoPlay）不走 togglePlay()，不会调用
-        // pokeControls()，导致 hideTimer 从没启动、控制层（含中间播放键）常驻不隐藏。
+        // pokeControls()，导致 hideTimer 从没启动、控制层常驻不隐藏。
         // 进入播放态时统一启动一次隐藏计时，手动播放时重复 restart 也无副作用。
         onPlaybackStateChanged: {
             if (playbackState === MediaPlayer.PlayingState)

@@ -754,7 +754,7 @@ Item {
                             spacing: Theme.px(3)
 
                             Text {
-                                text: qsTr("福瑞哔哩哔哩 v%1").arg(AppVersion)
+                                text: qsTr("福瑞哔哩 v%1").arg(AppVersion)
                                 color: Theme.text
                                 font.pixelSize: Theme.px(13)
                                 font.bold: true
@@ -1024,7 +1024,7 @@ Item {
                     spacing: Theme.px(8)
 
                     Text {
-                        text: qsTr("福瑞哔哩哔哩 · 哔哩哔哩第三方客户端")
+                        text: qsTr("福瑞哔哩 · 哔哩哔哩第三方客户端")
                         color: Theme.text
                         font.pixelSize: Theme.px(13)
                         font.bold: true

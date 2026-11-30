@@ -118,7 +118,7 @@ Rectangle {
         }
 
         Text {
-            text: qsTr("福瑞哔哩哔哩")
+            text: qsTr("福瑞哔哩")
             color: Theme.text
             font.pixelSize: Theme.px(12)
             font.bold: true

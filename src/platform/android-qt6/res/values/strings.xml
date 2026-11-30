@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">福瑞哔哩哔哩</string>
+    <string name="app_name">福瑞哔哩</string>
     <string name="app_desc">Qt 6 + QML 实现的跨端哔哩哔哩客户端</string>
 </resources>
