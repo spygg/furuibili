@@ -83,6 +83,8 @@ public:
     Q_INVOKABLE void clearCached(bool deleteFiles = true);
     Q_INVOKABLE QString cachedFile(int row) const;
     Q_INVOKABLE QString cachedBvid(int row) const;
+    // 扫描保存目录，把索引里没有的 mp4 恢复成「已缓存」条目（防索引丢失），返回恢复数
+    Q_INVOKABLE int scanSaved();
 
     Q_INVOKABLE QString sizeText(qint64 bytes) const;
     Q_INVOKABLE QString speedText(qint64 bytesPerSec) const;

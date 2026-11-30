@@ -17,6 +17,7 @@
 #include <QNetworkCookieJar>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QDateTime>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -1158,8 +1159,12 @@ void DownloadManager::save() const
         dump(t);
     for (const Task &t : m_cachedItems)
         dump(t);
-    QSettings().setValue(QStringLiteral("download/tasks"),
-                         QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    QSettings settings;
+    settings.setValue(QStringLiteral("download/tasks"),
+                      QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    // 立即落盘：Android 上覆盖安装（adb install -r / 应用商店更新）会直接杀掉
+    // 进程，QSettings 靠缓冲异步写的话最后几条任务就丢了
+    settings.sync();
 }
 
 void DownloadManager::load()
@@ -1192,10 +1197,10 @@ void DownloadManager::load()
         // 重启后一律不自动续传，交给用户点"继续"，避免流量偷跑
         if (t.state == QLatin1String("downloading") || t.state == QLatin1String("queued"))
             t.state = QLatin1String("paused");
-        if (t.state == QLatin1String("done") && !QFile::exists(t.file)) {
-            t.state = QStringLiteral("error");
-            t.error = QStringLiteral("文件已被移动或删除");
-        }
+        // 已缓存条目对应文件已被外部删除/被清理工具清掉：直接不显示，
+        // 不留「文件已被移动或删除」的死条目（想找回可用扫描恢复）
+        if (t.state == QLatin1String("done") && !QFile::exists(t.file))
+            continue;
 
         if (t.state != QLatin1String("done")) {
             t.received = QFileInfo(t.partPath()).size();
@@ -1209,6 +1214,69 @@ void DownloadManager::load()
         }
     }
     refreshAll();
+}
+
+// 索引（QSettings）可能因覆盖安装/进程被杀而丢失，但文件在公共目录还在。
+// 扫描保存目录，把索引里没有的 mp4 恢复成「已缓存」条目。
+// 文件名格式：{标题} [{BV号}].mp4（uniqueFilePath 生成的防重名后缀 (2) 也能兼容）。
+int DownloadManager::scanSaved()
+{
+    const QDir dir(m_saveDir);
+    if (!dir.exists()) {
+        emit notify(QStringLiteral("保存目录不存在：%1").arg(m_saveDir));
+        return 0;
+    }
+
+    static const QRegularExpression bvPattern(
+        QStringLiteral("^(.*) \\[(BV[0-9A-Za-z]+)\\]"));
+
+    auto known = [this](const QString &file) {
+        for (const Task &t : m_items)
+            if (t.file == file)
+                return true;
+        for (const Task &t : m_cachedItems)
+            if (t.file == file)
+                return true;
+        return false;
+    };
+
+    int restored = 0;
+    const QFileInfoList entries =
+        dir.entryInfoList(QStringList{QStringLiteral("*.mp4")}, QDir::Files, QDir::Name);
+    for (const QFileInfo &fi : entries) {
+        const QString file = fi.absoluteFilePath();
+        if (known(file))
+            continue;
+
+        Task t;
+        t.file = file;
+        t.state = QLatin1String("done");
+        t.quality = QStringLiteral("本地");
+        t.received = t.total = fi.size();
+        const QString base = fi.completeBaseName();
+        const QRegularExpressionMatch m = bvPattern.match(base);
+        if (m.hasMatch()) {
+            t.title = m.captured(1);
+            t.bvid = m.captured(2);
+        } else {
+            t.title = base;
+        }
+        t.id = QStringLiteral("scan_%1_%2")
+                   .arg(QDateTime::currentMSecsSinceEpoch())
+                   .arg(++m_seq);
+        m_cachedItems.append(t);
+        ++restored;
+    }
+
+    if (restored > 0) {
+        rebuildModel();
+        save();
+        emit statsChanged();
+    }
+    emit notify(restored > 0
+                    ? QStringLiteral("已恢复 %1 个缓存视频").arg(restored)
+                    : QStringLiteral("保存目录里没有需要恢复的视频"));
+    return restored;
 }
 
 // ---------------------------------------------------------------- 文本格式 ----

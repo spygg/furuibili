@@ -653,6 +653,30 @@ Item {
             color: Theme.faint
             font.pixelSize: Theme.px(11)
         }
+
+        // 已缓存空状态：提供扫描恢复（覆盖安装/清理导致任务索引丢失但文件还在时）
+        Rectangle {
+            visible: page.currentTab === 1
+            width: scanLabel.implicitWidth + Theme.px(36)
+            height: Theme.px(34)
+            radius: height / 2
+            color: scanMouse.containsPress ? "#FFD9E5" : Theme.pinkSoft
+            anchors.horizontalCenter: parent.horizontalCenter
+
+            Text {
+                id: scanLabel
+                anchors.centerIn: parent
+                text: qsTr("扫描保存目录，找回已下载的视频")
+                color: Theme.pinkDark
+                font.pixelSize: Theme.px(12)
+                font.bold: true
+            }
+            MouseArea {
+                id: scanMouse
+                anchors.fill: parent
+                onClicked: Download.scanSaved()
+            }
+        }
     }
 
     // 轻提示
