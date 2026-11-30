@@ -78,6 +78,12 @@ public:
     Q_INVOKABLE void resumeAll();
     Q_INVOKABLE bool hasTask(const QString &bvid, const QString &cid) const;
 
+    // DASH 合并完成回调：由 MergeRunnable（匿名命名空间里的 QRunnable）在合并线程
+    // 结束后投递回 GUI 线程调用。lambda 里访问不到 private 成员，所以这条必须公开；
+    // 除下载管理器自己之外不要调用它。
+    void onMergeFinished(const QString &id, const QString &output,
+                         bool ok, const QString &error);
+
     // 「已缓存」列表操作：删除（可选连文件一起删）、清空、本地播放取路径
     Q_INVOKABLE void removeCached(int row, bool deleteFile = true);
     Q_INVOKABLE void clearCached(bool deleteFiles = true);

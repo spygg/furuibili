@@ -29,6 +29,7 @@ private:
     void onNewConnection();
     void onReadyRead();
     void handleRequest(QTcpSocket *socket, const QByteArray &head);
+    void pruneTokens();
 
     QTcpServer m_server;
     QNetworkAccessManager m_nam;

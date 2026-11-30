@@ -59,6 +59,7 @@ private:
     QStringList m_ring;
     bool m_fileEnabled = false;
     QString m_path;
+    QString m_dir; // 已创建的日志目录，避免每条日志都做一次 mkpath 系统调用
     QFile *m_file = nullptr;
     QTimer *m_notifyTimer = nullptr;
 };

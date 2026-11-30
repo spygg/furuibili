@@ -288,6 +288,8 @@ private:
     qint64 m_messageCursorId = 0;
     qint64 m_messageCursorTime = 0;
     int m_messageSeq = 0;
+    int m_searchSeq = 0; // 防止旧搜索响应覆盖新结果
+    int m_videoSeq = 0;  // 防止旧视频详情覆盖新页面
     int m_unreadReply = 0;
     int m_unreadAt = 0;
     int m_unreadLike = 0;

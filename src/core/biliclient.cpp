@@ -15,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
+#include <QTimer>
 #include <QUrlQuery>
 #include <QDebug>
 #include <algorithm>
@@ -199,7 +200,7 @@ public:
     {
         const bool changed = QNetworkCookieJar::setCookiesFromUrl(cookieList, url);
         if (changed)
-            save();
+            scheduleSave();
         return changed;
     }
 
@@ -207,7 +208,7 @@ public:
     {
         const bool changed = QNetworkCookieJar::insertCookie(cookie);
         if (changed)
-            save();
+            scheduleSave();
         return changed;
     }
 
@@ -229,7 +230,7 @@ public:
         }
         cookies.append(extra);
         setAllCookies(cookies);
-        save();
+        scheduleSave();
     }
 
     QString value(const QString &name) const
@@ -252,7 +253,7 @@ public:
                 keep.append(cookie);
         }
         setAllCookies(keep);
-        save();
+        scheduleSave();
     }
 
     void load()
@@ -269,6 +270,20 @@ public:
             out += cookie.toRawForm() + '\n';
         QSettings().setValue(QStringLiteral("net/cookies"), out);
     }
+
+    // 一次登录响应可能带多个 Set-Cookie；合并到事件循环末尾只落盘一次。
+    void scheduleSave() const
+    {
+        if (m_saveScheduled)
+            return;
+        m_saveScheduled = true;
+        QTimer::singleShot(0, const_cast<PersistentCookieJar *>(this), [this] {
+            m_saveScheduled = false;
+            save();
+        });
+    }
+
+    mutable bool m_saveScheduled = false;
 };
 
 class BiliCookieJar : public PersistentCookieJar
@@ -286,6 +301,14 @@ BiliClient::BiliClient(MediaProxy *proxy, QObject *parent)
     m_cookies = jar;
     m_nam.setCookieJar(jar);
     m_nam.setTransferTimeout(20000);
+
+    // 无限滚动列表封顶：长时间刷推荐/搜索不会让内存单调增长
+    m_recommend.setMaxItems(300);
+    m_searchResults.setMaxItems(300);
+    m_popular.setMaxItems(200);
+    m_favoriteVideos.setMaxItems(300);
+    m_messages.setMaxItems(300);
+    m_comments.setMaxItems(300);
 
     qInfo("[net] User-Agent: %s", qUtf8Printable(MediaProxy::userAgent()));
     qInfo("[net] 已加载 %d 条 Cookie，buvid3=%s", jar->count(),
@@ -1685,6 +1708,7 @@ void BiliClient::search(const QString &keyword, int page)
     if (keyword.trimmed().isEmpty())
         return;
 
+    const int seq = ++m_searchSeq;
     m_searchLoading = true;
     emit searchLoadingChanged();
     if (page <= 1) {
@@ -1705,7 +1729,9 @@ void BiliClient::search(const QString &keyword, int page)
 
     getJson(
         url,
-        [this, page](const QJsonObject &doc) {
+        [this, page, seq](const QJsonObject &doc) {
+            if (seq != m_searchSeq)
+                return; // 已有更新的搜索请求，丢弃旧响应
             m_searchLoading = false;
             emit searchLoadingChanged();
 
@@ -1733,7 +1759,9 @@ void BiliClient::search(const QString &keyword, int page)
             emit searchHasMoreChanged();
             emit searchFinished(page);
         },
-        [this, page](const QString &message) {
+        [this, page, seq](const QString &message) {
+            if (seq != m_searchSeq)
+                return;
             m_searchLoading = false;
             emit searchLoadingChanged();
             emit searchFinished(page);
@@ -1746,11 +1774,14 @@ void BiliClient::loadVideo(const QString &bvid)
     if (bvid.isEmpty())
         return;
 
+    const int seq = ++m_videoSeq;
     m_videoLoading = true;
     emit videoLoadingChanged();
 
     const QString url = QStringLiteral("%1%2?bvid=%3").arg(kApiHome, kViewPath, bvid);
-    getJson(url, [this, bvid](const QJsonObject &doc) {
+    getJson(url, [this, bvid, seq](const QJsonObject &doc) {
+        if (seq != m_videoSeq)
+            return; // 已打开别的视频，丢弃旧响应
         m_videoLoading = false;
         emit videoLoadingChanged();
 
@@ -1805,14 +1836,18 @@ void BiliClient::loadVideo(const QString &bvid)
         emit videoReady(info);
 
         const QString relatedUrl = QStringLiteral("%1%2?bvid=%3").arg(kApiHome, kRelatedPath, bvid);
-        getJson(relatedUrl, [this](const QJsonObject &doc2) {
+        getJson(relatedUrl, [this, seq](const QJsonObject &doc2) {
+            if (seq != m_videoSeq)
+                return;
             const QJsonArray list = doc2.value(QStringLiteral("data")).toArray();
             QVariantList videos;
             for (const QJsonValue &value : list)
                 videos.append(videoCardFromArchive(value.toObject()));
             m_related.setItems(videos);
         });
-    }, [this](const QString &message) {
+    }, [this, seq](const QString &message) {
+        if (seq != m_videoSeq)
+            return;
         // 详情拿不到必须把 loading 收掉，否则视频页会永远停在「加载中…」
         m_videoLoading = false;
         emit videoLoadingChanged();
@@ -1941,9 +1976,11 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                 for (int i = 0; i < qualities.size(); ++i) {
                     QVariantMap option;
                     option.insert(QStringLiteral("qn"), qualities.at(i).toInt());
+                    const QString fallback = i < descriptions.size()
+                                                 ? descriptions.at(i).toString()
+                                                 : qualityLabel(qualities.at(i).toInt());
                     option.insert(QStringLiteral("name"),
-                                  labels.value(qualities.at(i).toInt(),
-                                               descriptions.at(i).toString()));
+                                  labels.value(qualities.at(i).toInt(), fallback));
                     options.append(option);
                 }
                 // 单文件流没有 720P 以上档位，把常见高画质补进弹窗；
@@ -1994,6 +2031,9 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
         qInfo("[play] %s 解析完成 qn=%d dash=%d size=%lld",
               qUtf8Printable(bvid), actualQn, audioUrl.isEmpty() ? 0 : 1,
               static_cast<long long>(size));
+        // 成功路径也要清掉 loading，否则 playLoading 永久为 true（QML 一直转圈）
+        m_playLoading = false;
+        emit playLoadingChanged();
         emit playResolved(result);
     };
 

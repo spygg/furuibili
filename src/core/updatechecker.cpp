@@ -495,8 +495,10 @@ void UpdateChecker::probeAndDownload(const QStringList &candidates, quint64 gen)
         auto clock = std::make_shared<QElapsedTimer>();
         clock->start();
         QNetworkReply *reply = m_net->get(req);
+        m_probeReplies.append(reply);
         connect(reply, &QNetworkReply::finished, this,
                 [this, reply, state, urlString, clock, candidates, gen] {
+                    m_probeReplies.removeAll(reply);
                     reply->deleteLater();
                     if (gen != m_gen)
                         return; // 已被「重新下载」作废
@@ -680,6 +682,11 @@ void UpdateChecker::downloadUpdate()
         ++m_gen;
         if (m_downloadReply)
             m_downloadReply->abort();
+        for (QPointer<QNetworkReply> &probe : m_probeReplies) {
+            if (probe)
+                probe->abort();
+        }
+        m_probeReplies.clear();
         Logger::write(QStringLiteral("I"),
                       QStringLiteral("[update] 用户触发重新下载，作废在途请求"));
     }
@@ -703,6 +710,11 @@ void UpdateChecker::cancelDownload()
         m_downloadReply->abort();
         m_downloadReply.clear();
     }
+    for (QPointer<QNetworkReply> &probe : m_probeReplies) {
+        if (probe)
+            probe->abort();
+    }
+    m_probeReplies.clear();
     if (!m_downloading)
         return;
     m_downloading = false;

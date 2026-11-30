@@ -20,6 +20,10 @@ public:
 
     int count() const { return m_items.size(); }
 
+    // >0 时 appendItems 自动丢弃最旧的条目，防止无限滚动把内存吃满
+    void setMaxItems(int maxItems) { m_maxItems = maxItems; }
+    int maxItems() const { return m_maxItems; }
+
     Q_INVOKABLE QVariantMap get(int row) const;
     // 局部更新某一行（下载进度这类高频刷新用，避免整表 reset 导致滚动位置丢失）
     Q_INVOKABLE void updateItem(int row, const QVariantMap &patch);
@@ -34,9 +38,13 @@ signals:
     void countChanged();
 
 private:
-    void rebuildRoles(const QVariantMap &sample);
+    void rebuildRoles(const QVariantList &items); // 清空并按所有行的 key 重建
+    // 追加新出现的 key；返回 true 表示角色表有变化（调用方需要通知视图重新取值）
+    bool mergeRoles(const QVariantList &items);
 
     QVariantList m_items;
     QHash<int, QByteArray> m_roles;
     QHash<QByteArray, int> m_roleIds;
+    int m_nextRoleId = Qt::UserRole + 1;
+    int m_maxItems = 0;
 };

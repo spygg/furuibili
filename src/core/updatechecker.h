@@ -13,6 +13,7 @@
 //
 // 清单的唯一定义在仓库 src/version.json，下载地址支持 {version} 占位符。
 #include <QJsonObject>
+#include <QList>
 #include <QNetworkReply>
 #include <QObject>
 #include <QPointer>
@@ -123,6 +124,7 @@ private:
     // 「重新下载」时递增：让旧探测/旧下载的迟到回调全部作废，避免抢答或写同一个文件
     quint64 m_gen = 0;
     QPointer<QNetworkReply> m_downloadReply;
+    QList<QPointer<QNetworkReply>> m_probeReplies; // 在途线路探测，取消时一并 abort
     bool m_checking = false;
     bool m_downloading = false;
     int m_progress = 0;

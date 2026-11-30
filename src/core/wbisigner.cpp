@@ -70,7 +70,9 @@ QString WbiSigner::sign(const QUrlQuery &params, const QString &mixinKey)
     for (const auto &kv : items) {
         // 先剔除 !'()* 再做百分号编码，与官方 JS 示例一致
         QString value = kv.second;
-        value.remove(QRegularExpression(QStringLiteral("[!'()*]")));
+        // 静态正则避免每次签名都重新编译（几乎每个 API 请求都会走到这里）
+        static const QRegularExpression kFilter(QStringLiteral("[!'()*]"));
+        value.remove(kFilter);
         parts.append(kv.first + QLatin1Char('=')
                      + QString::fromLatin1(QUrl::toPercentEncoding(value)));
     }

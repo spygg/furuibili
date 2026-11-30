@@ -57,8 +57,17 @@ void AccountManager::refresh()
     QNetworkReply *reply = m_client->network()->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
+        // 网络失败时响应体为空，若按「未登录」处理会把有效会话误登出。
+        if (reply->error() != QNetworkReply::NoError) {
+            qWarning("[account] nav 请求失败：%s", qUtf8Printable(reply->errorString()));
+            return;
+        }
         const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+        if (data.isEmpty()) {
+            qWarning("[account] nav 响应缺少 data，忽略");
+            return;
+        }
         // 未登录时 nav 返回 code=-101，data.isLogin=false
         const bool loggedIn = data.value(QStringLiteral("isLogin")).toBool(false);
         qInfo("[account] nav: isLogin=%d uname=%s", loggedIn ? 1 : 0,
@@ -109,10 +118,14 @@ void AccountManager::refreshRelation()
     QNetworkReply *reply = m_client->network()->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError)
+            return;
         const QJsonObject data = QJsonDocument::fromJson(reply->readAll())
                                      .object()
                                      .value(QStringLiteral("data"))
                                      .toObject();
+        if (data.isEmpty())
+            return;
         m_followingCount = data.value(QStringLiteral("following")).toInt();
         m_followerCount = data.value(QStringLiteral("follower")).toInt();
         qInfo("[account] relation: following=%d follower=%d", m_followingCount, m_followerCount);
@@ -132,11 +145,16 @@ void AccountManager::startQrLogin()
     qInfo("[login] 请求登录二维码");
 
     // 新装设备没有 buvid 时 passport 的出码接口也可能被风控拦掉（返回 HTML 或 -352），
-    // 所以出码前先把 buvid 拿到手。
-    m_client->ensureBuvid([this] { requestQrCode(); });
+    // 所以出码前先把 buvid 拿到手。代次用来作废「取消后又回来」的异步回调。
+    const int gen = ++m_qrGeneration;
+    m_client->ensureBuvid([this, gen] {
+        if (gen != m_qrGeneration)
+            return;
+        requestQrCode(gen);
+    });
 }
 
-void AccountManager::requestQrCode()
+void AccountManager::requestQrCode(int generation)
 {
     if (!m_client)
         return;
@@ -149,8 +167,10 @@ void AccountManager::requestQrCode()
     QNetworkRequest request{url};
     m_client->prepareRequest(request);
     QNetworkReply *reply = m_client->network()->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation] {
         reply->deleteLater();
+        if (generation != m_qrGeneration)
+            return; // 已取消或已重新出码
         const QByteArray raw = reply->readAll();
         const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QJsonParseError parseError{};
@@ -191,6 +211,7 @@ void AccountManager::requestQrCode()
 
 void AccountManager::cancelQrLogin()
 {
+    ++m_qrGeneration; // 作废旧流程里还没回来的 buvid / 出码回调
     stopTimer();
     if (m_qrState == QLatin1String("waiting") || m_qrState == QLatin1String("scanned")
         || m_qrState == QLatin1String("loading")) {
@@ -334,6 +355,14 @@ void AccountManager::importWebCookies(const QString &cookieString)
         return;
 
     qInfo("[login] 收到网页登录 Cookie 串（长度 %d）", cookieString.size());
+    // 原生 CookieManager 可能只拿到无关 Cookie（比如只加载了页面但没登录），
+    // 没有 SESSDATA 就别报「登录成功」，否则界面会显示一个无效会话。
+    if (!cookieString.contains(QStringLiteral("SESSDATA="))) {
+        const QString message = tr("未读取到登录凭证（SESSDATA），请完成登录后重试");
+        setLoginError(message);
+        emit errorOccurred(message);
+        return;
+    }
     m_client->importWebCookies(cookieString);
     afterLoginSuccess(QStringLiteral("网页"));
 }

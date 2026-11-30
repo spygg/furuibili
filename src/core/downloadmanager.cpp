@@ -17,10 +17,13 @@
 #include <QNetworkCookieJar>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QDateTime>
 #include <QRegularExpression>
+#include <QRunnable>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -31,6 +34,51 @@ constexpr const char *kApiHome = "https://api.bilibili.com";
 constexpr const char *kPlayUrlPath = "/x/player/playurl";
 constexpr const char *kViewPath = "/x/web-interface/view";
 constexpr int kTickMs = 700;
+
+// DASH 合并是整段的 demux/remux + 磁盘 I/O，大视频可能耗时数秒到数分钟。
+// 放在线程池里跑，避免卡住 GUI 线程（Android 上就是 ANR）。
+class MergeRunnable : public QRunnable
+{
+public:
+    MergeRunnable(QObject *context, QString id, QString video, QString audio, QString output)
+        : m_context(context)
+        , m_id(std::move(id))
+        , m_video(std::move(video))
+        , m_audio(std::move(audio))
+        , m_output(std::move(output))
+    {
+        setAutoDelete(true);
+    }
+
+    void run() override
+    {
+        const FfmpegMuxer::Result result = FfmpegMuxer::merge(m_video, m_audio, m_output);
+        // 回投到创建者的事件循环，任务状态只在 GUI 线程改。
+        // 注意：QRunnable 是 autoDelete，run() 返回后即销毁，lambda 只能按值捕获。
+        // context 用 QPointer 兜住「合并还没结束用户就退出程序」的情况：
+        // 管理器销毁后指针自动置空，迟到的回调变成空操作，而不是往野指针上投事件。
+        QPointer<QObject> context = m_context;
+        const QString id = m_id;
+        const QString output = m_output;
+        if (!context)
+            return;
+        QMetaObject::invokeMethod(context.data(),
+                                  [context, id, output, ok = result.ok, error = result.error] {
+                                      if (!context)
+                                          return;
+                                      if (auto *self = qobject_cast<DownloadManager *>(context.data()))
+                                          self->onMergeFinished(id, output, ok, error);
+                                  },
+                                  Qt::QueuedConnection);
+    }
+
+private:
+    QObject *m_context;
+    QString m_id;
+    QString m_video;
+    QString m_audio;
+    QString m_output;
+};
 
 } // namespace
 
@@ -128,9 +176,10 @@ int DownloadManager::doneCount() const
 
 QString DownloadManager::cachedTotalText() const
 {
+    // 只读已缓存的体积字段：这里会被 QML 绑定反复求值，不能每次 stat 文件
     qint64 total = 0;
     for (const Task &t : m_cachedItems)
-        total += qMax<qint64>(t.total, QFileInfo(t.file).size());
+        total += qMax<qint64>(0, t.total);
     return total > 0 ? sizeText(total) : QStringLiteral("0 B");
 }
 
@@ -370,9 +419,11 @@ void DownloadManager::cancel(int row)
         return;
 
     const QString part = m_items.at(at).partPath();
+    const QString audioPart = m_items.at(at).audioPartPath();
     stopTask(id);
     m_items.removeAt(at);
     QFile::remove(part);
+    QFile::remove(audioPart);
     rebuildModel();
     save();
     startNext();
@@ -512,11 +563,13 @@ void DownloadManager::resolveMeta(const QString &id)
     applyHeaders(request);
 
     QNetworkReply *reply = m_nam->get(request);
+    m_replies.insert(id, reply); // 注册以便暂停/取消时能 abort
     connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        m_replies.remove(id);
         reply->deleteLater();
         const int at = rowOf(id);
-        if (at < 0)
-            return;
+        if (at < 0 || m_items.at(at).state != QLatin1String("downloading"))
+            return; // 期间被暂停/取消，迟到的响应不再改动任务
 
         const QByteArray body = reply->readAll();
         const QJsonObject doc = QJsonDocument::fromJson(body).object();
@@ -578,12 +631,14 @@ void DownloadManager::resolveSegments(const QString &id, int fnval)
     applyHeaders(request);
 
     QNetworkReply *reply = m_nam->get(request);
+    m_replies.insert(id, reply); // 注册以便暂停/取消时能 abort
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, id, qn = snapshot.qn, fnval] {
+        m_replies.remove(id);
         reply->deleteLater();
         const int at = rowOf(id);
-        if (at < 0)
-            return;
+        if (at < 0 || m_items.at(at).state != QLatin1String("downloading"))
+            return; // 期间被暂停/取消，迟到的响应不再启动下载
 
         const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
         const int code = doc.value(QStringLiteral("code")).toInt();
@@ -1043,15 +1098,30 @@ void DownloadManager::mergeDash(const QString &id)
     const int at = rowOf(id);
     if (at < 0)
         return;
-    Task &task = m_items[at];
+    const Task &task = m_items[at];
     emit notify(QStringLiteral("正在合并音视频：%1").arg(QFileInfo(task.file).fileName()));
     Logger::write(QStringLiteral("D"),
                   QStringLiteral("[download] 开始合并 %1").arg(task.file));
 
-    const FfmpegMuxer::Result result =
-        FfmpegMuxer::merge(task.partPath(), task.audioPartPath(), task.file);
-    if (!result.ok) {
-        failTask(id, result.error);
+    QThreadPool::globalInstance()->start(new MergeRunnable(
+        this, id, task.partPath(), task.audioPartPath(), task.file));
+}
+
+void DownloadManager::onMergeFinished(const QString &id, const QString &output,
+                                      bool ok, const QString &error)
+{
+    const int at = rowOf(id);
+    if (at < 0) {
+        // 合并途中任务被取消：收掉临时分片，别留垃圾文件
+        QFile::remove(output + QStringLiteral(".part"));
+        QFile::remove(output + QStringLiteral(".audio.part"));
+        return;
+    }
+    Task &task = m_items[at];
+    if (task.state != QLatin1String("downloading"))
+        return; // 期间被暂停，丢弃这次合并结果
+    if (!ok) {
+        failTask(id, error);
         return;
     }
 
@@ -1210,6 +1280,8 @@ void DownloadManager::load()
             }
             m_items.append(t);
         } else {
+            if (t.total <= 0)
+                t.total = QFileInfo(t.file).size(); // 旧索引可能没存体积，只在加载时 stat 一次
             m_cachedItems.append(t);
         }
     }

@@ -5,8 +5,10 @@
 
 #include <QCache>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QMutex>
 #include <QNetworkAccessManager>
@@ -18,8 +20,13 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <memory>
+
 namespace {
-QCache<QString, QImage> g_memory(96 * 1024); // 约 96 MB 上限
+// QCache 的 totalCost 以 insert() 传入的 cost 为单位；这里按图像字节数计费，
+// 上限 96 MiB。原来写成 96*1024 且 insert 用默认 cost=1，等价于最多缓存
+// 98304 张图（单张最大 1280x1280x4≈6MB 时理论占用可达数百 GB）。
+QCache<QString, QImage> g_memory(96 * 1024 * 1024);
 QMutex g_memoryMutex;
 
 QString cacheDir()
@@ -33,6 +40,30 @@ QString cacheDir()
         return path;
     }();
     return dir;
+}
+
+// 每 5 分钟清理一次磁盘缓存，最多保留 512 张，避免车机/手机存储被慢慢写满
+void pruneDiskCache()
+{
+    static qint64 lastPrune = 0;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (now - lastPrune < 300)
+        return;
+    lastPrune = now;
+    const QFileInfoList files = QDir(cacheDir()).entryInfoList(
+        QStringList{QStringLiteral("*.img")}, QDir::Files, QDir::Time | QDir::Reversed);
+    constexpr int kMaxFiles = 512;
+    for (int i = kMaxFiles; i < files.size(); ++i)
+        QFile::remove(files.at(i).absoluteFilePath());
+}
+
+// QQuickPixmapReader 线程里共用一个 NAM：连接复用，避免每张封面都建一套 DNS/socket 池
+QNetworkAccessManager *threadNam()
+{
+    thread_local std::unique_ptr<QNetworkAccessManager> nam;
+    if (!nam)
+        nam = std::make_unique<QNetworkAccessManager>();
+    return nam.get();
 }
 }
 
@@ -58,8 +89,13 @@ public:
 
     ~ThumbResponse() override
     {
-        if (m_nam)
-            m_nam->deleteLater();
+        // NAM 是线程级共享的，只中断自己这条请求
+        if (QNetworkReply *reply = m_reply) {
+            m_reply = nullptr;
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+        }
     }
 
     QQuickTextureFactory *textureFactory() const override
@@ -70,9 +106,16 @@ public:
     void cancel() override
     {
         m_cancelled = true;
-        if (m_reply) {
-            m_reply->abort();
+        // 必须先把指针摘到局部变量：QNetworkReply::abort() 在同一个线程里会
+        // 同步发出 finished，我们自己的回调会把 m_reply 置空，
+        // 之后再写 m_reply->deleteLater() 就是空指针解引用 —— 表现为 QML 快速
+        // 滚动列表时的随机 SIGSEGV（崩溃点还在 Qt6Core 的 deleteLater 里，
+        // 从调用栈看完全不像业务代码的问题）。
+        if (QNetworkReply *reply = m_reply) {
             m_reply = nullptr;
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
         }
         emit finished();
     }
@@ -90,7 +133,7 @@ private:
         m_image = image;
         if (!m_image.isNull()) {
             QMutexLocker locker(&g_memoryMutex);
-            g_memory.insert(m_url, new QImage(m_image));
+            g_memory.insert(m_url, new QImage(m_image), int(m_image.sizeInBytes()));
         }
         emit finished();
     }
@@ -106,9 +149,7 @@ private:
             }
         }
 
-        // 本对象所属线程即请求线程（QQuickPixmapReader），NAM 必须在该线程创建
-        m_nam = new QNetworkAccessManager(this);
-
+        // NAM 在请求线程共享，不要在每次请求里新建
         QNetworkRequest request{QUrl(m_url)};
         request.setRawHeader("User-Agent", MediaProxy::userAgent());
         request.setRawHeader("Referer", "https://www.bilibili.com/");
@@ -118,7 +159,7 @@ private:
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
                              QNetworkRequest::PreferCache);
 
-        m_reply = m_nam->get(request);
+        m_reply = threadNam()->get(request);
         connect(m_reply, &QNetworkReply::finished, this, [this, file] {
             QNetworkReply *reply = m_reply;
             m_reply = nullptr;
@@ -153,12 +194,12 @@ private:
             qDebug("[img] 成功 %dx%d（%d 字节） %s", image.width(), image.height(),
                    int(data.size()), qUtf8Printable(m_url));
             image.save(file, "JPG", 88);
+            pruneDiskCache();
             finishWith(image);
         });
     }
 
     QString m_url;
-    QNetworkAccessManager *m_nam = nullptr;
     QNetworkReply *m_reply = nullptr;
     QImage m_image;
     bool m_cancelled = false;
@@ -198,10 +239,17 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
     if (text.isEmpty())
         return QImage();
 
-    qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(
-        text.toUtf8().constData(), qrcodegen::QrCode::Ecc::MEDIUM);
+    std::unique_ptr<qrcodegen::QrCode> qr;
+    try {
+        qr.reset(new qrcodegen::QrCode(qrcodegen::QrCode::encodeText(
+            text.toUtf8().constData(), qrcodegen::QrCode::Ecc::MEDIUM)));
+    } catch (...) {
+        // 超长内容会抛 DataTooLongException；渲染线程里绝不能让异常逸出
+        qWarning("[qr] 编码失败：内容过长");
+        return QImage();
+    }
 
-    const int modules = qr.getSize();
+    const int modules = qr->getSize();
     const int quiet = 2;                    // 静区：2 个模块，扫码器识别余量足够
     const int total = modules + quiet * 2;
     const int target = requestedSize.isValid() && requestedSize.width() > 0
@@ -223,7 +271,7 @@ QImage QrProvider::requestImage(const QString &id, QSize *size, const QSize &req
     painter.setBrush(Qt::black);
     for (int y = 0; y < modules; ++y) {
         for (int x = 0; x < modules; ++x) {
-            if (qr.getModule(x, y)) {
+            if (qr->getModule(x, y)) {
                 painter.drawRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
             }
         }

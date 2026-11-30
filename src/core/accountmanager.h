@@ -85,7 +85,7 @@ signals:
     void verificationRequired();
 
 private:
-    void requestQrCode();
+    void requestQrCode(int generation);
     void pollOnce();
     void setQr(const QString &state, const QString &message, const QString &image);
     void applyProfile(const QJsonObject &data, bool loggedIn);
@@ -98,6 +98,7 @@ private:
     BiliClient *m_client = nullptr;
     QTimer m_timer;
     QString m_qrKey;
+    int m_qrGeneration = 0; // 取消/重新出码时作废在途回调
     int m_ticks = 0;
     bool m_polling = false;
 

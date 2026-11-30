@@ -1,11 +1,14 @@
 #include "mediaproxy.h"
 
 #include <QHostAddress>
+#include <QList>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QTcpSocket>
 #include <QUrl>
 
+#include <algorithm>
 #include <memory>
 
 // 与取流接口使用同一个 UA，否则 CDN 会返回 403
@@ -45,7 +48,33 @@ QString MediaProxy::localUrl(const QString &remoteUrl)
     const QString token = QString::number(++m_counter);
     m_urls.insert(token, remoteUrl);
     m_reverse.insert(remoteUrl, token);
+    pruneTokens();
     return QStringLiteral("http://127.0.0.1:%1/m/%2").arg(m_port).arg(token);
+}
+
+// 代理表只增不减：一集视频两次解析就是两条，追一下午剧这张表会一直涨。
+// token 是递增数字，把最老的一批丢掉即可；正在播放的视频刚解析过，
+// 一定落在最新的一批里，不会把还在播的流地址删掉。
+void MediaProxy::pruneTokens()
+{
+    constexpr int kMaxTokens = 512;
+    constexpr int kKeepTokens = 256;
+    if (m_urls.size() <= kMaxTokens)
+        return;
+
+    QList<qulonglong> tokens;
+    tokens.reserve(m_urls.size());
+    for (auto it = m_urls.constBegin(); it != m_urls.constEnd(); ++it)
+        tokens.append(it.key().toULongLong());
+    std::sort(tokens.begin(), tokens.end());
+
+    const int drop = tokens.size() - kKeepTokens;
+    for (int i = 0; i < drop; ++i) {
+        const QString key = QString::number(tokens.at(i));
+        const QString url = m_urls.take(key);
+        if (!url.isEmpty())
+            m_reverse.remove(url);
+    }
 }
 
 void MediaProxy::onNewConnection()
@@ -132,10 +161,13 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
     QNetworkReply *reply = (method == "HEAD") ? m_nam.head(request) : m_nam.get(request);
     reply->setProperty("socket", QVariant::fromValue<QObject *>(socket));
 
+    // socket 在断开时会被 deleteLater；reply 的信号以 MediaProxy 为接收者，
+    // socket 销毁后连接仍存在，必须用 QPointer 防止悬空指针写入。
+    QPointer<QTcpSocket> sock = socket;
     auto headSent = std::make_shared<bool>(false);
 
-    connect(reply, &QNetworkReply::metaDataChanged, this, [reply, socket, headSent] {
-        if (*headSent)
+    connect(reply, &QNetworkReply::metaDataChanged, this, [reply, sock, headSent] {
+        if (!sock || *headSent)
             return;
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status >= 300 && status < 400)
@@ -163,20 +195,24 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         copy("ETag");
         out += "Access-Control-Allow-Origin: *\r\n";
         out += "Connection: close\r\n\r\n";
-        socket->write(out);
-        socket->flush();
+        sock->write(out);
+        sock->flush();
         *headSent = true;
     });
 
-    connect(reply, &QNetworkReply::readyRead, this, [reply, socket] {
+    connect(reply, &QNetworkReply::readyRead, this, [reply, sock] {
+        if (!sock)
+            return;
         const QByteArray data = reply->readAll();
         if (!data.isEmpty())
-            socket->write(data);
+            sock->write(data);
     });
 
-    connect(reply, &QNetworkReply::finished, this, [reply, socket, headSent] {
+    connect(reply, &QNetworkReply::finished, this, [reply, sock, headSent] {
+        if (!sock)
+            return;
         if (reply->bytesAvailable() > 0)
-            socket->write(reply->readAll());
+            sock->write(reply->readAll());
 
         if (!*headSent) {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -186,10 +222,10 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
                              + (reason.isEmpty() ? QByteArray("Bad Gateway") : reason.toUtf8())
                              + "\r\nContent-Type: text/plain\r\nContent-Length: "
                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            socket->write(out);
+            sock->write(out);
         }
-        socket->flush();
-        socket->disconnectFromHost();
+        sock->flush();
+        sock->disconnectFromHost();
         reply->deleteLater();
     });
 

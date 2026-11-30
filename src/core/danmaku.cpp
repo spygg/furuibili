@@ -5,6 +5,9 @@
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <limits>
+#include <utility>
+#include <vector>
 #include <zlib.h>
 
 QByteArray Danmaku::inflateAuto(const QByteArray &raw)
@@ -22,7 +25,10 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
             continue;
 
         QByteArray out;
-        out.reserve(raw.size() * 12);
+        // 用 64 位计算并封顶，避免超大输入时 int 溢出导致 reserve 断言
+        const qint64 hint = qMin<qint64>(std::numeric_limits<int>::max(),
+                                         qint64(raw.size()) * 3);
+        out.reserve(int(hint));
 
         stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(raw.constData()));
         stream.avail_in = static_cast<uInt>(raw.size());
@@ -89,12 +95,18 @@ QVariantList Danmaku::parseXml(const QByteArray &xml)
         items.append(item);
     }
 
-    std::sort(items.begin(), items.end(), [](const QVariant &a, const QVariant &b) {
-        return a.toMap().value(QStringLiteral("t")).toDouble()
-             < b.toMap().value(QStringLiteral("t")).toDouble();
-    });
+    // 先取出时间再排序：避免比较器里反复 toMap() 复制（最多 4000 条）
+    std::vector<std::pair<double, QVariant>> sorted;
+    sorted.reserve(items.size());
+    for (const QVariant &item : items)
+        sorted.emplace_back(item.toMap().value(QStringLiteral("t")).toDouble(), item);
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
 
-    if (items.size() > 4000)
-        items = items.mid(0, 4000);
-    return items;
+    QVariantList result;
+    const int limit = qMin(4000, int(sorted.size()));
+    result.reserve(limit);
+    for (int i = 0; i < limit; ++i)
+        result.append(sorted.at(i).second);
+    return result;
 }

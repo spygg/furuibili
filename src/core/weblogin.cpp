@@ -81,7 +81,8 @@ QString windowsCookies(const QString &url)
     const QString target = normalizeUrl(url);
     const int written = fn(reinterpret_cast<const wchar_t *>(target.utf16()),
                            buffer.data(), buffer.size());
-    if (written <= 0)
+    // 插件若返回超出缓冲区的长度，必须拒绝，避免越界读
+    if (written <= 0 || written > buffer.size())
         return QString();
     return QString::fromWCharArray(buffer.constData(), written);
 }

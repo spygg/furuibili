@@ -201,7 +201,12 @@ void Logger::append(const QString &level, const QString &message)
                 closeFile();
                 m_path = want;
             }
-            QDir().mkpath(QFileInfo(m_path).absolutePath());
+            // mkpath 是系统调用，只在该目录第一次使用时做一次（跨天路径会变化）
+            const QString dir = QFileInfo(m_path).absolutePath();
+            if (m_dir != dir) {
+                m_dir = dir;
+                QDir().mkpath(dir);
+            }
             // 句柄常驻：只有首次写入、跨天、轮转后才重新打开
             if (!m_file || !m_file->isOpen()) {
                 closeFile();
