@@ -25,6 +25,8 @@ Item {
     property real playbackRate: 1.0
     // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
     property bool dashAudio: false
+    // 批量缓存弹窗里每个分P的勾选状态（整体重新赋值才能触发绑定更新）
+    property var cacheChecks: []
 
     signal backRequested()
     // 名字不能用 fullscreenChanged：property bool fullscreen 自动生成的
@@ -652,15 +654,21 @@ Item {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            var p = page.currentPage
+                            var qn = page.currentQn > 0 ? page.currentQn : Settings.quality
+                            // 多P走官方同款的「选集批量缓存」；单P直接入队
+                            if (page.pages.length > 1) {
+                                cachePopup.openWith()
+                                return
+                            }
                             Download.enqueue({
                                 bvid: page.bvid,
-                                cid: p ? String(p.cid) : "",
+                                cid: page.currentPage ? String(page.currentPage.cid) : "",
                                 title: page.info.title || "",
                                 cover: page.info.cover || "",
                                 up: page.info.ownerName || "",
-                                pageTitle: (p && page.pages.length > 1) ? p.title : ""
-                            }, page.currentQn > 0 ? page.currentQn : Settings.quality)
+                                pageTitle: ""
+                            }, qn)
+                            page.showToast(qsTr("已加入缓存队列"))
                         }
                     }
                 }
@@ -1017,6 +1025,194 @@ Item {
                             audioPlayer.source = ""
                             page.dashAudio = false
                             Bili.resolvePlay(page.bvid, page.currentPage ? page.currentPage.cid : 0, modelData.qn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 缓存选集（多P时勾选批量缓存，官方同款交互）
+    Popup {
+        id: cachePopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(60), page.height - height - Theme.px(80))
+        width: Theme.px(320)
+        height: Theme.px(42) + Math.min(page.pages.length * Theme.px(36), Theme.px(252)) + Theme.px(56)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        readonly property int checkedCount: page.cacheChecks.filter(function(c) { return c }).length
+
+        function openWith() {
+            // 默认只勾当前分P
+            page.cacheChecks = page.pages.map(function(_, i) { return i === page.pageIndex })
+            open()
+        }
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            width: parent.width
+            spacing: 0
+
+            // 标题 + 全选
+            Item {
+                width: parent.width
+                height: Theme.px(42)
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("选择要缓存的分P")
+                    color: Theme.text
+                    font.pixelSize: Theme.px(13)
+                    font.bold: true
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: cachePopup.checkedCount === page.pages.length ? qsTr("取消全选") : qsTr("全选")
+                    color: Theme.pink
+                    font.pixelSize: Theme.px(12)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.px(6)
+                        onClicked: {
+                            var all = cachePopup.checkedCount === page.pages.length
+                            page.cacheChecks = page.pages.map(function() { return !all })
+                        }
+                    }
+                }
+            }
+
+            // 分P列表（超过 7 条滚动）
+            ListView {
+                width: parent.width
+                height: Math.min(page.pages.length * Theme.px(36), Theme.px(252))
+                clip: true
+                model: page.pages
+
+                delegate: Rectangle {
+                    id: cacheDelegate
+                    width: cacheDelegate.ListView.view.width
+                    height: Theme.px(36)
+                    color: cacheMouse.containsMouse ? Theme.bg : "transparent"
+
+                    // 勾选框
+                    Rectangle {
+                        id: checkbox
+                        x: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Theme.px(15)
+                        height: Theme.px(15)
+                        radius: 3
+                        color: page.cacheChecks[index] ? Theme.pink : "transparent"
+                        border.width: 1
+                        border.color: page.cacheChecks[index] ? Theme.pink : Theme.line
+
+                        Text {
+                            anchors.centerIn: parent
+                            visible: page.cacheChecks[index]
+                            text: "✓"
+                            color: "white"
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    Text {
+                        anchors.left: checkbox.right
+                        anchors.leftMargin: Theme.px(10)
+                        anchors.right: cachedTag.visible ? cachedTag.left : parent.right
+                        anchors.rightMargin: Theme.px(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (index + 1) + ". " + (modelData.part || modelData.title || "")
+                        color: page.pageIndex === index ? Theme.pink : Theme.text
+                        font.pixelSize: Theme.px(12)
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        id: cachedTag
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: Download.hasTask(page.bvid, String(modelData.cid))
+                        text: qsTr("已缓存")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                    }
+
+                    MouseArea {
+                        id: cacheMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            var c = page.cacheChecks.slice()
+                            c[index] = !c[index]
+                            page.cacheChecks = c
+                        }
+                    }
+                }
+            }
+
+            // 底部确认按钮
+            Item {
+                width: parent.width
+                height: Theme.px(56)
+
+                Rectangle {
+                    width: parent.width - Theme.px(32)
+                    height: Theme.px(34)
+                    anchors.centerIn: parent
+                    radius: height / 2
+                    color: cachePopup.checkedCount > 0 ? Theme.pink : Theme.bg
+                    border.width: 1
+                    border.color: cachePopup.checkedCount > 0 ? Theme.pink : Theme.line
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("缓存所选（%1）").arg(cachePopup.checkedCount)
+                        color: cachePopup.checkedCount > 0 ? "white" : Theme.sub
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (cachePopup.checkedCount <= 0)
+                                return
+                            cachePopup.close()
+                            var qn = page.currentQn > 0 ? page.currentQn : Settings.quality
+                            var added = 0
+                            for (var i = 0; i < page.pages.length; i++) {
+                                if (!page.cacheChecks[i])
+                                    continue
+                                var p = page.pages[i]
+                                var cid = String(p.cid)
+                                if (Download.hasTask(page.bvid, cid))
+                                    continue  // 已在队列/已完成的不重复入队
+                                Download.enqueue({
+                                    bvid: page.bvid,
+                                    cid: cid,
+                                    title: page.info.title || "",
+                                    cover: page.info.cover || "",
+                                    up: page.info.ownerName || "",
+                                    pageTitle: p.part || ""
+                                }, qn)
+                                added++
+                            }
+                            page.showToast(added > 0 ? qsTr("已加入缓存队列 %1 个")
+                                                       .arg(added) : qsTr("所选分P均已缓存"))
                         }
                     }
                 }

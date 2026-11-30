@@ -729,7 +729,7 @@ QVariantMap BiliClient::videoCardFromRcmd(const QJsonObject &obj) const
     card.insert(QStringLiteral("title"), obj.value(QStringLiteral("title")).toString());
     card.insert(QStringLiteral("cover"), normalizeUrl(obj.value(QStringLiteral("pic")).toString()));
     card.insert(QStringLiteral("up"), owner.value(QStringLiteral("name")).toString());
-    card.insert(QStringLiteral("upMid"), owner.value(QStringLiteral("mid")).toInt());
+    card.insert(QStringLiteral("upMid"), qint64(owner.value(QStringLiteral("mid")).toDouble()));
     card.insert(QStringLiteral("play"), formatCount(stat.value(QStringLiteral("view")).toVariant().toLongLong()));
     card.insert(QStringLiteral("danmaku"),
                 formatCount(stat.value(QStringLiteral("danmaku")).toVariant().toLongLong()));
@@ -751,7 +751,7 @@ QVariantMap BiliClient::videoCardFromSearch(const QJsonObject &obj) const
     card.insert(QStringLiteral("title"), stripTags(obj.value(QStringLiteral("title")).toString()));
     card.insert(QStringLiteral("cover"), normalizeUrl(obj.value(QStringLiteral("pic")).toString()));
     card.insert(QStringLiteral("up"), obj.value(QStringLiteral("author")).toString());
-    card.insert(QStringLiteral("upMid"), obj.value(QStringLiteral("mid")).toInt());
+    card.insert(QStringLiteral("upMid"), qint64(obj.value(QStringLiteral("mid")).toDouble()));
     card.insert(QStringLiteral("play"),
                 formatCount(obj.value(QStringLiteral("play")).toVariant().toLongLong()));
     card.insert(QStringLiteral("danmaku"),
@@ -787,7 +787,7 @@ QVariantMap BiliClient::videoCardFromFavorite(const QJsonObject &obj) const
     card.insert(QStringLiteral("title"), obj.value(QStringLiteral("title")).toString());
     card.insert(QStringLiteral("cover"), normalizeUrl(cover));
     card.insert(QStringLiteral("up"), upper.value(QStringLiteral("name")).toString());
-    card.insert(QStringLiteral("upMid"), upper.value(QStringLiteral("mid")).toInt());
+    card.insert(QStringLiteral("upMid"), qint64(upper.value(QStringLiteral("mid")).toDouble()));
     card.insert(QStringLiteral("play"),
                 formatCount(cnt.value(QStringLiteral("play")).toVariant().toLongLong()));
     card.insert(QStringLiteral("danmaku"),
@@ -1113,7 +1113,7 @@ void BiliClient::loadFollowing()
                     card.insert(QStringLiteral("title"), archive.value(QStringLiteral("title")).toString());
                     card.insert(QStringLiteral("cover"), normalizeUrl(archive.value(QStringLiteral("cover")).toString()));
                     card.insert(QStringLiteral("up"), author.value(QStringLiteral("name")).toString());
-                    card.insert(QStringLiteral("upMid"), author.value(QStringLiteral("mid")).toInt());
+                    card.insert(QStringLiteral("upMid"), qint64(author.value(QStringLiteral("mid")).toDouble()));
                     const QString play = stat.value(QStringLiteral("play")).toString();
                     const QString danmaku = stat.value(QStringLiteral("danmaku")).toString();
                     card.insert(QStringLiteral("play"), play.isEmpty() ? QStringLiteral("0") : play);
@@ -1786,7 +1786,7 @@ void BiliClient::loadVideo(const QString &bvid)
                     formatDuration(data.value(QStringLiteral("duration")).toInt()));
         info.insert(QStringLiteral("tname"), data.value(QStringLiteral("tname")).toString());
         info.insert(QStringLiteral("ownerName"), owner.value(QStringLiteral("name")).toString());
-        info.insert(QStringLiteral("ownerMid"), owner.value(QStringLiteral("mid")).toInt());
+        info.insert(QStringLiteral("ownerMid"), qint64(owner.value(QStringLiteral("mid")).toDouble()));
         info.insert(QStringLiteral("ownerFace"), normalizeUrl(owner.value(QStringLiteral("face")).toString()));
         info.insert(QStringLiteral("view"), formatCount(stat.value(QStringLiteral("view")).toVariant().toLongLong()));
         info.insert(QStringLiteral("danmaku"),
