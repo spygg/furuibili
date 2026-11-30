@@ -103,7 +103,7 @@ jobs:
             arch: win64_mingw
             # Qt 包不含编译器；MinGW 工具已从 tools_mingw（只到 810）拆到 tools_mingw1310
             tools: 'tools_mingw1310,qt.tools.win64_mingw1310'
-            modules: 'qtmultimedia qtsvg'
+            modules: 'qtmultimedia'
             artifact: FuruiBilibili-windows-x64.zip
           - name: Linux (x86_64)
             key: linux-x86_64
@@ -114,7 +114,7 @@ jobs:
             # Qt 元数据里 linux x86_64 的架构 id 已由 gcc_64 改名 linux_gcc_64
             arch: linux_gcc_64
             tools: ''
-            modules: 'qtmultimedia qtsvg'
+            modules: 'qtmultimedia'
             artifact: FuruiBilibili-linux-x86_64.AppImage
           - name: macOS (x86_64)
             key: macos-x86_64
@@ -125,7 +125,7 @@ jobs:
             arch: clang_64
             tools: ''
             # Qt 6 把 Multimedia 拆成独立模块，基础包不含 Qt6Multimedia
-            modules: 'qtmultimedia qtsvg'
+            modules: 'qtmultimedia'
             artifact: FuruiBilibili-macos-x86_64.zip
 
     steps:
@@ -300,26 +300,19 @@ jobs:
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
-          host: linux
+          # Qt >= 6.7 的 Android 目标走 all_os host（install-qt-action 的默认值）。
+          # 之前显式写 host: linux 直接报
+          # "No available Qt version found by specified inputs"，这里绝不要覆盖。
           target: android
           arch: android_arm64_v8a
-          # find_package(Qt6 ... Svg) 需要 qtsvg，Android kit 同样要装
-          modules: 'qtmultimedia qtsvg'
+          modules: 'qtmultimedia'
           cache: false
 
-      # install-qt-action 的内部输出读不到；失败时用 aqt 列出该 host/target
-      # 实际支持的架构，写成 annotation，便于确认是参数名错还是版本不存在。
+      # 失败时把请求参数写成 annotation（日志下载 API 匿名不可读）。
       - name: Qt install failure diagnostics
         if: failure() && steps.qt_android_install.outcome == 'failure'
         run: |
-          python3 -m pip install --quiet "aqtinstall>=3.1,<3.3" || true
-          {
-            echo "requested: host=linux target=android version=${{ env.QT_VERSION }} arch=android_arm64_v8a"
-            python3 -m aqt list-qt linux android "${{ env.QT_VERSION }}" --arch 2>&1 | head -n 15 || true
-          } | while IFS= read -r line; do
-            line="${line//%/%25}"
-            echo "::error::$line"
-          done
+          echo "::error::Android Qt install failed: version=${{ env.QT_VERSION }} target=android arch=android_arm64_v8a modules=qtmultimedia (host 由 action 自动选 all_os)"
 
       # 下一次 install-qt-action 会把 QT_ROOT_DIR 覆盖成桌面 kit 的路径，
       # 所以这里先把 Android kit 的位置存进自定义变量，供 build_android_linux.sh 用。
