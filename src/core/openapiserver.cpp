@@ -421,7 +421,7 @@ QByteArray OpenApiServer::helpJson() const
         QStringLiteral("/load-messages?kind=reply|at|like"),
         QStringLiteral("/open-video?bvid=<BV>"),
         QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
-        QStringLiteral("/select-tab?index=<0-4>"),
+        QStringLiteral("/select-tab?index=<0-3>"),
         QStringLiteral("/download?bvid=<BV>&qn=<qn>"),
         QStringLiteral("/update"),
         QStringLiteral("/check-update"), QStringLiteral("/download-update"),
@@ -539,7 +539,7 @@ a{color:#00aeec}
 <li><code>/messages?limit=</code> 当前消息列表；<code>/load-messages?kind=reply|at|like</code> 切换分类</li>
 <li><code>/search?keyword=</code> 触发搜索</li>
 <li><code>/open-video?bvid=BV...</code> 打开视频页</li>
-<li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-4</code></li>
+<li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-3</code></li>
 <li><code>/download?bvid=BV...</code> 加入下载</li>
 <li><code>/update</code> 在线升级状态（本地/远端版本、进度、更新说明）</li>
 <li><code>/check-update</code> 触发检查更新；<code>/download-update</code> 开始下载</li>
@@ -712,8 +712,12 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         invokeUi("openLogin");
         result = QStringLiteral("opening login");
     } else if (path == QLatin1String("/select-tab")) {
-        const int index = query.queryItemValue(QStringLiteral("index")).toInt();
-        if (index < 0 || index > 4) {
+        // 一级 tab 已从 5 个减为 4 个（下载入口并入「我的」页），
+        // 旧的 index=4（我的）兼容映射到 3。
+        int index = query.queryItemValue(QStringLiteral("index")).toInt();
+        if (index == 4)
+            index = 3;
+        if (index < 0 || index > 3) {
             respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
                     "{\"error\":\"index out of range\"}");
             return;

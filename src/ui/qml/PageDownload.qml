@@ -1,14 +1,16 @@
 import QtQuick
 import BiliQml
 
-// 下载管理（官方同款双列表）：
+// 离线缓存（官方同款双列表）：
 //   「下载中」——排队/下载/暂停/失败，完成即自动移出（无需手动清）
 //   「已缓存」——下载完成的视频，点封面本地播放（离线可用），可删除
+// 从「我的」页进入（覆盖层），不再是底部一级 tab。
 Item {
     id: page
     property bool wide: false
     property int currentTab: 0 // 0=下载中 1=已缓存
 
+    signal backRequested()
     signal videoRequested(string bvid)
     signal playCached(string file, string bvid)
 
@@ -47,12 +49,59 @@ Item {
         return state
     }
 
+    // ---------------------------------------------------------- 返回栏 ----
+    Rectangle {
+        id: backHeader
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        height: Theme.px(54)
+        color: Theme.card
+
+        Row {
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.px(6)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.px(2)
+
+            Item {
+                width: Theme.px(40)
+                height: Theme.px(40)
+                Glyph {
+                    anchors.centerIn: parent
+                    source: "assets/ic_back.svg"
+                    size: Theme.px(20)
+                    color: Theme.text
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: page.backRequested()
+                }
+            }
+
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("离线缓存")
+                color: Theme.text
+                font.pixelSize: Theme.px(16)
+                font.bold: true
+            }
+        }
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Theme.line
+        }
+    }
+
     // ------------------------------------------------------------ 顶部信息 ----
     Item {
         id: header
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: parent.top
+        anchors.top: backHeader.bottom
         height: headCol.height + Theme.px(18)
 
         Column {

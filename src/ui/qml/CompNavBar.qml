@@ -7,11 +7,11 @@ Item {
     property int current: 0
     signal selected(int index)
 
+    // 「下载」入口已并入「我的」页（离线缓存），底部只剩四个一级标签
     readonly property var tabs: [
         { label: "首页", icon: "assets/ic_home.svg" },
         { label: "关注", icon: "assets/ic_star.svg" },
         { label: "消息", icon: "assets/ic_message.svg" },
-        { label: "下载", icon: "assets/ic_download.svg" },
         { label: "我的", icon: "assets/ic_mine.svg" }
     ]
 
@@ -47,9 +47,9 @@ Item {
                         color: nav.current === index ? Theme.pink : Theme.sub
                     }
 
-                    // 角标：下载有任务 / 消息有未读时点一个小红点
+                    // 角标：有下载任务时提示在「我的」页里，消息有未读时点小红点
                     Rectangle {
-                        visible: (nav.tabs[index].label === "下载"
+                        visible: (nav.tabs[index].label === "我的"
                                   && (Download.activeCount + Download.waitingCount) > 0)
                                  || (nav.tabs[index].label === "消息" && Bili.unreadTotal > 0)
                         width: Theme.px(7)

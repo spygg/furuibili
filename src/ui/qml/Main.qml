@@ -23,7 +23,7 @@ ApplicationWindow {
     readonly property real safeBottom: mobile && insets ? insets.bottom : 0
 
     readonly property var tabTitles: [qsTr("首页"), qsTr("关注"), qsTr("消息"),
-                                      qsTr("下载"), qsTr("我的")]
+                                      qsTr("我的")]
 
     // 形态断点：
     //   车机横屏 1920x720、分屏（横屏一半）960x720 → 左侧 rail + 多列网格
@@ -77,6 +77,13 @@ ApplicationWindow {
         overlayTitle = Account.loggedIn ? qsTr("账号") : qsTr("登录")
         console.log("[nav] 打开登录，depth=" + overlay.depth)
         overlay.push(loginComponent, {})
+    }
+
+    // 离线缓存（下载/已缓存）从「我的」页进入，不再是独立一级 tab
+    function openDownloads() {
+        overlayTitle = qsTr("离线缓存")
+        console.log("[nav] 打开离线缓存，depth=" + overlay.depth)
+        overlay.push(downloadComponent, {})
     }
 
     // 排障用（--weblogin）：登录页 + 直接打开内置网页登录层
@@ -202,7 +209,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         onClicked: {
                             if (Account.loggedIn)
-                                window.currentTab = 4
+                                window.currentTab = 3
                             else
                                 window.openLogin()
                         }
@@ -289,20 +296,15 @@ ApplicationWindow {
                             onLoginRequested: window.openLogin()
                         }
 
-                        PageDownload {
-                            id: downloadPage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
-                            onPlayCached: (file, bvid) => window.openCachedVideo(file, bvid)
-                        }
-
                         PageMine {
                             id: minePage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                             onSettingsRequested: window.openSettings()
                             onLoginRequested: window.openLogin()
-                            onDownloadRequested: window.currentTab = 3
+                            // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
+                            onDownloadRequested: window.openDownloads()
+                            onFollowingRequested: window.currentTab = 1
                         }
                     }
 
@@ -419,6 +421,19 @@ ApplicationWindow {
                 console.log("[nav] 设置页返回，depth=" + overlay.depth)
                 overlay.pop()
             }
+        }
+    }
+
+    Component {
+        id: downloadComponent
+        PageDownload {
+            wide: window.wide
+            onBackRequested: {
+                console.log("[nav] 离线缓存返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            onPlayCached: (file, bvid) => window.openCachedVideo(file, bvid)
         }
     }
 

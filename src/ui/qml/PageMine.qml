@@ -8,6 +8,8 @@ Item {
     signal settingsRequested()
     signal loginRequested()
     signal downloadRequested()
+    // 用户卡片的 动态/关注/粉丝 统计点击 → 跳到「关注」页（该页即关注UP的动态feed）
+    signal followingRequested()
     readonly property int cellMinWidth: wide ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
 
@@ -185,7 +187,7 @@ Item {
                     }
                 }
 
-                // 动态 / 关注 / 粉丝
+                // 动态 / 关注 / 粉丝（点击跳转对应页面）
                 Row {
                     visible: Account.loggedIn
                     anchors.left: parent.left
@@ -197,9 +199,9 @@ Item {
 
                     Repeater {
                         model: [
-                            { value: "0", label: qsTr("动态") },
-                            { value: Account.followingCount, label: qsTr("关注") },
-                            { value: Account.followerCount, label: qsTr("粉丝") }
+                            { value: "0", label: qsTr("动态"), action: "following" },
+                            { value: Account.followingCount, label: qsTr("关注"), action: "following" },
+                            { value: Account.followerCount, label: qsTr("粉丝"), action: "following" }
                         ]
 
                         delegate: Column {
@@ -209,7 +211,7 @@ Item {
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 text: modelData.value
-                                color: Theme.text
+                                color: statMouse.containsPress ? Theme.pink : Theme.text
                                 font.pixelSize: Theme.px(16)
                                 font.bold: true
                             }
@@ -217,8 +219,19 @@ Item {
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 text: modelData.label
-                                color: "#7A7F87"
+                                color: statMouse.containsPress ? Theme.pink : "#7A7F87"
                                 font.pixelSize: Theme.px(10)
+                            }
+
+                            MouseArea {
+                                id: statMouse
+                                anchors.fill: parent
+                                anchors.margins: -Theme.px(6)
+                                onClicked: {
+                                    // 动态/粉丝暂无独立页面：动态feed就是关注页内容，先统一跳关注页
+                                    if (modelData.action === "following")
+                                        page.followingRequested()
+                                }
                             }
                         }
                     }
