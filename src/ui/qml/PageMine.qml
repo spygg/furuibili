@@ -42,8 +42,8 @@ Item {
                 radius: Theme.radius
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: "#FFE3EC" }
-                    GradientStop { position: 1.0; color: "#E8F6FF" }
+                    GradientStop { position: 0.0; color: Theme.heroStart }
+                    GradientStop { position: 1.0; color: Theme.heroEnd }
                 }
 
                 Item {
@@ -55,7 +55,8 @@ Item {
                     Rectangle {
                         anchors.fill: parent
                         radius: width / 2
-                        color: "white"
+                        // 深色下不能是纯白圆盘：整块白压在深色渐变上非常刺眼
+                        color: Theme.card
                         border.width: 2
                         border.color: Theme.pink
                         visible: !Account.loggedIn
@@ -121,9 +122,9 @@ Item {
                         width: memberLabel.implicitWidth + Theme.px(14)
                         height: Theme.px(18)
                         radius: Theme.px(3)
-                        color: "#FFF0F5"
+                        color: Theme.pinkSoft
                         border.width: 1
-                        border.color: "#FFC2D6"
+                        border.color: Theme.pink
 
                         Text {
                             id: memberLabel
@@ -138,7 +139,7 @@ Item {
                         text: Account.loggedIn
                               ? qsTr("UID %1").arg(Account.userMid)
                               : qsTr("游客模式 · 扫码登录后同步账号")
-                        color: "#7A7F87"
+                        color: Theme.sub
                         font.pixelSize: Theme.px(11)
                         elide: Text.ElideRight
                         width: parent.width
@@ -149,7 +150,7 @@ Item {
                         text: qsTr("B币 %1    硬币 %2")
                                   .arg(Account.bCoins.toFixed(1))
                                   .arg(Account.coins)
-                        color: "#7A7F87"
+                        color: Theme.sub
                         font.pixelSize: Theme.px(11)
                     }
                 }
@@ -226,7 +227,7 @@ Item {
                                 Text {
                                     anchors.horizontalCenter: parent.horizontalCenter
                                     text: modelData.label
-                                    color: statMouse.containsPress ? Theme.pink : "#7A7F87"
+                                    color: statMouse.containsPress ? Theme.pink : Theme.sub
                                     font.pixelSize: Theme.px(10)
                                 }
                             }

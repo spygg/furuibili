@@ -112,8 +112,12 @@ Item {
                 anchors.top: parent.top
                 height: Theme.px(22)
 
+                // ratio 必须保持绑定（跟随播放进度）；拖拽时写到 dragRatio，
+                // 直接给有绑定的 ratio 赋值会永久破坏绑定，进度条之后不再走动。
                 property real ratio: bar.durMs > 0 ? Math.min(1, bar.posMs / bar.durMs) : 0
+                property real dragRatio: 0
                 property bool dragging: false
+                property real shownRatio: dragging ? dragRatio : ratio
                 signal scrub(real r)
 
                 Rectangle {
@@ -126,7 +130,7 @@ Item {
 
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width * (seekBar.dragging ? seekBar.ratio : seekBar.ratio)
+                    width: parent.width * seekBar.shownRatio
                     height: Theme.px(3)
                     radius: height / 2
                     color: Theme.pink
@@ -139,7 +143,7 @@ Item {
                     color: "white"
                     anchors.verticalCenter: parent.verticalCenter
                     x: Math.max(0, Math.min(seekBar.width - width,
-                                  seekBar.width * seekBar.ratio - width / 2))
+                                  seekBar.width * seekBar.shownRatio - width / 2))
                     visible: seekBar.dragging
                 }
 
@@ -150,14 +154,14 @@ Item {
                     preventStealing: true
                     onPressed: (mouse) => {
                         seekBar.dragging = true
-                        seekBar.ratio = Math.max(0, Math.min(1, mouse.x / seekBar.width))
+                        seekBar.dragRatio = Math.max(0, Math.min(1, mouse.x / seekBar.width))
                     }
                     onPositionChanged: (mouse) => {
                         if (seekBar.dragging)
-                            seekBar.ratio = Math.max(0, Math.min(1, mouse.x / seekBar.width))
+                            seekBar.dragRatio = Math.max(0, Math.min(1, mouse.x / seekBar.width))
                     }
                     onReleased: {
-                        var target = seekBar.ratio * bar.durMs
+                        var target = seekBar.dragRatio * bar.durMs
                         seekBar.dragging = false
                         bar.seekTo(target)
                     }

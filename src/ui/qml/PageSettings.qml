@@ -329,12 +329,109 @@ Item {
                     anchors.margins: Theme.px(14)
                     spacing: Theme.px(16)
 
-                    Text {
+                    // 外观：跟随系统 / 浅色 / 深色
+                    Item {
                         width: parent.width
-                        text: qsTr("布局按屏幕自动匹配：大屏横屏自动启用车机宽布局与放大字号")
-                        color: Theme.faint
-                        font.pixelSize: Theme.px(10)
-                        wrapMode: Text.Wrap
+                        height: Math.max(themeLabel.height, themeRow.height)
+
+                        Column {
+                            id: themeLabel
+                            anchors.left: parent.left
+                            anchors.right: themeRow.left
+                            anchors.rightMargin: Theme.px(10)
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("外观")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: Theme.systemThemeSupported ? qsTr("跟随系统深浅色自动切换")
+                                                                : qsTr("本机读不到系统外观")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        Row {
+                            id: themeRow
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Theme.px(6)
+
+                            Repeater {
+                                model: [
+                                    { key: "system", label: qsTr("跟随系统") },
+                                    { key: "light", label: qsTr("浅色") },
+                                    { key: "dark", label: qsTr("深色") }
+                                ]
+
+                                delegate: Rectangle {
+                                    readonly property bool active: Theme.mode === modelData.key
+                                    width: Math.max(Theme.px(58), themeText.implicitWidth + Theme.px(18))
+                                    height: Theme.px(30)
+                                    radius: height / 2
+                                    color: active ? Theme.pink : Theme.bg
+                                    border.width: active ? 0 : 1
+                                    border.color: Theme.line
+
+                                    Text {
+                                        id: themeText
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: active ? "white" : Theme.text
+                                        font.pixelSize: Theme.px(11)
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Theme.mode = modelData.key
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 后台播放（桌面才有托盘，移动端不显示这一项）
+                    Item {
+                        width: parent.width
+                        height: visible ? Math.max(bgLabels.height, bgSwitch.height) : 0
+                        visible: Platform.framelessSupported
+
+                        Column {
+                            id: bgLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(64)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("后台播放")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: Tray.available
+                                      ? qsTr("关闭窗口后退到托盘继续出声音，右键托盘图标可恢复或退出")
+                                      : qsTr("当前桌面环境没有系统托盘，关闭窗口仍会直接退出")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: bgSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.backgroundPlay
+                            onToggled: Settings.backgroundPlay = checked
+                        }
                     }
 
                     Item {
@@ -367,6 +464,14 @@ Item {
                             checked: Settings.autoPlay
                             onToggled: Settings.autoPlay = checked
                         }
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: qsTr("布局按屏幕自动匹配：大屏横屏自动启用车机宽布局与放大字号")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
                     }
                 }
             }
@@ -874,7 +979,8 @@ Item {
                         }
 
                         Text {
-                            visible: changelogText.lineCount > 7 || page.changelogExpanded
+                            // maximumLineCount 会把 lineCount 限制在 7，判断截断要用 truncated
+                            visible: changelogText.truncated || page.changelogExpanded
                             text: page.changelogExpanded ? qsTr("收起") : qsTr("展开全部")
                             color: Theme.pink
                             font.pixelSize: Theme.px(11)

@@ -29,6 +29,8 @@ Item {
     property var cacheChecks: []
     // 本地缓存播放：非空时直接播文件，不走 resolvePlay 网络解析
     property string localFile: ""
+    // 进全屏前窗口是不是最大化：退出全屏要还原成最大化，否则窗口会莫名变小
+    property bool wasMaximized: false
 
     signal backRequested()
     // 名字不能用 fullscreenChanged：property bool fullscreen 自动生成的
@@ -71,6 +73,7 @@ Item {
             } else if (playbackState === MediaPlayer.StoppedState) {
                 audioPlayer.stop()
             }
+            page.syncTray()
         }
 
         // 自动播放（onPlayResolved / autoPlay）不走 togglePlay()，不会调用
@@ -125,6 +128,7 @@ Item {
             // 赞 / 币 / 关注状态跟着视频走，未登录时这个调用只清状态不发请求
             Bili.loadInteraction(data.bvid, data.ownerMid || 0)
             page.playPage(0)
+            page.syncTray()
         }
 
         function onPlayResolved(result) {
@@ -148,8 +152,9 @@ Item {
                     && String(result.audioUrl || "").length > 0
             audioPlayer.stop()
             audioPlayer.source = page.dashAudio ? String(result.audioUrl) : ""
+            // 是否起播由 onMediaStatusChanged 依据 Settings.autoPlay 决定；
+            // 这里无条件 play() 会让「进入视频自动播放」开关形同虚设。
             player.source = result.url
-            player.play()
         }
 
         function onDanmakuReady(items) {
@@ -238,15 +243,51 @@ Item {
         // 看起来就是「横屏全屏了还显示顶部的信息栏」
         var win = page.Window.window
         if (win) {
-            if (fullscreen)
+            if (fullscreen) {
+                // 记住进全屏前的窗口状态：从最大化进来的，退出时要还原成最大化，
+                // 否则用户看到的就是「退个全屏窗口反而变小了」。
+                wasMaximized = win.visibility === Window.Maximized
                 win.showFullScreen()
-            else
+            } else if (wasMaximized) {
+                win.showMaximized()
+            } else {
                 win.showNormal()
+            }
             if (Qt.platform.os === "android")
                 win.contentOrientation = fullscreen ? Qt.LandscapeOrientation
                                                     : Qt.PrimaryOrientation
         }
         fullscreenToggled(fullscreen)
+        pokeControls()
+    }
+
+    // 后台播放：托盘菜单「播放 / 暂停」与最小化自动暂停都走这两个入口，
+    // 名字与 Main.qml 里的动态调用（typeof item.togglePlayback === "function"）对应。
+    function togglePlayback() {
+        togglePlay()
+        syncTray()
+    }
+
+    function pausePlayback() {
+        if (player.playbackState === MediaPlayer.PlayingState) {
+            player.pause()
+            if (dashAudio)
+                audioPlayer.pause()
+            controlsVisible = true
+        }
+        syncTray()
+    }
+
+    // 把「在放什么 / 放没放」推给系统托盘：窗口藏进托盘后这是唯一的状态提示
+    function syncTray() {
+        if (typeof Tray === "undefined")
+            return
+        Tray.setNowPlaying(page.info.title || "", player.playbackState === MediaPlayer.PlayingState)
+    }
+
+    Component.onDestruction: {
+        if (typeof Tray !== "undefined")
+            Tray.setNowPlaying("", false)
     }
 
     function pokeControls() {
@@ -335,6 +376,9 @@ Item {
         // 点击切换控制层
         MouseArea {
             anchors.fill: parent
+            // 全屏且控制层已淡出时把鼠标指针藏起来，否则画面上永远悬着一个箭头
+            cursorShape: (page.fullscreen && !page.controlsVisible) ? Qt.BlankCursor
+                                                                   : Qt.ArrowCursor
             onClicked: {
                 page.controlsVisible = !page.controlsVisible
                 if (page.controlsVisible)
@@ -1028,6 +1072,10 @@ Item {
                         hoverEnabled: true
                         onClicked: {
                             qualityPopup.close()
+                            // 切画质后要从原位置继续播：pendingSeek 在新流 LoadedMedia 时生效
+                            var oldPos = page.posMs
+                            if (oldPos > 2000)
+                                page.pendingSeek = oldPos
                             page.posMs = 0
                             player.stop()
                             audioPlayer.stop()
@@ -1242,19 +1290,13 @@ Item {
         } else if (event.key === Qt.Key_Right) {
             page.seekTo(page.posMs + 10000)
             event.accepted = true
-        } else if (event.key === Qt.Key_Back) {
-            if (page.fullscreen)
-                page.toggleFullscreen()
-            else
-                page.backRequested()
-            event.accepted = true
-        } else if (event.key === Qt.Key_Escape) {
-            if (page.fullscreen)
-                page.toggleFullscreen()
-            else
-                page.backRequested()
+        } else if (event.key === Qt.Key_F) {
+            // 主流播放器的习惯：F 切全屏。Esc / 返回键由 Main.qml 统一处理
+            page.toggleFullscreen()
             event.accepted = true
         }
+        // Back / Escape 统一交给 Main.qml 的 overlay.Keys.onReleased 处理，
+        // 这里再 pop 一次会把嵌套页面连续弹掉两层。
     }
 
     Component.onCompleted: forceActiveFocus()

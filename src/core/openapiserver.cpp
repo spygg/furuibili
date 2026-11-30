@@ -43,8 +43,9 @@ QByteArray headerValue(const QByteArray &request, const QByteArray &name)
 
 bool isLoopbackOrigin(const QByteArray &value)
 {
+    // "null" 来自沙箱 iframe / data: 文档，不能当成安全来源
     if (value.isEmpty() || value == "null")
-        return true;
+        return false;
     const QString host = QUrl(QString::fromUtf8(value)).host();
     if (host.isEmpty())
         return false;
@@ -79,8 +80,9 @@ bool trustedOrigin(const QByteArray &value, const QByteArray &request)
 {
     if (value.isEmpty())
         return true;
+    // 沙箱 iframe 的 Origin: null 不可信，否则它能调用本机控制接口
     if (value == "null")
-        return true;
+        return false;
     if (isLoopbackOrigin(value))
         return true;
     return sameHostAsRequest(value, request);
@@ -107,7 +109,7 @@ bool isControlPath(const QString &path)
         QStringLiteral("/select-tab"), QStringLiteral("/download"),
         QStringLiteral("/search"),    QStringLiteral("/load-more"),
         QStringLiteral("/sync-favorites"), QStringLiteral("/load-following"),
-        QStringLiteral("/load-messages"),
+        QStringLiteral("/load-messages"), QStringLiteral("/theme"),
         QStringLiteral("/check-update"), QStringLiteral("/download-update")
     };
     return controls.contains(path);
@@ -333,6 +335,7 @@ void OpenApiServer::respond(QTcpSocket *socket, int code, const QString &content
     case 403: reason = "Forbidden"; break;
     case 404: reason = "Not Found"; break;
     case 405: reason = "Method Not Allowed"; break;
+    case 409: reason = "Conflict"; break;
     default:  reason = "Error"; break;
     }
     QByteArray header;
@@ -422,6 +425,7 @@ QByteArray OpenApiServer::helpJson() const
         QStringLiteral("/open-video?bvid=<BV>"),
         QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
         QStringLiteral("/select-tab?index=<0-3>"),
+        QStringLiteral("/theme?mode=light|dark|system|toggle"),
         QStringLiteral("/download?bvid=<BV>&qn=<qn>"),
         QStringLiteral("/update"),
         QStringLiteral("/check-update"), QStringLiteral("/download-update"),
@@ -540,6 +544,7 @@ a{color:#00aeec}
 <li><code>/search?keyword=</code> 触发搜索</li>
 <li><code>/open-video?bvid=BV...</code> 打开视频页</li>
 <li><code>/open-settings</code> / <code>/open-login</code> / <code>/select-tab?index=0-3</code></li>
+<li><code>/theme?mode=light|dark|system|toggle</code> 切换浅色/深色外观</li>
 <li><code>/download?bvid=BV...</code> 加入下载</li>
 <li><code>/update</code> 在线升级状态（本地/远端版本、进度、更新说明）</li>
 <li><code>/check-update</code> 触发检查更新；<code>/download-update</code> 开始下载</li>
@@ -711,6 +716,22 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
     } else if (path == QLatin1String("/open-login")) {
         invokeUi("openLogin");
         result = QStringLiteral("opening login");
+    } else if (path == QLatin1String("/theme")) {
+        // 外观切换：mode=light|dark|system|toggle
+        const QString mode =
+            query.queryItemValue(QStringLiteral("mode")).trimmed().toLower();
+        if (mode == QLatin1String("toggle")) {
+            invokeUi("toggleTheme");
+            result = QStringLiteral("theme toggled");
+        } else if (mode == QLatin1String("light") || mode == QLatin1String("dark")
+                   || mode == QLatin1String("system")) {
+            invokeUi("setThemeMode", mode);
+            result = QStringLiteral("theme ") + mode;
+        } else {
+            respond(socket, 400, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"mode must be light|dark|system|toggle\"}");
+            return;
+        }
     } else if (path == QLatin1String("/select-tab")) {
         // 一级 tab 已从 5 个减为 4 个（下载入口并入「我的」页），
         // 旧的 index=4（我的）兼容映射到 3。

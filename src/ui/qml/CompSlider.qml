@@ -12,7 +12,7 @@ Slider {
         width: control.availableWidth
         height: Theme.px(4)
         radius: height / 2
-        color: "#EBEDF0"
+        color: Theme.line
 
         Rectangle {
             width: control.visualPosition * parent.width

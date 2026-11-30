@@ -15,6 +15,9 @@ class AppSettings : public QObject
     Q_PROPERTY(int danmakuFontSize READ danmakuFontSize WRITE setDanmakuFontSize NOTIFY danmakuFontSizeChanged)
     Q_PROPERTY(bool carMode READ carMode WRITE setCarMode NOTIFY carModeChanged)
     Q_PROPERTY(bool autoPlay READ autoPlay WRITE setAutoPlay NOTIFY autoPlayChanged)
+    // 后台播放：开启后窗口关闭退到托盘、最小化都继续出声；关闭时最小化即暂停、关闭即退出
+    Q_PROPERTY(bool backgroundPlay READ backgroundPlay WRITE setBackgroundPlay
+                   NOTIFY backgroundPlayChanged)
     Q_PROPERTY(QVariantList history READ history NOTIFY historyChanged)
     Q_PROPERTY(QVariantList favorites READ favorites NOTIFY favoritesChanged)
     Q_PROPERTY(QStringList searchHistory READ searchHistory NOTIFY searchHistoryChanged)
@@ -52,6 +55,8 @@ public:
     void setCarMode(bool on);
     bool autoPlay() const { return m_autoPlay; }
     void setAutoPlay(bool on);
+    bool backgroundPlay() const { return m_backgroundPlay; }
+    void setBackgroundPlay(bool on);
 
     QVariantList history() const { return m_history; }
     QVariantList favorites() const { return m_favorites; }
@@ -91,6 +96,7 @@ signals:
     void danmakuFontSizeChanged();
     void carModeChanged();
     void autoPlayChanged();
+    void backgroundPlayChanged();
     void historyChanged();
     void favoritesChanged();
     void searchHistoryChanged();
@@ -108,6 +114,7 @@ private:
     int m_danmakuFontSize = 18;
     bool m_carMode = false;
     bool m_autoPlay = true;
+    bool m_backgroundPlay = true;
     QVariantList m_history;
     QVariantList m_favorites;
     QStringList m_searchHistory;

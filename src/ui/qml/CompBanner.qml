@@ -29,7 +29,7 @@ Item {
                     radius: Theme.radius
                     source: modelData.cover ? Bili.cover(modelData.cover, 960) : ""
                     fillMode: Image.PreserveAspectCrop
-                    placeholder: Theme.dark
+                    placeholder: Theme.placeholder
                 }
 
                 Rectangle {

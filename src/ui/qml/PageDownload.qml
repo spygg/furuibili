@@ -17,6 +17,7 @@ Item {
     readonly property int sideMargin: wide ? 28 : Theme.margin
     readonly property int activeCount: Download.activeCount
     readonly property int queueCount: Download.tasks.count
+    readonly property bool hasRunning: activeCount > 0 || Download.waitingCount > 0
     readonly property int cachedCount: Download.cached.count
 
     function stateLabel(state, speed, eta) {
@@ -243,16 +244,14 @@ Item {
                         width: Theme.px(76)
                         height: Theme.px(26)
                         radius: height / 2
-                        visible: page.currentTab === 0
-                                 && (page.activeCount > 0 || Download.waitingCount > 0)
+                        visible: page.currentTab === 0 && page.queueCount > 0
                         color: allMouse.containsMouse ? Theme.pinkSoft : Theme.card
                         border.width: 1
                         border.color: Theme.line
 
                         Text {
                             anchors.centerIn: parent
-                            text: page.activeCount > 0 || Download.waitingCount > 0
-                                  ? qsTr("全部暂停") : qsTr("全部继续")
+                            text: page.hasRunning ? qsTr("全部暂停") : qsTr("全部继续")
                             color: Theme.text
                             font.pixelSize: Theme.px(10)
                         }
@@ -260,8 +259,7 @@ Item {
                             id: allMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            onClicked: page.activeCount > 0 || Download.waitingCount > 0
-                                       ? Download.pauseAll() : Download.resumeAll()
+                            onClicked: page.hasRunning ? Download.pauseAll() : Download.resumeAll()
                         }
                     }
 
@@ -320,7 +318,7 @@ Item {
             radius: Theme.radius
             color: Theme.card
             border.width: 1
-            border.color: model.state === "error" ? "#F5C2C7"
+            border.color: model.state === "error" ? Theme.danger
                                                   : (model.state === "downloading" ? Theme.pink : Theme.line)
 
             readonly property string state: model.state || ""
@@ -397,7 +395,7 @@ Item {
                     width: parent.width
                     text: page.detailText(card.state, model.speedText, model.etaText,
                                           model.sizeText, model.totalText, model.error)
-                    color: card.state === "error" ? "#D9534F" : Theme.sub
+                    color: card.state === "error" ? Theme.danger : Theme.sub
                     font.pixelSize: Theme.px(10)
                     elide: Text.ElideRight
                 }
@@ -447,13 +445,13 @@ Item {
                     width: Theme.px(30)
                     height: Theme.px(30)
                     radius: width / 2
-                    color: removeMouse.containsMouse ? "#FDECEC" : Theme.bg
+                    color: removeMouse.containsMouse ? Theme.dangerSoft : Theme.bg
 
                     Glyph {
                         anchors.centerIn: parent
                         source: "assets/ic_trash.svg"
                         size: Theme.px(13)
-                        color: removeMouse.containsMouse ? "#D9534F" : Theme.sub
+                        color: removeMouse.containsMouse ? Theme.danger : Theme.sub
                     }
                     MouseArea {
                         id: removeMouse
@@ -604,13 +602,13 @@ Item {
                     width: Theme.px(30)
                     height: Theme.px(30)
                     radius: width / 2
-                    color: delMouse.containsMouse ? "#FDECEC" : Theme.bg
+                    color: delMouse.containsMouse ? Theme.dangerSoft : Theme.bg
 
                     Glyph {
                         anchors.centerIn: parent
                         source: "assets/ic_trash.svg"
                         size: Theme.px(13)
-                        color: delMouse.containsMouse ? "#D9534F" : Theme.sub
+                        color: delMouse.containsMouse ? Theme.danger : Theme.sub
                     }
                     MouseArea {
                         id: delMouse
@@ -660,7 +658,8 @@ Item {
             width: scanLabel.implicitWidth + Theme.px(36)
             height: Theme.px(34)
             radius: height / 2
-            color: scanMouse.containsPress ? "#FFD9E5" : Theme.pinkSoft
+            color: Theme.pinkSoft
+            opacity: scanMouse.containsPress ? 0.7 : 1.0
             anchors.horizontalCenter: parent.horizontalCenter
 
             Text {

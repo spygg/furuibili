@@ -1,4 +1,7 @@
 #include <QGuiApplication>
+#ifdef BILI_HAVE_TRAY
+#include <QApplication>
+#endif
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -25,6 +28,7 @@
 #include "core/updatechecker.h"
 #include "core/version.h"
 #include "core/weblogin.h"
+#include "ui/traycontroller.h"
 #if defined(BILI_HAVE_WEBVIEW)
 #include <QtWebView/qtwebviewfunctions.h>
 #endif
@@ -43,7 +47,14 @@ int main(int argc, char *argv[])
         qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",");
 #endif
 
+    // 桌面端用 QApplication：系统托盘（后台播放）走的 QSystemTrayIcon 属于 QtWidgets，
+    // 它要求 QApplication 实例。QApplication 是 QGuiApplication 的子类，
+    // QML / Quick 部分行为完全一致；移动端没有托盘，仍然只用 QGuiApplication。
+#ifdef BILI_HAVE_TRAY
+    QApplication app(argc, argv);
+#else
     QGuiApplication app(argc, argv);
+#endif
     QCoreApplication::setOrganizationName(QStringLiteral("Furui"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("furui.local"));
     QCoreApplication::setApplicationName(QStringLiteral("FuruiBilibili"));
@@ -74,7 +85,13 @@ int main(int argc, char *argv[])
     QCommandLineOption loginOption(QStringLiteral("login"), QStringLiteral("打开登录页"));
     QCommandLineOption webLoginOption(QStringLiteral("weblogin"),
                                       QStringLiteral("打开登录页并直接进入内置网页登录（排障用）"));
+    QCommandLineOption fsOption(QStringLiteral("fullscreen"),
+                                QStringLiteral("视频页直接进入全屏（配合 --shot 做全屏回归）"));
     QCommandLineOption maxOption(QStringLiteral("max"), QStringLiteral("窗口最大化启动"));
+    // 外观：截图 / 自动化用；不写回设置
+    QCommandLineOption themeOption(QStringLiteral("theme"),
+                                   QStringLiteral("强制外观模式：system / light / dark"),
+                                   QStringLiteral("mode"));
     QCommandLineOption downloadOption(QStringLiteral("download"),
                                       QStringLiteral("直接下载指定视频（BV 号）"),
                                       QStringLiteral("bvid"));
@@ -103,9 +120,10 @@ int main(int argc, char *argv[])
                                        QStringLiteral("合并两段本地 DASH 分片后退出（video|audio|out）"),
                                        QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
-                       loginOption, webLoginOption, maxOption, downloadOption, delayOption,
-                       logOption, apiPortOption, apiLanOption, apiTokenOption, pwdOption,
-                       resetOption, updateCheckOption, updateManifestOption, mergeTestOption});
+                       loginOption, webLoginOption, fsOption, maxOption, themeOption,
+                       downloadOption, delayOption, logOption, apiPortOption, apiLanOption,
+                       apiTokenOption, pwdOption, resetOption, updateCheckOption,
+                       updateManifestOption, mergeTestOption});
     parser.process(app);
 
     if (parser.isSet(mergeTestOption)) {
@@ -152,6 +170,8 @@ int main(int argc, char *argv[])
     // 车机模式按屏幕物理尺寸自动判定，设置页不再有手动开关
     const bool autoCarMode = PlatformAdapter().carMode();
     Theme::setInitialScale(autoCarMode ? 1.15 : 1.0);
+    if (parser.isSet(themeOption))
+        Theme::setInitialMode(parser.value(themeOption));
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[ui] 车机模式自动判定：%1").arg(autoCarMode ? QStringLiteral("开") : QStringLiteral("关")));
 
@@ -201,6 +221,7 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Api"), api);
     context->setContextProperty(QStringLiteral("Updater"), updater);
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
+    context->setContextProperty(QStringLiteral("Tray"), TrayController::instance());
     context->setContextProperty(QStringLiteral("AppVersion"),
                                 QString::fromUtf8(FURUI_APP_VERSION));
 
@@ -239,6 +260,12 @@ int main(int argc, char *argv[])
 
     api->setUiRoot(root);
     api->applyConfig();
+
+    // 托盘要拿到窗口之后才能建：QML 的 onClosing 需要先读到 Tray.available
+    TrayController::instance()->attach(root);
+    // 托盘菜单「播放 / 暂停」 → 当前视频页（窗口藏在托盘里时这是唯一的操作入口）
+    QObject::connect(TrayController::instance(), &TrayController::playPauseRequested,
+                     root, [root] { QMetaObject::invokeMethod(root, "toggleCurrentPlayback"); });
 
     if (parser.isSet(pwdOption)) {
         const QStringList cred = parser.value(pwdOption).split(QLatin1Char(':'), Qt::KeepEmptyParts);
@@ -286,6 +313,11 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(webLoginOption))
         QMetaObject::invokeMethod(root, "openWebLogin");
+
+    if (parser.isSet(fsOption))
+        QTimer::singleShot(2500, root, [root] {
+            QMetaObject::invokeMethod(root, "debugFullscreen");
+        });
 
     if (parser.isSet(downloadOption)) {
         root->setProperty("currentTab", 3);

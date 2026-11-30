@@ -15,7 +15,7 @@ Switch {
         x: 0
         y: (control.height - height) / 2
         radius: height / 2
-        color: control.checked ? Theme.pink : "#D8DBDF"
+        color: control.checked ? Theme.pink : Theme.line
 
         Rectangle {
             width: Theme.px(20)

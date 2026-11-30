@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSettings>
+#include <QtMath>
 
 AppSettings::AppSettings(QObject *parent)
     : QObject(parent)
@@ -18,6 +19,7 @@ AppSettings::AppSettings(QObject *parent)
     m_danmakuFontSize = s.value(QStringLiteral("danmaku/fontSize"), 18).toInt();
     m_carMode = s.value(QStringLiteral("ui/carMode"), false).toBool();
     m_autoPlay = s.value(QStringLiteral("player/autoPlay"), true).toBool();
+    m_backgroundPlay = s.value(QStringLiteral("player/backgroundPlay"), true).toBool();
 
     loadJsonList(QStringLiteral("data/history"), m_history);
     loadJsonList(QStringLiteral("data/favorites"), m_favorites);
@@ -154,7 +156,8 @@ void AppSettings::setDanmakuEnabled(bool on)
 
 void AppSettings::setDanmakuOpacity(qreal value)
 {
-    if (qFuzzyCompare(m_danmakuOpacity, value))
+    // qFuzzyCompare 在接近 0 时不可靠，用绝对误差判断
+    if (qAbs(m_danmakuOpacity - value) < 1e-6)
         return;
     m_danmakuOpacity = value;
     QSettings().setValue(QStringLiteral("danmaku/opacity"), value);
@@ -188,8 +191,16 @@ void AppSettings::setAutoPlay(bool on)
     emit autoPlayChanged();
 }
 
-void AppSettings::addHistory(const QVariantMap &item)
+void AppSettings::setBackgroundPlay(bool on)
 {
+    if (m_backgroundPlay == on)
+        return;
+    m_backgroundPlay = on;
+    QSettings().setValue(QStringLiteral("player/backgroundPlay"), on);
+    emit backgroundPlayChanged();
+}
+
+void AppSettings::addHistory(const QVariantMap &item){
     const QString bvid = item.value(QStringLiteral("bvid")).toString();
     if (bvid.isEmpty())
         return;

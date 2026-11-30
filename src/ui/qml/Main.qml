@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import BiliQml
 
 ApplicationWindow {
@@ -30,7 +31,7 @@ ApplicationWindow {
     //   车机竖屏 720x1920、手机 430x920        → 底部标签栏 + 单/双列
     // 光看宽度不够：720 宽的竖屏会被误判成宽屏，所以再加一条「宽大于高」的条件。
     readonly property bool wide: (width >= 900 && width >= height * 1.02)
-                                 || (Platform.carMode && width >= 700)
+                                 || (Platform.carMode && width >= 700 && width > height)
 
     property int currentTab: 0
     // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
@@ -40,10 +41,45 @@ ApplicationWindow {
     property bool playerFullscreen: false
 
     function applyScale() {
-        Theme.uiScale = Platform.carMode ? 1.14 : 1.0
+        Theme.uiScale = Platform.carMode ? 1.15 : 1.0 // 与 C++ 初始缩放保持一致
     }
 
     Component.onCompleted: applyScale()
+
+    // ---------------- 后台播放 ----------------
+    // 关闭窗口：开着「后台播放」且系统托盘可用时，只隐藏窗口 —— 进程和播放器都还在，
+    // 声音继续；托盘菜单负责恢复/退出。关掉这个开关就是传统的「关窗即退出」。
+    property bool trayHintShown: false
+
+    onClosing: (close) => {
+        if (Settings.backgroundPlay && Tray.available) {
+            close.accepted = false
+            Tray.hideWindow()
+            if (!trayHintShown) {
+                trayHintShown = true
+                Tray.notify(qsTr("已最小化到托盘，音乐继续播放；右键托盘图标可退出"))
+            }
+        }
+    }
+
+    // 关掉后台播放时，最小化即暂停（否则窗口看不见了声音还在放，用户找不到开关）
+    onVisibilityChanged: {
+        if (!Settings.backgroundPlay && visibility === Window.Minimized)
+            pauseCurrentPlayback()
+    }
+
+    function pauseCurrentPlayback() {
+        const item = overlay.currentItem
+        if (item && typeof item.pausePlayback === "function")
+            item.pausePlayback()
+    }
+
+    // 托盘菜单「播放 / 暂停」：转给栈顶视频页
+    function toggleCurrentPlayback() {
+        const item = overlay.currentItem
+        if (item && typeof item.togglePlayback === "function")
+            item.togglePlayback()
+    }
 
     function openVideo(bvid) {
         if (!bvid || bvid.length === 0)
@@ -92,11 +128,27 @@ ApplicationWindow {
         overlay.currentItem.openWebLogin()
     }
 
+    // 排障用（--fullscreen）：视频页直接进全屏，配合 --shot 做全屏视觉回归
+    function debugFullscreen() {
+        const item = overlay.currentItem
+        if (item && typeof item.toggleFullscreen === "function")
+            item.toggleFullscreen()
+    }
+
     // 开放 API 用：/select-tab?index=N
     function selectTab(index) {
         const i = Number(index)
         if (i >= 0 && i < window.tabTitles.length)
             window.currentTab = i
+    }
+
+    // 开放 API 用：/theme?mode=light|dark|system
+    function setThemeMode(mode) {
+        Theme.mode = String(mode)
+    }
+
+    function toggleTheme() {
+        Theme.toggleDark()
     }
 
     ColumnLayout {
@@ -359,9 +411,19 @@ ApplicationWindow {
         visible: depth > 1
         focus: visible
         // 覆盖层激活时焦点从这里走，底下那层收不到返回键
+        // 返回键只在这里统一处理：页面内的 Keys.onPressed 若也 pop，
+        // 同一次按键的 press + release 会连续弹出两层（嵌套页尤其明显）。
         Keys.onReleased: (event) => {
-            if (event.key === Qt.Key_Back && overlay.depth > 1) {
-                overlay.pop()
+            if (event.key === Qt.Key_Back || event.key === Qt.Key_Escape) {
+                const item = overlay.currentItem
+                if (item && item.fullscreen === true
+                        && typeof item.toggleFullscreen === "function") {
+                    item.toggleFullscreen()
+                } else if (overlay.depth > 1) {
+                    overlay.pop()
+                } else if (window.currentTab !== 0) {
+                    window.currentTab = 0
+                }
                 event.accepted = true
             }
         }
@@ -391,10 +453,15 @@ ApplicationWindow {
                 overlay.pop()
             }
             // 全屏状态要通知窗口：隐藏标题栏 / 让 overlay 顶到最上沿。
-            // 页面销毁（返回键弹出）时窗口可能还挂在全屏态，复位一下。
+            // 页面销毁（返回键弹出）时窗口可能还挂在全屏态，复位一下：
+            // 既要复位隐藏标题栏的标记，也要把系统窗口从全屏拉回普通，否则
+            // 回到首页后窗口仍是全屏、标题栏却没画出来，窗口既拖不动也关不掉。
             onFullscreenToggled: (on) => { window.playerFullscreen = on }
-            Component.onCompleted: videoPage.destroyed.connect(
-                function() { window.playerFullscreen = false })
+            Component.onCompleted: videoPage.destroyed.connect(function() {
+                window.playerFullscreen = false
+                if (window.visibility === Window.FullScreen)
+                    window.showNormal()
+            })
         }
     }
 

@@ -13,6 +13,17 @@
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Network Multimedia Svg)
 
+# 系统托盘（后台播放的落点）：QSystemTrayIcon 属于 QtWidgets 模块，桌面端才有托盘区。
+# 移动端不链接 Widgets，traycontroller.cpp 里对应实现整段编译期剔除。
+if(NOT ANDROID AND NOT IOS)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)
+    set(BILI_WIDGETS Qt6::Widgets)
+    set(BILI_HAVE_TRAY 1)
+else()
+    set(BILI_WIDGETS "")
+    set(BILI_HAVE_TRAY 0)
+endif()
+
 # zlib：Android 直接命中 NDK sysroot；Windows/MinGW 下 Qt 自带工具链的 zlib
 # 不在 CMake 默认搜索路径里，这里补一次定位（弹幕 deflate 解压要用）。
 find_package(ZLIB QUIET)
@@ -74,6 +85,8 @@ furui_configure_webview2()
 
 qt_add_executable(FuruiBilibili
     ui/main.cpp
+    ui/traycontroller.h
+    ui/traycontroller.cpp
 
     core/version.h
     core/theme.h
@@ -121,10 +134,14 @@ target_include_directories(FuruiBilibili PRIVATE
 target_link_libraries(FuruiBilibili PRIVATE
     Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2
     Qt6::Network Qt6::Multimedia Qt6::Svg
+    ${BILI_WIDGETS}
     ${BILI_WEBVIEW}
     ${BILI_ZLIB}
     ${BILI_FFMPEG_TARGETS}
 )
+if(BILI_HAVE_TRAY)
+    target_compile_definitions(FuruiBilibili PRIVATE BILI_HAVE_TRAY=1)
+endif()
 if(BILI_HAVE_WEBVIEW)
     target_compile_definitions(FuruiBilibili PRIVATE BILI_HAVE_WEBVIEW=1)
 endif()

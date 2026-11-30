@@ -102,6 +102,7 @@ Item {
                         selectByMouse: true
                         verticalAlignment: TextInput.AlignVCenter
                         onAccepted: page.startSearch(text)
+                        Component.onCompleted: forceActiveFocus()
                     }
 
                     Rectangle {
