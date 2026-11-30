@@ -53,6 +53,14 @@ ApplicationWindow {
         overlay.push(videoComponent, { "bvid": bvid })
     }
 
+    // 已缓存列表进入：网络详情照常加载，播放走本地文件（离线可用）
+    function openCachedVideo(file, bvid) {
+        if (!file || file.length === 0)
+            return
+        overlayTitle = qsTr("详情")
+        overlay.push(videoComponent, { "bvid": bvid || "", "localFile": file })
+    }
+
     function openSearch(keyword) {
         overlayTitle = qsTr("搜索")
         console.log("[nav] 打开搜索，depth=" + overlay.depth)
@@ -285,6 +293,7 @@ ApplicationWindow {
                             id: downloadPage
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
+                            onPlayCached: (file, bvid) => window.openCachedVideo(file, bvid)
                         }
 
                         PageMine {

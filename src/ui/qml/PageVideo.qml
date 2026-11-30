@@ -27,6 +27,8 @@ Item {
     property bool dashAudio: false
     // 批量缓存弹窗里每个分P的勾选状态（整体重新赋值才能触发绑定更新）
     property var cacheChecks: []
+    // 本地缓存播放：非空时直接播文件，不走 resolvePlay 网络解析
+    property string localFile: ""
 
     signal backRequested()
     // 名字不能用 fullscreenChanged：property bool fullscreen 自动生成的
@@ -170,6 +172,13 @@ Item {
         player.stop()
         audioPlayer.stop()
         audioPlayer.source = ""
+        // 已缓存视频：直接播本地文件（离线可用），网络详情仍照常加载
+        if (page.localFile !== "") {
+            page.qualityName = qsTr("本地")
+            player.source = page.localFile
+            player.play()
+            return
+        }
         Bili.resolvePlay(page.bvid, pages[index].cid, Settings.quality)
         if (Settings.danmakuEnabled)
             Bili.loadDanmaku(pages[index].cid)

@@ -4,6 +4,8 @@
 #include "ffmpegmuxer.h"
 #include "logger.h"
 
+#include <algorithm>
+
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -120,11 +122,15 @@ int DownloadManager::waitingCount() const
 
 int DownloadManager::doneCount() const
 {
-    int n = 0;
-    for (const Task &t : m_items)
-        if (t.state == QLatin1String("done"))
-            ++n;
-    return n;
+    return m_cachedItems.size();
+}
+
+QString DownloadManager::cachedTotalText() const
+{
+    qint64 total = 0;
+    for (const Task &t : m_cachedItems)
+        total += qMax<qint64>(t.total, QFileInfo(t.file).size());
+    return total > 0 ? sizeText(total) : QStringLiteral("0 B");
 }
 
 // UA / Referer 是 CDN 防盗链的硬要求；登录 Cookie 手动拼，避免与主客户端
@@ -201,6 +207,12 @@ void DownloadManager::refreshAll()
     for (const Task &t : m_items)
         list.append(toMap(t));
     m_tasks.setItems(list);
+
+    QVariantList cached;
+    cached.reserve(m_cachedItems.size());
+    for (const Task &t : m_cachedItems)
+        cached.append(toMap(t));
+    m_cached.setItems(cached);
 }
 
 void DownloadManager::rebuildModel()
@@ -235,15 +247,15 @@ QString DownloadManager::uniqueFilePath(const QString &dir, const QString &base)
 
 bool DownloadManager::hasTask(const QString &bvid, const QString &cid) const
 {
-    for (const Task &t : m_items) {
+    auto hit = [&](const Task &t) {
         if (t.bvid != bvid)
-            continue;
+            return false;
         if (!cid.isEmpty() && t.cid != cid)
-            continue;
-        if (t.state != QLatin1String("error"))
-            return true;
-    }
-    return false;
+            return false;
+        return t.state != QLatin1String("error");
+    };
+    return std::any_of(m_items.cbegin(), m_items.cend(), hit)
+           || std::any_of(m_cachedItems.cbegin(), m_cachedItems.cend(), hit);
 }
 
 void DownloadManager::enqueue(const QVariantMap &video, int qn)
@@ -257,7 +269,13 @@ void DownloadManager::enqueue(const QVariantMap &video, int qn)
     const QString pageTitle = video.value(QStringLiteral("pageTitle")).toString();
 
     if (hasTask(bvid, cid)) {
-        emit notify(QStringLiteral("该视频已在下载列表中"));
+        // 区分提示：已缓存的（下载完成）与还在队列里的
+        const bool cachedOnly = std::none_of(m_items.cbegin(), m_items.cend(), [&](const Task &t) {
+            return t.bvid == bvid && (cid.isEmpty() || t.cid == cid)
+                   && t.state != QLatin1String("error");
+        });
+        emit notify(cachedOnly ? QStringLiteral("该视频已缓存，可在「已缓存」列表查看")
+                               : QStringLiteral("该视频已在下载列表中"));
         return;
     }
 
@@ -384,28 +402,54 @@ void DownloadManager::resumeAll()
     startNext();
 }
 
-void DownloadManager::clearFinished(bool deleteFiles)
+void DownloadManager::removeCached(int row, bool deleteFile)
 {
-    for (int i = m_items.size() - 1; i >= 0; --i) {
-        const Task &t = m_items.at(i);
-        if (t.state != QLatin1String("done") && t.state != QLatin1String("error"))
-            continue;
-        if (t.state == QLatin1String("error"))
-            QFile::remove(t.partPath());
-        if (deleteFiles && t.state == QLatin1String("done"))
-            QFile::remove(t.file);
-        m_items.removeAt(i);
-    }
+    if (row < 0 || row >= m_cachedItems.size())
+        return;
+    const Task task = m_cachedItems.at(row);
+    m_cachedItems.removeAt(row);
+    if (deleteFile)
+        QFile::remove(task.file);
     rebuildModel();
     save();
+    emit notify(deleteFile ? QStringLiteral("已删除缓存：%1").arg(task.title)
+                           : QStringLiteral("已从列表移除：%1").arg(task.title));
+}
+
+void DownloadManager::clearCached(bool deleteFiles)
+{
+    if (m_cachedItems.isEmpty())
+        return;
+    if (deleteFiles) {
+        for (const Task &t : m_cachedItems)
+            QFile::remove(t.file);
+    }
+    m_cachedItems.clear();
+    rebuildModel();
+    save();
+    emit notify(deleteFiles ? QStringLiteral("已清空全部缓存") : QStringLiteral("已清空缓存列表"));
+}
+
+QString DownloadManager::cachedFile(int row) const
+{
+    if (row < 0 || row >= m_cachedItems.size())
+        return QString();
+    return m_cachedItems.at(row).file;
+}
+
+QString DownloadManager::cachedBvid(int row) const
+{
+    if (row < 0 || row >= m_cachedItems.size())
+        return QString();
+    return m_cachedItems.at(row).bvid;
 }
 
 void DownloadManager::openFile(int row) const
 {
-    if (row < 0 || row >= m_items.size())
+    if (row < 0 || row >= m_cachedItems.size())
         return;
-    const Task &t = m_items.at(row);
-    if (t.state != QLatin1String("done"))
+    const Task &t = m_cachedItems.at(row);
+    if (!QFile::exists(t.file))
         return;
     QDesktopServices::openUrl(QUrl::fromLocalFile(t.file));
 }
@@ -892,8 +936,18 @@ void DownloadManager::onSegmentFinished(const QString &id)
     task.speed = 0;
     task.received = task.total > 0 ? task.total : partSize;
     task.total = task.received;
-    refresh(id);
-    emit statsChanged();
+    finishTask(id);
+}
+
+void DownloadManager::finishTask(const QString &id)
+{
+    const int at = rowOf(id);
+    if (at < 0)
+        return;
+    Task task = m_items.at(at);
+    m_items.removeAt(at);
+    m_cachedItems.append(task);
+    rebuildModel();
     emit notify(QStringLiteral("下载完成：%1").arg(QFileInfo(task.file).fileName()));
     save();
     startNext();
@@ -1006,11 +1060,7 @@ void DownloadManager::mergeDash(const QString &id)
     task.speed = 0;
     task.received = QFileInfo(task.file).size();
     task.total = task.received;
-    refresh(id);
-    emit statsChanged();
-    emit notify(QStringLiteral("下载完成：%1").arg(QFileInfo(task.file).fileName()));
-    save();
-    startNext();
+    finishTask(id);
 }
 
 void DownloadManager::failTask(const QString &id, const QString &message)
@@ -1084,7 +1134,7 @@ void DownloadManager::tick()
 void DownloadManager::save() const
 {
     QJsonArray array;
-    for (const Task &t : m_items) {
+    auto dump = [&array](const Task &t) {
         QJsonObject obj;
         obj.insert(QStringLiteral("id"), t.id);
         obj.insert(QStringLiteral("bvid"), t.bvid);
@@ -1103,7 +1153,11 @@ void DownloadManager::save() const
         obj.insert(QStringLiteral("error"), t.error);
         obj.insert(QStringLiteral("dash"), t.dash);
         array.append(obj);
-    }
+    };
+    for (const Task &t : m_items)
+        dump(t);
+    for (const Task &t : m_cachedItems)
+        dump(t);
     QSettings().setValue(QStringLiteral("download/tasks"),
                          QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
 }
@@ -1149,9 +1203,10 @@ void DownloadManager::load()
                 t.audioReceived = QFileInfo(t.audioPartPath()).size();
                 t.received += t.audioReceived;
             }
+            m_items.append(t);
+        } else {
+            m_cachedItems.append(t);
         }
-
-        m_items.append(t);
     }
     refreshAll();
 }

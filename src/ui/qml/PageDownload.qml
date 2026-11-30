@@ -1,16 +1,21 @@
 import QtQuick
 import BiliQml
 
-// 下载管理：任务队列、进度、暂停/继续/移除、打开目录
+// 下载管理（官方同款双列表）：
+//   「下载中」——排队/下载/暂停/失败，完成即自动移出（无需手动清）
+//   「已缓存」——下载完成的视频，点封面本地播放（离线可用），可删除
 Item {
     id: page
     property bool wide: false
+    property int currentTab: 0 // 0=下载中 1=已缓存
 
     signal videoRequested(string bvid)
+    signal playCached(string file, string bvid)
 
     readonly property int sideMargin: wide ? 28 : Theme.margin
     readonly property int activeCount: Download.activeCount
-    readonly property int totalCount: Download.tasks.count
+    readonly property int queueCount: Download.tasks.count
+    readonly property int cachedCount: Download.cached.count
 
     function stateLabel(state, speed, eta) {
         if (state === "queued")
@@ -19,8 +24,6 @@ Item {
             return eta ? (speed + " · 剩余 " + eta) : speed
         if (state === "paused")
             return qsTr("已暂停")
-        if (state === "done")
-            return qsTr("已完成")
         if (state === "error")
             return qsTr("下载失败")
         return state
@@ -29,8 +32,6 @@ Item {
     function detailText(state, speed, eta, received, total, error) {
         if (state === "error")
             return error || qsTr("下载失败")
-        if (state === "done")
-            return qsTr("已完成 · %1").arg(total)
         if (state === "paused")
             return qsTr("已暂停 · %1 / %2").arg(received).arg(total)
         if (state === "queued")
@@ -107,6 +108,53 @@ Item {
                 }
             }
 
+            // 标签页：下载中 / 已缓存
+            Row {
+                spacing: Theme.px(8)
+
+                Rectangle {
+                    width: Theme.px(88)
+                    height: Theme.px(30)
+                    radius: height / 2
+                    color: page.currentTab === 0 ? Theme.pink : Theme.card
+                    border.width: 1
+                    border.color: page.currentTab === 0 ? Theme.pink : Theme.line
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("下载中 %1").arg(page.queueCount > 0 ? "(%1)".arg(page.queueCount) : "")
+                        color: page.currentTab === 0 ? "white" : Theme.text
+                        font.pixelSize: Theme.px(12)
+                        font.bold: page.currentTab === 0
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: page.currentTab = 0
+                    }
+                }
+
+                Rectangle {
+                    width: Theme.px(88)
+                    height: Theme.px(30)
+                    radius: height / 2
+                    color: page.currentTab === 1 ? Theme.pink : Theme.card
+                    border.width: 1
+                    border.color: page.currentTab === 1 ? Theme.pink : Theme.line
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("已缓存 %1").arg(page.cachedCount > 0 ? "(%1)".arg(page.cachedCount) : "")
+                        color: page.currentTab === 1 ? "white" : Theme.text
+                        font.pixelSize: Theme.px(12)
+                        font.bold: page.currentTab === 1
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: page.currentTab = 1
+                    }
+                }
+            }
+
             // 统计 + 批量操作
             Item {
                 width: parent.width
@@ -116,9 +164,15 @@ Item {
                     id: statsText
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                    text: page.totalCount === 0
-                          ? qsTr("暂无下载任务")
-                          : qsTr("共 %1 项 · 已完成 %2").arg(page.totalCount).arg(Download.doneCount)
+                    text: page.currentTab === 0
+                          ? (page.queueCount === 0
+                             ? qsTr("暂无下载任务")
+                             : qsTr("%1 个下载中 · %2 个排队").arg(page.activeCount)
+                                 .arg(page.queueCount - page.activeCount))
+                          : (page.cachedCount === 0
+                             ? qsTr("暂无缓存")
+                             : qsTr("%1 个视频 · 共 %2").arg(page.cachedCount)
+                                 .arg(Download.cachedTotalText))
                     color: Theme.faint
                     font.pixelSize: Theme.px(11)
                 }
@@ -128,11 +182,13 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.px(8)
 
+                    // 下载中：全部暂停 / 全部继续
                     Rectangle {
                         width: Theme.px(76)
                         height: Theme.px(26)
                         radius: height / 2
-                        visible: page.activeCount > 0 || Download.waitingCount > 0
+                        visible: page.currentTab === 0
+                                 && (page.activeCount > 0 || Download.waitingCount > 0)
                         color: allMouse.containsMouse ? Theme.pinkSoft : Theme.card
                         border.width: 1
                         border.color: Theme.line
@@ -153,18 +209,19 @@ Item {
                         }
                     }
 
+                    // 已缓存：清空（连同本地文件）
                     Rectangle {
-                        width: Theme.px(76)
+                        width: Theme.px(90)
                         height: Theme.px(26)
                         radius: height / 2
-                        visible: Download.doneCount > 0
+                        visible: page.currentTab === 1 && page.cachedCount > 0
                         color: clearMouse.containsMouse ? Theme.pinkSoft : Theme.card
                         border.width: 1
                         border.color: Theme.line
 
                         Text {
                             anchors.centerIn: parent
-                            text: qsTr("清空已完成")
+                            text: qsTr("清空已缓存")
                             color: Theme.text
                             font.pixelSize: Theme.px(10)
                         }
@@ -172,7 +229,7 @@ Item {
                             id: clearMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            onClicked: Download.clearFinished(false)
+                            onClicked: Download.clearCached(true)
                         }
                     }
                 }
@@ -184,6 +241,7 @@ Item {
     // 宽屏按列排，避免车机上千像素宽的卡片被一条进度条拉通
     readonly property int columns: Math.max(1, Math.min(3, Math.floor(list.width / Theme.px(480))))
 
+    // ============ 下载中 ============
     GridView {
         id: list
         anchors.left: parent.left
@@ -193,6 +251,7 @@ Item {
         anchors.leftMargin: page.sideMargin
         anchors.rightMargin: page.sideMargin
         clip: true
+        visible: page.currentTab === 0
         model: Download.tasks
         boundsBehavior: Flickable.StopAtBounds
         cellWidth: Math.floor(width / page.columns)
@@ -282,8 +341,7 @@ Item {
                     width: parent.width
                     text: page.detailText(card.state, model.speedText, model.etaText,
                                           model.sizeText, model.totalText, model.error)
-                    color: card.state === "error" ? "#D9534F"
-                                                  : (card.state === "done" ? Theme.pink : Theme.sub)
+                    color: card.state === "error" ? "#D9534F" : Theme.sub
                     font.pixelSize: Theme.px(10)
                     elide: Text.ElideRight
                 }
@@ -328,28 +386,6 @@ Item {
                     }
                 }
 
-                // 已完成：打开文件
-                Rectangle {
-                    width: Theme.px(30)
-                    height: Theme.px(30)
-                    radius: width / 2
-                    visible: card.state === "done"
-                    color: openMouse.containsMouse ? Theme.pinkSoft : Theme.bg
-
-                    Glyph {
-                        anchors.centerIn: parent
-                        source: "assets/ic_play.svg"
-                        size: Theme.px(12)
-                        color: Theme.pink
-                    }
-                    MouseArea {
-                        id: openMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: Download.openFile(index)
-                    }
-                }
-
                 // 移除
                 Rectangle {
                     width: Theme.px(30)
@@ -374,29 +410,190 @@ Item {
         }
     }
 
+    // ============ 已缓存 ============
+    GridView {
+        id: cachedList
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: header.bottom
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: page.sideMargin
+        anchors.rightMargin: page.sideMargin
+        clip: true
+        visible: page.currentTab === 1
+        model: Download.cached
+        boundsBehavior: Flickable.StopAtBounds
+        cellWidth: Math.floor(width / page.columns)
+        cellHeight: Theme.px(112) + Theme.px(9)
+
+        delegate: Rectangle {
+            id: cachedCard
+            width: cachedList.cellWidth - Theme.px(9)
+            height: Theme.px(112)
+            radius: Theme.radius
+            color: Theme.card
+            border.width: 1
+            border.color: Theme.line
+
+            // 封面（点击本地播放）
+            RoundedImage {
+                id: cachedThumb
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                width: Theme.px(112)
+                height: Theme.px(70)
+                radius: Theme.radiusSmall
+                source: model.cover ? Bili.cover(model.cover, 320) : ""
+                placeholder: Theme.pinkSoft
+
+                Rectangle {
+                    width: Theme.px(28)
+                    height: Theme.px(28)
+                    radius: width / 2
+                    anchors.centerIn: parent
+                    color: "#991F1F26"
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_play.svg"
+                        size: Theme.px(13)
+                        color: "white"
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: page.playCached(model.file, model.bvid)
+                }
+            }
+
+            // 文本区
+            Column {
+                anchors.left: cachedThumb.right
+                anchors.leftMargin: Theme.px(12)
+                anchors.right: cachedActions.left
+                anchors.rightMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.px(3)
+
+                Text {
+                    width: parent.width
+                    text: model.title
+                    color: Theme.text
+                    font.pixelSize: Theme.px(12)
+                    font.bold: true
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.12
+                }
+
+                Text {
+                    width: parent.width
+                    text: [model.up, model.quality].filter(function (v) {
+                        return v && v.length > 0
+                    }).join(" · ")
+                    color: Theme.faint
+                    font.pixelSize: Theme.px(10)
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    width: parent.width
+                    text: qsTr("已缓存 · %1").arg(model.totalText)
+                    color: Theme.pink
+                    font.pixelSize: Theme.px(10)
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    width: parent.width
+                    text: qsTr("文件名 %1").arg(model.fileName)
+                    color: Theme.faint
+                    font.pixelSize: Theme.px(9)
+                    elide: Text.ElideMiddle
+                }
+            }
+
+            // 操作：在线打开 / 删除
+            Column {
+                id: cachedActions
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.px(6)
+
+                Rectangle {
+                    width: Theme.px(30)
+                    height: Theme.px(30)
+                    radius: width / 2
+                    color: infoMouse.containsMouse ? Theme.pinkSoft : Theme.bg
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_arrow.svg"
+                        size: Theme.px(12)
+                        color: Theme.sub
+                    }
+                    MouseArea {
+                        id: infoMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: if (model.bvid) page.videoRequested(model.bvid)
+                    }
+                }
+
+                Rectangle {
+                    width: Theme.px(30)
+                    height: Theme.px(30)
+                    radius: width / 2
+                    color: delMouse.containsMouse ? "#FDECEC" : Theme.bg
+
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_trash.svg"
+                        size: Theme.px(13)
+                        color: delMouse.containsMouse ? "#D9534F" : Theme.sub
+                    }
+                    MouseArea {
+                        id: delMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: Download.removeCached(index, true)
+                    }
+                }
+            }
+        }
+    }
+
     // 空状态
     Column {
         anchors.centerIn: parent
         anchors.verticalCenterOffset: Theme.px(30)
         spacing: Theme.px(10)
-        visible: page.totalCount === 0
+        visible: page.currentTab === 0
+                 ? page.queueCount === 0
+                 : page.cachedCount === 0
 
         Glyph {
-            source: "assets/ic_download.svg"
+            source: page.currentTab === 0 ? "assets/ic_download.svg" : "assets/ic_play.svg"
             size: Theme.px(44)
             color: Theme.pinkSoft
             anchors.horizontalCenter: parent.horizontalCenter
         }
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: qsTr("还没有下载任务")
+            text: page.currentTab === 0 ? qsTr("还没有下载任务") : qsTr("还没有缓存视频")
             color: Theme.text
             font.pixelSize: Theme.px(13)
             font.bold: true
         }
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: qsTr("在视频页点「下载」，或把已下载的视频留在这里")
+            text: page.currentTab === 0
+                  ? qsTr("在视频页点「下载」，或把已下载的视频留在这里")
+                  : qsTr("下载完成的视频会自动出现在这里，可离线播放")
             color: Theme.faint
             font.pixelSize: Theme.px(11)
         }

@@ -23,16 +23,21 @@ class QTimer;
 //
 // 能力：多任务队列 + 并发上限、断点续传（.part + Range）、暂停/继续/重试、
 // 分段（durl 多段）顺次追加、任务列表持久化（重启后变暂停态，可继续）。
+//
+// 官方同款的双列表：下载中的任务完成后自动移出队列，进入「已缓存」列表
+// （m_cachedItems，可本地播放/删除），下载列表只保留排队/进行中/暂停/失败。
 class DownloadManager : public QObject
 {
     Q_OBJECT
 
     Q_PROPERTY(VariantListModel *tasks READ tasks CONSTANT)
+    Q_PROPERTY(VariantListModel *cached READ cached CONSTANT)
     Q_PROPERTY(QString saveDir READ saveDir WRITE setSaveDir NOTIFY saveDirChanged)
     Q_PROPERTY(int maxConcurrent READ maxConcurrent WRITE setMaxConcurrent NOTIFY maxConcurrentChanged)
     Q_PROPERTY(int activeCount READ activeCount NOTIFY statsChanged)
     Q_PROPERTY(int waitingCount READ waitingCount NOTIFY statsChanged)
     Q_PROPERTY(int doneCount READ doneCount NOTIFY statsChanged)
+    Q_PROPERTY(QString cachedTotalText READ cachedTotalText NOTIFY statsChanged)
     Q_PROPERTY(QString defaultSaveDir READ defaultSaveDir CONSTANT)
 
 public:
@@ -40,6 +45,7 @@ public:
     ~DownloadManager() override;
 
     VariantListModel *tasks() { return &m_tasks; }
+    VariantListModel *cached() { return &m_cached; }
 
     QString saveDir() const { return m_saveDir; }
     void setSaveDir(const QString &dir);
@@ -50,6 +56,10 @@ public:
     int activeCount() const;
     int waitingCount() const;
     int doneCount() const;
+
+    // 「已缓存」列表（done 任务）聚合信息
+    int cachedCount() const { return m_cachedItems.size(); }
+    QString cachedTotalText() const;
 
     QString defaultSaveDir() const;
 
@@ -64,10 +74,15 @@ public:
     Q_INVOKABLE void retry(int row);
     Q_INVOKABLE void openFile(int row) const;
     Q_INVOKABLE void openFolder() const;
-    Q_INVOKABLE void clearFinished(bool deleteFiles = false);
     Q_INVOKABLE void pauseAll();
     Q_INVOKABLE void resumeAll();
     Q_INVOKABLE bool hasTask(const QString &bvid, const QString &cid) const;
+
+    // 「已缓存」列表操作：删除（可选连文件一起删）、清空、本地播放取路径
+    Q_INVOKABLE void removeCached(int row, bool deleteFile = true);
+    Q_INVOKABLE void clearCached(bool deleteFiles = true);
+    Q_INVOKABLE QString cachedFile(int row) const;
+    Q_INVOKABLE QString cachedBvid(int row) const;
 
     Q_INVOKABLE QString sizeText(qint64 bytes) const;
     Q_INVOKABLE QString speedText(qint64 bytesPerSec) const;
@@ -128,6 +143,7 @@ private:
     void fetchSegment(const QString &id);
     void fetchAudio(const QString &id);
     void mergeDash(const QString &id);
+    void finishTask(const QString &id); // 完成：移出队列进入「已缓存」列表
     void onSegmentFinished(const QString &id);
     void failTask(const QString &id, const QString &message);
     void stopTask(const QString &id);
@@ -143,7 +159,9 @@ private:
     QNetworkAccessManager *m_nam = nullptr;
     QTimer *m_tick = nullptr;
     VariantListModel m_tasks;
-    QVector<Task> m_items;
+    VariantListModel m_cached;
+    QVector<Task> m_items;       // 队列：queued/downloading/paused/error
+    QVector<Task> m_cachedItems; // 已缓存：state == done
     QHash<QString, QNetworkReply *> m_replies;
     QHash<QString, QFile *> m_files;
 
