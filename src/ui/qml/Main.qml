@@ -35,6 +35,9 @@ ApplicationWindow {
     property int currentTab: 0
     // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
     property string overlayTitle: ""
+    // 视频页全屏：隐藏自绘标题栏（含 overlay 的顶部让位），否则横屏时顶上
+    // 还留着一条窗口标题栏，看起来就是「全屏了还有信息栏」
+    property bool playerFullscreen: false
 
     function applyScale() {
         Theme.uiScale = Platform.carMode ? 1.14 : 1.0
@@ -80,13 +83,13 @@ ApplicationWindow {
         spacing: 0
 
         TitleBar {
-            visible: window.framed
+            visible: window.framed && !window.playerFullscreen
             Layout.fillWidth: true
             // 必须钉死 min/pref/max：矮窗口下 ColumnLayout 会把标题栏压成 0 高，
             // 结果「无边框窗口没有标题栏」，drag 区也没了。
-            Layout.preferredHeight: window.framed ? implicitHeight : 0
-            Layout.minimumHeight: window.framed ? implicitHeight : 0
-            Layout.maximumHeight: window.framed ? implicitHeight : 0
+            Layout.preferredHeight: visible ? implicitHeight : 0
+            Layout.minimumHeight: visible ? implicitHeight : 0
+            Layout.maximumHeight: visible ? implicitHeight : 0
             subtitle: overlay.depth > 1 ? ("· " + window.overlayTitle)
                                         : ("· " + window.tabTitles[window.currentTab])
         }
@@ -329,7 +332,9 @@ ApplicationWindow {
         anchors.fill: parent
         // 桌面无边框窗口：覆盖层要从标题栏下面开始，否则登录/设置页会把
         // 自绘标题栏一起盖住，窗口既不能拖也没有关闭按钮。
-        anchors.topMargin: window.framed ? Theme.px(Theme.titleBarHeight) : 0
+        // 视频全屏时标题栏已隐藏，覆盖层也跟着顶到窗口最上沿。
+        anchors.topMargin: (window.framed && !window.playerFullscreen)
+                           ? Theme.px(Theme.titleBarHeight) : 0
         // 必须有一个「基底」item：Qt 的 StackView 不会 pop 掉栈里最后一个元素，
         // 早期写成 initialItem: null 时 depth 只有 1，于是 pop() 静默失效 ——
         // 表现就是「所有页面的返回按钮都点不动」。基底是个空 Item，看不见也吃不到点击。
@@ -363,10 +368,16 @@ ApplicationWindow {
     Component {
         id: videoComponent
         PageVideo {
+            id: videoPage
             onBackRequested: {
                 console.log("[nav] 视频页返回，depth=" + overlay.depth)
                 overlay.pop()
             }
+            // 全屏状态要通知窗口：隐藏标题栏 / 让 overlay 顶到最上沿。
+            // 页面销毁（返回键弹出）时窗口可能还挂在全屏态，复位一下。
+            onFullscreenToggled: (on) => { window.playerFullscreen = on }
+            Component.onCompleted: videoPage.destroyed.connect(
+                function() { window.playerFullscreen = false })
         }
     }
 

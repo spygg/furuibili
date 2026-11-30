@@ -263,7 +263,8 @@ Android 也用同一份源码做 NDK 交叉编译：`src/scripts/build_ffmpeg_an
 
 ## 已知限制
 
-- **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
+- **清晰度按链路自动切换**：720P 及以下走单文件 MP4（音视频一体）；1080P 及以上服务端只提供 DASH 分离流（实测单文件 `accept_quality` 恒为 [64,16]，与登录无关），客户端走「视频轨静音渲染 + 音频轨独立播放」的双播放器方案，位置漂移 >300ms 自动对齐。未登录时 DASH 实际只给到 480P，界面按服务端实返回的档位如实显示。
+- **Android 上 Qt FFmpeg 后端禁用了硬解**：MediaCodec 打开 AAC 解码器会失败（`Failed to open FFmpeg codec context`），音频轨直接无声（两台真机复现，桌面同一份流软解正常）。启动时设置 `QT_FFMPEG_DECODING_HW_DEVICE_TYPES=,` 强制软解，H.264/AAC 软解在手机上开销可接受；代价是 1080P60 等高帧率档软解可能吃力。
 - **Android 正式包只含 arm64-v8a**：x86_64 仅供模拟器回归；armeabi-v7a / x86 的 FFmpeg 脚本已支持，但当前 Release 流程没有为这两个 ABI 出包。
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。

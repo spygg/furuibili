@@ -17,6 +17,8 @@
 #include <QSettings>
 #include <QUrlQuery>
 #include <QDebug>
+#include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -52,6 +54,53 @@ QString formatCount(qint64 value)
     if (value >= 10000)
         return QString::number(value / 10000.0, 'f', 1) + QStringLiteral("万");
     return QString::number(value);
+}
+
+// DASH 流的地址字段有两种命名（baseUrl/base_url），backupUrl 是 CDN 兜底
+QString dashStreamUrl(const QJsonObject &stream)
+{
+    QString url = stream.value(QStringLiteral("baseUrl")).toString();
+    if (url.isEmpty())
+        url = stream.value(QStringLiteral("base_url")).toString();
+    if (!url.isEmpty())
+        return url;
+    for (const auto &key : { QStringLiteral("backupUrl"), QStringLiteral("backup_url") }) {
+        const QJsonValue v = stream.value(key);
+        if (v.isArray()) {
+            const QJsonArray arr = v.toArray();
+            if (!arr.isEmpty())
+                return arr.first().toString();
+        } else if (v.isString() && !v.toString().isEmpty()) {
+            return v.toString();
+        }
+    }
+    return {};
+}
+
+// qn -> 显示名（support_formats 缺失时的兜底）
+QString qualityLabel(int qn)
+{
+    switch (qn) {
+    case 6:   return QStringLiteral("240P 极速");
+    case 16:  return QStringLiteral("360P 流畅");
+    case 32:  return QStringLiteral("480P 清晰");
+    case 64:  return QStringLiteral("720P 高清");
+    case 74:  return QStringLiteral("720P60");
+    case 80:  return QStringLiteral("1080P 高清");
+    case 112: return QStringLiteral("1080P+");
+    case 116: return QStringLiteral("1080P60");
+    case 120: return QStringLiteral("4K 超清");
+    case 125: return QStringLiteral("HDR");
+    case 126: return QStringLiteral("杜比视界");
+    case 127: return QStringLiteral("8K 超清");
+    default:  return QStringLiteral("%1P").arg(qn);
+    }
+}
+
+// 同一 qn 可能同时给 H.264 / HEVC / AV1 三条流，优先 H.264：解码兼容性最好
+bool isAvcCodec(const QString &codecs)
+{
+    return codecs.contains(QLatin1String("avc"), Qt::CaseInsensitive);
 }
 
 QString formatDuration(qint64 seconds)
@@ -1777,11 +1826,183 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
     emit playLoadingChanged();
 
     const int requestQn = qn > 0 ? qn : 64;
+    // 720P 及以下直接要单文件 mp4（音视频一体，链路最简单）；
+    // 1080P 及以上必须走 DASH —— 服务端对单文件流硬性只给到 720P，
+    // 实测 fnval=1 的 accept_quality 恒为 [64,16]，无论是否登录。
+    const bool wantDash = requestQn > 64;
+
+    const auto fail = [this](const QString &message) {
+        m_playLoading = false;
+        emit playLoadingChanged();
+        setError(QStringLiteral("取流失败：%1").arg(message));
+    };
+
+    // 解析 playurl 的 data 并发出 playResolved。
+    // DASH 模式：url = 视频轨（无音轨）、audioUrl = 音频轨，QML 双播放器同步；
+    // 单文件模式：audioUrl 为空，音轨在 mp4 容器里。
+    const auto parseAndEmit = [this, bvid, cid, requestQn]
+            (const QJsonObject &data, bool allowFallback) {
+        // 画质名：support_formats 的 new_description 最准，缺失时用静态表兜底
+        QHash<int, QString> labels;
+        const QJsonArray support = data.value(QStringLiteral("support_formats")).toArray();
+        for (const QJsonValue &v : support) {
+            const QJsonObject o = v.toObject();
+            const QString name = o.value(QStringLiteral("new_description")).toString();
+            if (!name.isEmpty())
+                labels.insert(o.value(QStringLiteral("quality")).toInt(), name);
+        }
+
+        QVariantList options;
+        QString videoUrl;
+        QString audioUrl;
+        int actualQn = 0;
+        qint64 size = 0;
+        const qint64 length = data.value(QStringLiteral("timelength")).toVariant().toLongLong();
+
+        const QJsonObject dash = data.value(QStringLiteral("dash")).toObject();
+        const QJsonArray videos = dash.value(QStringLiteral("video")).toArray();
+        const QJsonArray audios = dash.value(QStringLiteral("audio")).toArray();
+
+        if (!videos.isEmpty()) {
+            // 画质选项按视频里实际存在的流生成，避免弹窗里出现一选就回退的幽灵档
+            QList<int> ids;
+            for (const QJsonValue &v : videos) {
+                const int id = v.toObject().value(QStringLiteral("id")).toInt();
+                if (id > 0 && !ids.contains(id))
+                    ids.append(id);
+            }
+            std::sort(ids.begin(), ids.end(), std::greater<int>());
+            for (int id : ids) {
+                QVariantMap option;
+                option.insert(QStringLiteral("qn"), id);
+                option.insert(QStringLiteral("name"),
+                              labels.value(id, qualityLabel(id)));
+                options.append(option);
+            }
+
+            // 挑视频轨：档位最高 > H.264 > 码率最高。请求档不可用（未登录/非会员）
+            // 时自然落到最高可用档，actualQn 会如实上报，UI 不会谎报画质。
+            QJsonObject bestVideo;
+            int bestId = -1;
+            qint64 bestBw = -1;
+            bool bestAvc = false;
+            for (const QJsonValue &v : videos) {
+                const QJsonObject o = v.toObject();
+                const int id = o.value(QStringLiteral("id")).toInt();
+                const qint64 bw = o.value(QStringLiteral("bandwidth"))
+                                      .toVariant().toLongLong();
+                const bool avc = isAvcCodec(o.value(QStringLiteral("codecs")).toString());
+                const bool better = id > bestId
+                    || (id == bestId && avc && !bestAvc)
+                    || (id == bestId && avc == bestAvc && bw > bestBw);
+                if (better) {
+                    bestVideo = o;
+                    bestId = id;
+                    bestBw = bw;
+                    bestAvc = avc;
+                }
+            }
+
+            // 音频轨取码率最高的一条（一般 30280 > 30232 > 30216）
+            QJsonObject bestAudio;
+            qint64 bestAudioBw = -1;
+            for (const QJsonValue &v : audios) {
+                const QJsonObject o = v.toObject();
+                const qint64 bw = o.value(QStringLiteral("bandwidth"))
+                                      .toVariant().toLongLong();
+                if (bw > bestAudioBw) {
+                    bestAudio = o;
+                    bestAudioBw = bw;
+                }
+            }
+
+            if (!bestVideo.isEmpty()) {
+                videoUrl = dashStreamUrl(bestVideo);
+                actualQn = bestId;
+                if (!bestAudio.isEmpty())
+                    audioUrl = dashStreamUrl(bestAudio);
+            }
+        }
+
+        // 单文件回退：DASH 拿不到（老视频/风控/接口降级）时 durl 里是音视频一体的 mp4
+        if (videoUrl.isEmpty()) {
+            const QJsonArray durl = data.value(QStringLiteral("durl")).toArray();
+            if (!durl.isEmpty()) {
+                const QJsonObject first = durl.first().toObject();
+                videoUrl = first.value(QStringLiteral("url")).toString();
+                size = first.value(QStringLiteral("size")).toVariant().toLongLong();
+                audioUrl.clear();
+                actualQn = data.value(QStringLiteral("quality")).toInt(requestQn);
+
+                const QJsonArray qualities =
+                        data.value(QStringLiteral("accept_quality")).toArray();
+                const QJsonArray descriptions =
+                        data.value(QStringLiteral("accept_description")).toArray();
+                for (int i = 0; i < qualities.size(); ++i) {
+                    QVariantMap option;
+                    option.insert(QStringLiteral("qn"), qualities.at(i).toInt());
+                    option.insert(QStringLiteral("name"),
+                                  labels.value(qualities.at(i).toInt(),
+                                               descriptions.at(i).toString()));
+                    options.append(option);
+                }
+                // 单文件流没有 720P 以上档位，把常见高画质补进弹窗；
+                // 用户点了会再走 resolvePlay 自动切 DASH 链路
+                const int extra[] = { 80, 116, 120 };
+                for (int q : extra) {
+                    bool exists = false;
+                    for (const QVariant &o : options) {
+                        if (o.toMap().value(QStringLiteral("qn")).toInt() == q) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        QVariantMap option;
+                        option.insert(QStringLiteral("qn"), q);
+                        option.insert(QStringLiteral("name"),
+                                      labels.value(q, qualityLabel(q)));
+                        options.append(option);
+                    }
+                }
+            }
+        }
+
+        if (videoUrl.isEmpty()) {
+            setError(QStringLiteral("取流失败：接口没有返回可播放的流"));
+            m_playLoading = false;
+            emit playLoadingChanged();
+            return;
+        }
+
+        if (!options.isEmpty()) {
+            m_qualityOptions = options;
+            emit qualityOptionsChanged();
+        }
+
+        QVariantMap result;
+        result.insert(QStringLiteral("bvid"), bvid);
+        result.insert(QStringLiteral("url"),
+                      m_proxy ? m_proxy->localUrl(videoUrl) : videoUrl);
+        result.insert(QStringLiteral("audioUrl"), audioUrl.isEmpty()
+                          ? QString()
+                          : (m_proxy ? m_proxy->localUrl(audioUrl) : audioUrl));
+        result.insert(QStringLiteral("qn"), actualQn);
+        result.insert(QStringLiteral("length"), length);
+        result.insert(QStringLiteral("size"), size);
+        result.insert(QStringLiteral("qualities"), options);
+        qInfo("[play] %s 解析完成 qn=%d dash=%d size=%lld",
+              qUtf8Printable(bvid), actualQn, audioUrl.isEmpty() ? 0 : 1,
+              static_cast<long long>(size));
+        emit playResolved(result);
+    };
+
     QUrlQuery params;
     params.addQueryItem(QStringLiteral("bvid"), bvid);
     params.addQueryItem(QStringLiteral("cid"), QString::number(cid));
     params.addQueryItem(QStringLiteral("qn"), QString::number(requestQn));
-    params.addQueryItem(QStringLiteral("fnval"), QStringLiteral("1"));
+    params.addQueryItem(QStringLiteral("fnval"), wantDash ? QStringLiteral("16")
+                                                          : QStringLiteral("1"));
     params.addQueryItem(QStringLiteral("fnver"), QStringLiteral("0"));
     params.addQueryItem(QStringLiteral("fourk"), QStringLiteral("1"));
     params.addQueryItem(QStringLiteral("high_quality"), QStringLiteral("1"));
@@ -1790,51 +2011,37 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                             .arg(kApiHome)
                             .arg(kPlayUrlPath, params.toString(QUrl::FullyEncoded));
 
-    getJson(url, [this, requestQn, bvid](const QJsonObject &doc) {
-        m_playLoading = false;
-        emit playLoadingChanged();
-
+    getJson(url, [this, bvid, cid, requestQn, parseAndEmit](const QJsonObject &doc) {
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
-        const QJsonArray durl = data.value(QStringLiteral("durl")).toArray();
-        if (durl.isEmpty())
+        // fnval=16 却没有 dash（部分老视频只有单文件流）：换 fnval=1 再试一次
+        if (data.value(QStringLiteral("dash")).toObject()
+                    .value(QStringLiteral("video")).toArray().isEmpty()) {
+            QUrlQuery retry;
+            retry.addQueryItem(QStringLiteral("bvid"), bvid);
+            retry.addQueryItem(QStringLiteral("cid"), QString::number(cid));
+            retry.addQueryItem(QStringLiteral("qn"), QString::number(requestQn));
+            retry.addQueryItem(QStringLiteral("fnval"), QStringLiteral("1"));
+            retry.addQueryItem(QStringLiteral("fnver"), QStringLiteral("0"));
+            retry.addQueryItem(QStringLiteral("fourk"), QStringLiteral("1"));
+            retry.addQueryItem(QStringLiteral("high_quality"), QStringLiteral("1"));
+            const QString retryUrl = QStringLiteral("%1%2?%3")
+                                         .arg(kApiHome)
+                                         .arg(kPlayUrlPath,
+                                              retry.toString(QUrl::FullyEncoded));
+            getJson(retryUrl,
+                    [this, parseAndEmit](const QJsonObject &doc2) {
+                        parseAndEmit(doc2.value(QStringLiteral("data")).toObject(),
+                                     false);
+                    },
+                    [this](const QString &message) {
+                        m_playLoading = false;
+                        emit playLoadingChanged();
+                        setError(QStringLiteral("取流失败：%1").arg(message));
+                    });
             return;
-
-        const QJsonObject first = durl.first().toObject();
-        const QString remote = first.value(QStringLiteral("url")).toString();
-        if (remote.isEmpty())
-            return;
-
-        const QJsonArray qualities = data.value(QStringLiteral("accept_quality")).toArray();
-        const QJsonArray descriptions = data.value(QStringLiteral("accept_description")).toArray();
-
-        QVariantList options;
-        for (int i = 0; i < qualities.size(); ++i) {
-            QVariantMap option;
-            option.insert(QStringLiteral("qn"), qualities.at(i).toInt());
-            option.insert(QStringLiteral("name"), descriptions.at(i).toString());
-            options.append(option);
         }
-        if (!options.isEmpty()) {
-            m_qualityOptions = options;
-            emit qualityOptionsChanged();
-        }
-
-        QVariantMap result;
-        result.insert(QStringLiteral("bvid"), bvid);
-        result.insert(QStringLiteral("url"), m_proxy ? m_proxy->localUrl(remote) : remote);
-        result.insert(QStringLiteral("qn"), data.value(QStringLiteral("quality")).toInt(requestQn));
-        result.insert(QStringLiteral("length"), data.value(QStringLiteral("timelength")).toVariant().toLongLong());
-        result.insert(QStringLiteral("size"), first.value(QStringLiteral("size")).toVariant().toLongLong());
-        result.insert(QStringLiteral("qualities"), options);
-        qInfo("[play] %s 解析完成 qn=%d size=%lld", qUtf8Printable(bvid), requestQn,
-              static_cast<long long>(first.value(QStringLiteral("size")).toVariant().toLongLong()));
-        emit playResolved(result);
-    }, [this, bvid](const QString &message) {
-        m_playLoading = false;
-        emit playLoadingChanged();
-        setError(QStringLiteral("取流失败：%1").arg(message));
-        qWarning("[play] %s 取流失败：%s", qUtf8Printable(bvid), qUtf8Printable(message));
-    });
+        parseAndEmit(data, true);
+    }, fail);
 }
 
 void BiliClient::loadComments(qint64 aid, int page, int sort)

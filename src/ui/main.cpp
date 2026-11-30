@@ -27,6 +27,18 @@
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_ANDROID
+    // 真机复现：Qt FFmpeg 后端优先用 MediaCodec 硬解，AAC 解码器 avcodec_open2 失败
+    // （日志 "Failed to open FFmpeg codec context: Generic error in an external library"，
+    // 出现在音频输出创建之前），音频轨直接死掉 → 有画面没声音。桌面同一份流、同一个
+    // MediaProxy 软解完全正常；换台手机也一样，可排除设备个案。
+    // 解法：禁用解码硬件后端（含 mediacodec）强制软解。H.264/AAC 软解在手机上
+    // 毫无压力（桌面日志证明 AAC 软解正常），1080P30 也吃得下。
+    // 必须在 QGuiApplication / 任何 QMediaPlayer 之前设置，插件加载时读取。
+    if (qEnvironmentVariableIsEmpty("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",");
+#endif
+
     QGuiApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("Furui"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("furui.local"));

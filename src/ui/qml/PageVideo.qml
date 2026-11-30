@@ -23,8 +23,13 @@ Item {
     property bool descExpanded: false
     property real pendingSeek: -1
     property real playbackRate: 1.0
+    // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
+    property bool dashAudio: false
 
     signal backRequested()
+    // 名字不能用 fullscreenChanged：property bool fullscreen 自动生成的
+    // 变更信号就叫 fullscreenChanged，重名会导致 QML 引擎拒绝加载整页
+    signal fullscreenToggled(bool on)
 
     readonly property bool wide: width >= 900 && !fullscreen
     readonly property real playerWidth: fullscreen ? width : (wide ? Math.round(width * 0.66) : width)
@@ -37,22 +42,36 @@ Item {
     onBvidChanged: if (bvid !== "") Bili.loadVideo(bvid)
 
     // ---------------- 播放器 ----------------
+    // 主播放器：单文件模式播完整 mp4（有声音）；DASH 模式播视频轨（无音轨，静音）
     MediaPlayer {
         id: player
-        audioOutput: AudioOutput { id: audioOutput; volume: 1.0 }
+        audioOutput: AudioOutput { id: mainAudio; volume: page.dashAudio ? 0 : 1.0 }
         videoOutput: videoOut
         playbackRate: page.playbackRate
 
-        onPositionChanged: page.posMs = position
+        onPositionChanged: {
+            page.posMs = position
+            page.syncAudio()
+        }
         onDurationChanged: page.durMs = duration
+
+        // 音频轨跟随主播放器的状态走（play / pause / stop 全在这联动）
+        onPlaybackStateChanged: {
+            if (playbackState === MediaPlayer.PlayingState) {
+                if (page.dashAudio && audioPlayer.source.toString() !== "")
+                    audioPlayer.play()
+                page.pokeControls()
+            } else if (playbackState === MediaPlayer.PausedState) {
+                if (audioPlayer.playbackState === MediaPlayer.PlayingState)
+                    audioPlayer.pause()
+            } else if (playbackState === MediaPlayer.StoppedState) {
+                audioPlayer.stop()
+            }
+        }
 
         // 自动播放（onPlayResolved / autoPlay）不走 togglePlay()，不会调用
         // pokeControls()，导致 hideTimer 从没启动、控制层常驻不隐藏。
         // 进入播放态时统一启动一次隐藏计时，手动播放时重复 restart 也无副作用。
-        onPlaybackStateChanged: {
-            if (playbackState === MediaPlayer.PlayingState)
-                page.pokeControls()
-        }
 
         onMediaStatusChanged: {
             if (mediaStatus === MediaPlayer.LoadedMedia) {
@@ -68,6 +87,16 @@ Item {
         }
 
         onErrorOccurred: (error, errorString) => console.log("[player]", errorString)
+    }
+
+    // DASH 音频轨播放器：只出声不渲染画面，与主播放器共用倍速，
+    // 位置靠 syncAudio() 漂移校正对齐
+    MediaPlayer {
+        id: audioPlayer
+        audioOutput: AudioOutput { volume: 1.0 }
+        playbackRate: page.playbackRate
+
+        onErrorOccurred: (error, errorString) => console.log("[audio]", errorString)
     }
 
     Connections {
@@ -110,6 +139,11 @@ Item {
             if (page.posMs > 2000)
                 page.pendingSeek = page.posMs
 
+            // DASH：视频轨静音渲染 + 音频轨单独播；单文件：一条流带音轨
+            page.dashAudio = result.audioUrl !== undefined
+                    && String(result.audioUrl || "").length > 0
+            audioPlayer.stop()
+            audioPlayer.source = page.dashAudio ? String(result.audioUrl) : ""
             player.source = result.url
             player.play()
         }
@@ -130,7 +164,10 @@ Item {
         posMs = 0
         durMs = 0
         danmakuItems = []
+        dashAudio = false
         player.stop()
+        audioPlayer.stop()
+        audioPlayer.source = ""
         Bili.resolvePlay(page.bvid, pages[index].cid, Settings.quality)
         if (Settings.danmakuEnabled)
             Bili.loadDanmaku(pages[index].cid)
@@ -140,32 +177,65 @@ Item {
         if (pages && pageIndex + 1 < pages.length) {
             playPage(pageIndex + 1)
         } else {
+            // EndOfMedia 时 playbackState 已是 StoppedState，联动分支会停音频，
+            // 这里再显式停一次兜底（音频轨偶尔比视频轨长一两秒）
+            audioPlayer.stop()
             controlsVisible = true
         }
     }
 
     function togglePlay() {
-        if (player.playbackState === MediaPlayer.PlayingState)
+        if (player.playbackState === MediaPlayer.PlayingState) {
             player.pause()
-        else
+            if (dashAudio)
+                audioPlayer.pause()
+        } else {
             player.play()
+            if (dashAudio)
+                audioPlayer.play()
+        }
         pokeControls()
+    }
+
+    // 音画同步：DASH 分离播放时音频轨可能漂移（网络抖动 / 各自缓冲），
+    // 偏差超过 300ms 就硬拉齐。onPositionChanged 里每次都会调，代价可忽略。
+    function syncAudio() {
+        if (!dashAudio || audioPlayer.source.toString() === "")
+            return
+        if (player.playbackState !== MediaPlayer.PlayingState)
+            return
+        if (audioPlayer.playbackState !== MediaPlayer.PlayingState) {
+            audioPlayer.setPosition(Math.max(0, player.position))
+            return
+        }
+        if (Math.abs(audioPlayer.position - player.position) > 300)
+            audioPlayer.setPosition(Math.max(0, player.position))
     }
 
     function seekTo(ms) {
         player.setPosition(Math.max(0, ms))
         posMs = Math.max(0, ms)
+        if (dashAudio)
+            audioPlayer.setPosition(Math.max(0, ms))
         pokeControls()
     }
 
     function toggleFullscreen() {
         fullscreen = !fullscreen
         controlsVisible = true
-        if (Qt.platform.os === "android") {
-            var win = page.Window.window
-            if (win)
-                win.contentOrientation = fullscreen ? Qt.LandscapeOrientation : Qt.PrimaryOrientation
+        // 进真正的系统全屏：不然安卓的状态栏（时间/电量）一直占着顶上，
+        // 看起来就是「横屏全屏了还显示顶部的信息栏」
+        var win = page.Window.window
+        if (win) {
+            if (fullscreen)
+                win.showFullScreen()
+            else
+                win.showNormal()
+            if (Qt.platform.os === "android")
+                win.contentOrientation = fullscreen ? Qt.LandscapeOrientation
+                                                    : Qt.PrimaryOrientation
         }
+        fullscreenToggled(fullscreen)
     }
 
     function pokeControls() {
@@ -260,6 +330,48 @@ Item {
                     page.pokeControls()
             }
             onDoubleClicked: page.toggleFullscreen()
+        }
+
+        // 弹幕开关：常驻右上角，不随控制层淡出。之前只在底部工具条里有一个，
+        // 控制层 3.8 秒淡出后开关就跟着消失了，想关弹幕根本找不到入口。
+        Rectangle {
+            id: danmakuToggle
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.margins: Theme.px(12)
+            width: Theme.px(34)
+            height: Theme.px(34)
+            radius: Theme.px(9)
+            color: "#66000000"
+            border.width: 1
+            border.color: Settings.danmakuEnabled ? Theme.pink : "#55FFFFFF"
+
+            Text {
+                anchors.centerIn: parent
+                text: qsTr("弹")
+                color: Settings.danmakuEnabled ? "white" : "#88FFFFFF"
+                font.pixelSize: Theme.px(13)
+                font.bold: true
+            }
+
+            // 关闭时的斜线，跟底部工具条的划线样式一致
+            Rectangle {
+                visible: !Settings.danmakuEnabled
+                width: parent.width * 0.66
+                height: Theme.px(1.5)
+                color: "white"
+                anchors.centerIn: parent
+                rotation: -35
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                onClicked: {
+                    Settings.danmakuEnabled = !Settings.danmakuEnabled
+                    page.showToast(Settings.danmakuEnabled ? qsTr("弹幕已开启")
+                                                           : qsTr("弹幕已关闭"))
+                }
+            }
         }
 
         // 未开始播放时的提示
@@ -901,6 +1013,9 @@ Item {
                             qualityPopup.close()
                             page.posMs = 0
                             player.stop()
+                            audioPlayer.stop()
+                            audioPlayer.source = ""
+                            page.dashAudio = false
                             Bili.resolvePlay(page.bvid, page.currentPage ? page.currentPage.cid : 0, modelData.qn)
                         }
                     }

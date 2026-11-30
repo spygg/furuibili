@@ -173,7 +173,7 @@ Item {
 
                     Text {
                         width: parent.width
-                        text: qsTr("未登录时最高 720P，登录后可解锁更高清晰度")
+                        text: qsTr("720P 及以下走单文件链路；1080P 及以上走 DASH 音画分离（需登录解锁）")
                         color: Theme.faint
                         font.pixelSize: Theme.px(10)
                         wrapMode: Text.Wrap
