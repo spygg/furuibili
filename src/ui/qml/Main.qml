@@ -71,6 +71,12 @@ ApplicationWindow {
         overlay.push(loginComponent, {})
     }
 
+    // 排障用（--weblogin）：登录页 + 直接打开内置网页登录层
+    function openWebLogin() {
+        openLogin()
+        overlay.currentItem.openWebLogin()
+    }
+
     // 开放 API 用：/select-tab?index=N
     function selectTab(index) {
         const i = Number(index)

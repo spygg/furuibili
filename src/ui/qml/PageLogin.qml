@@ -25,6 +25,14 @@ Item {
         Account.loginWithPassword(accountText, passwordText)
     }
 
+    // 内置网页登录：密码登录被风控拦（-105）或用户主动选择时打开。
+    // WebView 是原生子窗口，必须由 Loader 整块创建/销毁。
+    function openWebLogin() {
+        if (!WebLogin.available)
+            return
+        webLoginLoader.active = true
+    }
+
     function switchMode(next) {
         if (mode === next)
             return
@@ -48,7 +56,13 @@ Item {
 
         function onLoginSucceeded() {
             page.passwordText = ""
+            webLoginLoader.active = false
             page.loggedIn()
+        }
+
+        // 密码登录回 -105：服务端要人机校验，自动切到官网页面（含验证码）
+        function onVerificationRequired() {
+            page.openWebLogin()
         }
     }
 
@@ -554,9 +568,56 @@ Item {
                                 onClicked: Qt.openUrlExternally("https://passport.bilibili.com/account/forget")
                             }
                         }
+
+                        // 网页登录入口：客户端表单提交对陌生设备可能要人机校验
+                        //（gaia/geetest 滑动拼图），官网页面里才能完成。平时密码
+                        // 表单能过；被拦（-105）时也会自动跳到这里。
+                        Rectangle {
+                            visible: WebLogin.available
+                            width: parent.width
+                            height: Theme.px(40)
+                            radius: height / 2
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Theme.pink
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: qsTr("打开官网页面登录（含验证码，推荐）")
+                                color: Theme.pinkDark
+                                font.pixelSize: Theme.px(12)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !Account.busy
+                                onClicked: page.openWebLogin()
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: qsTr("遇到「需要人机验证 / -105」时，点上面的按钮在官网页面里登录；"
+                                       + "密码在本机用服务端公钥（RSA）加密后提交，不会明文传输、不会保存。")
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(11)
+                            wrapMode: Text.Wrap
+                            lineHeight: 1.45
+                        }
                     }
                 }
             }
+        }
+    }
+
+    // ---------------- 内置网页登录（覆盖整页，Loader 整块创建/销毁） ----------------
+    Loader {
+        id: webLoginLoader
+        anchors.fill: parent
+        active: false
+        sourceComponent: CompWebLogin {
+            onFinished: webLoginLoader.active = false
+            onClosed: webLoginLoader.active = false
         }
     }
 }

@@ -24,6 +24,10 @@
 #include "core/theme.h"
 #include "core/updatechecker.h"
 #include "core/version.h"
+#include "core/weblogin.h"
+#if defined(BILI_HAVE_WEBVIEW)
+#include <QtWebView/qtwebviewfunctions.h>
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -68,6 +72,8 @@ int main(int argc, char *argv[])
                                    QStringLiteral("bvid"));
     QCommandLineOption settingsOption(QStringLiteral("settings"), QStringLiteral("打开设置页"));
     QCommandLineOption loginOption(QStringLiteral("login"), QStringLiteral("打开登录页"));
+    QCommandLineOption webLoginOption(QStringLiteral("weblogin"),
+                                      QStringLiteral("打开登录页并直接进入内置网页登录（排障用）"));
     QCommandLineOption maxOption(QStringLiteral("max"), QStringLiteral("窗口最大化启动"));
     QCommandLineOption downloadOption(QStringLiteral("download"),
                                       QStringLiteral("直接下载指定视频（BV 号）"),
@@ -97,9 +103,9 @@ int main(int argc, char *argv[])
                                        QStringLiteral("合并两段本地 DASH 分片后退出（video|audio|out）"),
                                        QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
-                       loginOption, maxOption, downloadOption, delayOption, logOption,
-                       apiPortOption, apiLanOption, apiTokenOption, pwdOption, resetOption,
-                       updateCheckOption, updateManifestOption, mergeTestOption});
+                       loginOption, webLoginOption, maxOption, downloadOption, delayOption,
+                       logOption, apiPortOption, apiLanOption, apiTokenOption, pwdOption,
+                       resetOption, updateCheckOption, updateManifestOption, mergeTestOption});
     parser.process(app);
 
     if (parser.isSet(mergeTestOption)) {
@@ -116,6 +122,16 @@ int main(int argc, char *argv[])
     }
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
+
+    // 内置网页登录（密码登录遇到验证码 / 风控时的出路）用的 WebView。
+    // 自编译 / 随包部署的 QtWebView 后端放在 <exe>/plugins/webview/，开发期
+    // Qt 默认插件路径指向安装目录（扫描的是 <路径>/<类型>，不带 plugins 中缀），
+    // 必须显式补一条；initialize() 必须在 QML 引擎创建之前调用。
+#if defined(BILI_HAVE_WEBVIEW)
+    QCoreApplication::addLibraryPath(QCoreApplication::applicationDirPath()
+                                     + QStringLiteral("/plugins"));
+    QtWebView::initialize();
+#endif
 
     MediaProxy proxy;
     AppSettings settings;
@@ -180,6 +196,7 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Bili"), &client);
     context->setContextProperty(QStringLiteral("Settings"), &settings);
     context->setContextProperty(QStringLiteral("Account"), &account);
+    context->setContextProperty(QStringLiteral("WebLogin"), WebLoginBridge::instance());
     context->setContextProperty(QStringLiteral("Download"), &download);
     context->setContextProperty(QStringLiteral("Api"), api);
     context->setContextProperty(QStringLiteral("Updater"), updater);
@@ -266,6 +283,9 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(loginOption))
         QMetaObject::invokeMethod(root, "openLogin");
+
+    if (parser.isSet(webLoginOption))
+        QMetaObject::invokeMethod(root, "openWebLogin");
 
     if (parser.isSet(downloadOption)) {
         root->setProperty("currentTab", 3);

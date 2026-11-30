@@ -55,6 +55,23 @@ qt_standard_project_setup(REQUIRES 6.5)
 # 失败只告警不阻断主构建，运行时自动回退单文件 MP4 下载。
 include(cmake/FuruiFfmpeg.cmake)
 
+# QtWebView（内置网页登录）：CI / 部分发行包可能没装该模块。缺失时桌面降级为
+# 「请改用扫码登录」提示；Android 上网页登录是密码登录验证码的唯一出口，缺了直接报错。
+find_package(Qt6 QUIET COMPONENTS WebView)
+if(Qt6WebView_FOUND)
+    set(BILI_WEBVIEW Qt6::WebView)
+    set(BILI_HAVE_WEBVIEW 1)
+elseif(ANDROID)
+    message(FATAL_ERROR "[webview] Android 构建需要 Qt6 WebView 模块（密码登录的验证码靠内置网页完成）")
+else()
+    set(BILI_WEBVIEW "")
+    message(STATUS "[webview] 未找到 Qt6 WebView 模块，内置网页登录不可用（保留扫码登录）")
+endif()
+
+# Windows / MinGW：Qt 官方二进制没编 WebView2 后端插件，这里自编译并随 exe 部署
+include(cmake/FuruiWebView2.cmake)
+furui_configure_webview2()
+
 qt_add_executable(FuruiBilibili
     ui/main.cpp
 
@@ -76,6 +93,8 @@ qt_add_executable(FuruiBilibili
     core/biliclient.cpp
     core/accountmanager.h
     core/accountmanager.cpp
+    core/weblogin.h
+    core/weblogin.cpp
     core/mediaproxy.h
     core/mediaproxy.cpp
     core/imageprovider.h
@@ -102,9 +121,13 @@ target_include_directories(FuruiBilibili PRIVATE
 target_link_libraries(FuruiBilibili PRIVATE
     Qt6::Core Qt6::Gui Qt6::Quick Qt6::QuickControls2
     Qt6::Network Qt6::Multimedia Qt6::Svg
+    ${BILI_WEBVIEW}
     ${BILI_ZLIB}
     ${BILI_FFMPEG_TARGETS}
 )
+if(BILI_HAVE_WEBVIEW)
+    target_compile_definitions(FuruiBilibili PRIVATE BILI_HAVE_WEBVIEW=1)
+endif()
 if(BILI_HAVE_FFMPEG)
     target_compile_definitions(FuruiBilibili PRIVATE BILI_HAVE_FFMPEG=1)
     target_include_directories(FuruiBilibili PRIVATE "${BILI_FFMPEG_INCLUDE}")
@@ -127,6 +150,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/CompBanner.qml
         ui/qml/CompDanmaku.qml
         ui/qml/CompPlayerBar.qml
+        ui/qml/CompWebLogin.qml
         ui/qml/CompCommentList.qml
         ui/qml/CompSwitch.qml
         ui/qml/CompSlider.qml
@@ -192,6 +216,10 @@ if(NOT ANDROID)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
 endif()
+
+# Windows / MinGW 下把自编译的 WebView2 后端插件与 WebView2Loader.dll
+# 部署到 exe 旁边（函数内部自判平台与可用性，Android/缺失时是空操作）
+furui_deploy_webview2(FuruiBilibili)
 
 # ---------------------------------------------------------------- Android ----
 if(ANDROID)

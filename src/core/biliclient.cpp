@@ -2125,6 +2125,35 @@ void BiliClient::clearSiteCookies()
     static_cast<PersistentCookieJar *>(m_cookies)->clearSiteCookies();
 }
 
+void BiliClient::importWebCookies(const QString &cookieString)
+{
+    if (!m_cookies || cookieString.trimmed().isEmpty())
+        return;
+
+    QList<QNetworkCookie> cookies;
+    const QStringList parts = cookieString.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const int eq = part.indexOf(QLatin1Char('='));
+        if (eq <= 0)
+            continue;
+        const QString name = part.left(eq).trimmed();
+        const QString value = part.mid(eq + 1).trimmed();
+        if (name.isEmpty() || value.isEmpty())
+            continue;
+        QNetworkCookie cookie(name.toUtf8(), value.toUtf8());
+        // CookieManager 返回的值是原样字符串（不做百分号解码），bilibili 的
+        // SESSDATA 含 %2C 等转义 —— 原样存罐子即可，与浏览器行为一致。
+        cookie.setDomain(QStringLiteral(".bilibili.com"));
+        cookie.setPath(QStringLiteral("/"));
+        cookies.append(cookie);
+    }
+
+    if (cookies.isEmpty())
+        return;
+    static_cast<PersistentCookieJar *>(m_cookies)->addCookies(cookies);
+    qInfo("[net] 从网页登录导入 %d 条 Cookie（含 HttpOnly 登录态）", cookies.size());
+}
+
 QVariantList BiliClient::snapshot(const QString &name, int limit) const
 {
     const VariantListModel *model = nullptr;

@@ -121,6 +121,10 @@ public:
     void prepareRequest(QNetworkRequest &request) const { prepare(request); }
     QString cookieValue(const QString &name) const;
     void clearSiteCookies();
+    // 内置网页登录的回程：把平台原生 CookieManager 读到的整串 Cookie
+    // （"name=value; name2=value2"，含 HttpOnly 的 SESSDATA）解析后写进罐子。
+    // Cookie 一律落到 .bilibili.com 域，同名旧值由 addCookies() 去重覆盖。
+    void importWebCookies(const QString &cookieString);
 
     Q_INVOKABLE void refreshHome();
     Q_INVOKABLE void loadMoreHome();

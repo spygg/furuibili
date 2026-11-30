@@ -324,6 +324,20 @@ void AccountManager::setLoginError(const QString &message)
     emit loginErrorChanged();
 }
 
+// ------------------------------------------------------- 内置网页登录 ----
+// 网页登录页（CompWebLogin）在平台原生 CookieManager 里轮询到 SESSDATA 后，
+// 把整串 Cookie 交进来：写罐 → 刷新登录态。之后 loginSucceeded 走既有的
+// 收藏夹同步 / 界面刷新流程。
+void AccountManager::importWebCookies(const QString &cookieString)
+{
+    if (!m_client || cookieString.trimmed().isEmpty())
+        return;
+
+    qInfo("[login] 收到网页登录 Cookie 串（长度 %d）", cookieString.size());
+    m_client->importWebCookies(cookieString);
+    afterLoginSuccess(QStringLiteral("网页"));
+}
+
 void AccountManager::afterLoginSuccess(const QString &source)
 {
     qInfo("[login] %s登录成功，刷新账号信息", qUtf8Printable(source));
@@ -435,9 +449,13 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
                 if (text.isEmpty())
                     text = tr("登录失败（code=%1）").arg(code);
                 // 常见错误给出可操作的提示，别只丢一个数字给用户
-                if (code == -105)
-                    text = tr("哔哩哔哩要求验证码校验（-105），客户端内无法完成，请改用扫码登录");
-                else if (code == -629)
+                if (code == -105) {
+                    // 人机校验（gaia/geetest）没有公开的本地实现，让 QML 打开
+                    // 内置网页登录页，用户在官网页面里完成登录后 Cookie 自动回传。
+                    emit verificationRequired();
+                    text = tr("本次登录需要人机校验，已为你打开官网登录页 —— "
+                              "在网页里完成登录（含验证码）后会自动返回，也可改用扫码登录");
+                } else if (code == -629)
                     text = tr("账号状态异常（-629），请到官网处理后再登录");
                 else if (code == -400)
                     text = tr("请求被拒绝（-400），可能是密码加密或风控校验未通过");

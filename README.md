@@ -31,7 +31,8 @@
 | 弹幕 | `v1/dm/list.so`（deflate 压缩的 XML），三档 lane 滚动渲染，可调不透明度与字号 |
 | 评论 / 相关推荐 | `v2/reply`（含楼中楼结构）、`archive/related` |
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |
-| 账号密码登录 | 与官网同一套流程：`passport-login/web/key` 取 RSA 公钥 → 本机 `PKCS#1 v1.5` 加密「密码 + hash」→ `passport-login/web/login`。RSA 是自带的 base-2^16 大整数实现（`core/rsa.h`），不依赖 OpenSSL；密码不落盘，`-105`（服务端要求验证码）会明确提示改用扫码 |
+| 账号密码登录 | 与官网同一套流程：`passport-login/web/key` 取 RSA 公钥 → 本机 `PKCS#1 v1.5` 加密「密码 + hash」→ `passport-login/web/login`。RSA 是自带的 base-2^16 大整数实现（`core/rsa.h`），不依赖 OpenSSL；密码不落盘。服务端返回 `-105`（要求人机校验）时自动切到内置网页登录 |
+| 内置网页登录 | 密码登录遇 `-105`（gaia/geetest 行为式验证，无公开本地实现）时的出路：内嵌 QtWebView 加载 `passport.bilibili.com/login` 官网页，用户在真实页面里完成登录（含验证码）；登录态 SESSDATA 是 HttpOnly，从平台原生 CookieManager 读回（Android 走 JNI，Windows 走自编译 WebView2 后端的 Cookie 桥），写入应用 Cookie 罐后自动刷新。Cookie 读取是「异步取数 + 缓存」，轮询路径零阻塞（同步等待会在页面加载繁忙时与 WebView2 线程竞争，UCRT abort → 进程无提示终止，实测踩过） |
 | 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui-YYYYMMDD.log`（8 MB 轮转）；Android 同步输出到 logcat |
 | 开放 API | 本机 HTTP/JSON 服务（默认 `127.0.0.1:23330`）：`/status` `/logs` `/history` `/favorites` `/downloads` `/recommend` 等读接口，`/refresh` `/search` `/open-video` `/download` 等控制接口，自带网页控制台；局域网模式强制令牌鉴权 |
 | 风控兜底 | 请求前先播撒 `buvid3/buvid4`（`finger/spi`），推荐流失败先重取 buvid 重试一次，仍失败自动退到「热门」——新装设备不会再出现「首页空着一直转圈」 |
@@ -107,7 +108,8 @@ src\scripts\build_android.bat        # Windows 主机
     │   ├── rsa.h                      # 自带 RSA(PKCS#1 v1.5)，密码登录用
     │   ├── platformadapter.{h,cpp}    # 平台适配：无边框/标题栏风格/拖动缩放
     │   ├── biliclient.{h,cpp}         # Web 接口客户端 + 持久化 Cookie 罐
-    │   ├── accountmanager.{h,cpp}     # 扫码 / 密码登录 / 登录态 / 登出
+    │   ├── accountmanager.{h,cpp}     # 扫码 / 密码登录 / 内置网页登录 / 登录态 / 登出
+    │   ├── weblogin.{h,cpp}           # 内置网页登录桥：Android JNI / Windows WebView2 Cookie 桥
     │   ├── wbisigner.{h,cpp}          # WBI 签名
     │   ├── mediaproxy.{h,cpp}         # 本地 HTTP 中转（补 Referer、透传 Range）
     │   ├── imageprovider.{h,cpp}      # image://bili 异步封面 + image://qr 二维码
@@ -245,6 +247,12 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 - Windows 需要 Git Bash 和与 Qt 配套的 MinGW `gcc.exe`。脚本用 `MSYS=winsymlinks:lnk` + in-tree 构建绕开符号链接/out-of-tree 限制，不需要 nasm/yasm；
 - 只启用 `mov` demuxer、`mp4` muxer、`aac_adtstoasc` BSF 与 `file,pipe,fd` protocol，全程 stream copy，不重新编码。
 
+内置网页登录的桌面 WebView2 后端（Windows / MinGW）：
+
+- Qt 官方 MinGW 二进制没有编 WebView2 后端插件（`webview_webview2_plugin = -1`），工程随仓库分发插件源码（`src/platform/windows/webview2-plugin/`，复制自 Qt 6.11.x 并加了 Cookie 桥与健壮性修复）与 WebView2 SDK（`src/thirdparty/webview2/`）；
+- `src/cmake/FuruiWebView2.cmake` 在 Windows / MinGW / Qt 6.11.x 下自编译插件并随 exe 部署到 `plugins/webview/`，其余环境跳过；MSVC 套件自带该后端，Android 走系统 WebView 后端，都不需要；
+- Cookie 桥导出 `furui_webview2_cookies` C 接口（`QLibrary::resolve` 调用，避免跨 DLL 依赖 Qt 私有 C++ ABI），主程序用它读 HttpOnly 登录态。
+
 下载策略：
 
 1. 有 FFmpeg：请求 `fnval=16`，依次下载 fMP4 视频轨与音频轨，再 remux 成普通 MP4；
@@ -268,7 +276,7 @@ Android 也用同一份源码做 NDK 交叉编译：`src/scripts/build_ffmpeg_an
 - **Android 正式包只含 arm64-v8a**：x86_64 仅供模拟器回归；armeabi-v7a / x86 的 FFmpeg 脚本已支持，但当前 Release 流程没有为这两个 ABI 出包。
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
-- **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
+- **密码登录的验证码走内置网页**：哔哩哔哩对陌生设备的密码登录常返回 `-105`，其人机校验是 gaia/geetest 行为式挑战（滑动拼图），客户端本地做不了；此时（或用户主动选择时）会打开内嵌的官网登录页完成登录，登录态自动回传。`data.status == 2`（需要手机验证）仍提示改用扫码。桌面端依赖自编译的 WebView2 后端插件（`platform/windows/webview2-plugin/`，仅 Qt 6.11.x 可编），缺插件的环境自动隐藏网页登录入口、保留扫码链路。
 - **移动端验证进度**：v1.2.0 装机后曾因 APK 缺 OpenSSL 导致所有 https 失败（已修，见上方「需要自备 Android 版 OpenSSL」）。修复后在 API 36 / x86_64 模拟器上跑过完整走查：推荐流与封面、榜单、搜索、登录二维码与密码表单、播放/弹幕/返回、后台播放、开放的 22 个 HTTP 端点、在线升级检查全部通过。v1.2.0 已于 CI 正式发版（Windows / Linux / macOS / Android 四个资产齐全），**系统安装器仍未端到端验证**：需在真机上从 Release 下载并确认 `FileProvider` 拉起安装器这一环。
 - **在线升级的桌面端不自动替换程序**：发布物是压缩包，程序只负责下载并打开所在目录，覆盖正在运行的 exe 由用户自己完成（Windows 也锁不住已运行的 exe，自动替换风险更大）。
 - **Android 覆盖安装要求签名一致**：CI 与本地打包都用仓库里的固定 debug keystore，换成别的签名会装不上，安装器只会给一句含糊的「应用未安装」。

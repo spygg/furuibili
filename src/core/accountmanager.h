@@ -68,6 +68,9 @@ public:
     Q_INVOKABLE void startQrLogin();     // 出码并开始轮询
     Q_INVOKABLE void cancelQrLogin();    // 停止轮询（离开登录页时调）
     Q_INVOKABLE void loginWithPassword(const QString &account, const QString &password);
+    // 内置网页登录的回程：QML 从平台原生 CookieManager 读到整串 Cookie 后交进来，
+    // 解析写罐 → 刷新登录态 → 发 loginSucceeded。
+    Q_INVOKABLE void importWebCookies(const QString &cookieString);
     Q_INVOKABLE void logout();
 
 signals:
@@ -77,6 +80,9 @@ signals:
     void loginErrorChanged();
     void loginSucceeded();
     void errorOccurred(const QString &message);
+    // 密码登录被风控拦下（-105 要人机校验）：QML 收到后自动打开内置网页登录页。
+    // B 站的校验是 gaia/geetest 行为式挑战，本地表单过不去，只有官网页面过得去。
+    void verificationRequired();
 
 private:
     void requestQrCode();
