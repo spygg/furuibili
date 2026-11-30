@@ -254,6 +254,13 @@ FFmpeg 的文件 IO 走 `QFile` + 自定义 `AVIOContext`，不使用 `fopen`，
 
 Android 也用同一份源码做 NDK 交叉编译：`src/scripts/build_ffmpeg_android.sh` 按 `ANDROID_ABI` 生成 `build_output/ffmpeg-android/<abi>/`，CMake configure 阶段自动调用；产物是静态 `.a`，直接链进 `libFuruiBilibili_<abi>.so`，不在 APK 里额外增加 `.so`。目前 arm64-v8a（正式包）与 x86_64（模拟器）均已构建通过，脚本也支持 armeabi-v7a / x86，但当前 Release 只打 arm64-v8a。
 
+> **CI 发布包不带 FFmpeg**：GitHub Actions 的 runner 上，configure 阶段执行
+> `FuruiFfmpeg.cmake` 的 `execute_process`（自编译 FFmpeg）会报 CMake Error，
+> 所以发布 workflow 传了 `-DBILI_AUTO_BUILD_FFMPEG=OFF`（Android 同理走
+> `BILI_ANDROID_FFMPEG=OFF`）。Release 里四个产物因此都走上面第 2 条「单文件 MP4」
+> 回退路径；本地构建默认仍开启自编译。要让线上包恢复 DASH 合并，需先修 runner 上的
+> FFmpeg 自编译。
+
 ## 已知限制
 
 - **未登录时最高 720P**：`playurl` 对游客只给到 720P，登录后可请求更高清晰度，但 1080P+ 需要大会员账号。
@@ -261,7 +268,7 @@ Android 也用同一份源码做 NDK 交叉编译：`src/scripts/build_ffmpeg_an
 - **下载目录是应用可写目录**：桌面为「视频/福瑞哔哩哔哩」，Android 为 `/storage/emulated/0/Android/data/cn.furui.bilibili/files/Movies/福瑞哔哩哔哩`（免存储权限）。Android 10+ 的分区存储下，写公共 `Movies` 目录必须走 MediaStore，Qt 没有对应封装，暂未实现。
 - **`ranking/v2` 与 `popular/series/one` 对游客返回 `-352`**（风控），所以首页轮播复用推荐流、全站榜单走 `popular`，不是数据缺失。推荐流本身也可能被风控：代码会先补 `buvid3`、失败重取 buvid 重试一次，最后退到热门兜底。
 - **密码登录可能被要求图形/短信验证**：哔哩哔哩对陌生 IP 的密码登录常返回 `-105`（验证码错误）或 `data.status == 2`（需要手机验证），这两种情况客户端都做不了，界面会直接提示改用扫码登录 —— 扫码这条链路不受影响。
-- **移动端验证进度**：v1.2.0 装机后曾因 APK 缺 OpenSSL 导致所有 https 失败（已修，见上方「需要自备 Android 版 OpenSSL」）。修复后在 API 36 / x86_64 模拟器上跑过完整走查：推荐流与封面、榜单、搜索、登录二维码与密码表单、播放/弹幕/返回、后台播放、开放的 22 个 HTTP 端点、在线升级检查全部通过。**系统安装器仍未端到端验证**：线上 v1.2.0 的 Release 资产尚不存在（CI 未在真实 runner 发版），没有可供下载的包来触发安装流程；正式发版后需在真机上确认 `FileProvider` 拉起安装器这一环。
+- **移动端验证进度**：v1.2.0 装机后曾因 APK 缺 OpenSSL 导致所有 https 失败（已修，见上方「需要自备 Android 版 OpenSSL」）。修复后在 API 36 / x86_64 模拟器上跑过完整走查：推荐流与封面、榜单、搜索、登录二维码与密码表单、播放/弹幕/返回、后台播放、开放的 22 个 HTTP 端点、在线升级检查全部通过。v1.2.0 已于 CI 正式发版（Windows / Linux / macOS / Android 四个资产齐全），**系统安装器仍未端到端验证**：需在真机上从 Release 下载并确认 `FileProvider` 拉起安装器这一环。
 - **在线升级的桌面端不自动替换程序**：发布物是压缩包，程序只负责下载并打开所在目录，覆盖正在运行的 exe 由用户自己完成（Windows 也锁不住已运行的 exe，自动替换风险更大）。
 - **Android 覆盖安装要求签名一致**：CI 与本地打包都用仓库里的固定 debug keystore，换成别的签名会装不上，安装器只会给一句含糊的「应用未安装」。
 - **只适配竖屏/横屏两种系统朝向**：不监听 `orientation` 做旋转动画，靠窗口尺寸变化自然重排。
