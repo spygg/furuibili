@@ -19,13 +19,24 @@ find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
     set(BILI_ZLIB ZLIB::ZLIB)
 else()
+    # CI 的 Ubuntu runner 没装 zlib1g-dev、Windows/MinGW 的 sysroot 也不在 CMake
+    # 默认搜索路径里，原来只找 Qt/Tools 下那一条 MinGW 路径，两平台都会直接
+    # FATAL_ERROR。这里补上从 CMAKE_CXX_COMPILER 反推工具链 sysroot 的候选，
+    # 并在失败时把搜过哪些路径打出来，方便从 CI 日志一眼定位。
     get_filename_component(_qt_prefix "${Qt6_DIR}/../../../.." ABSOLUTE)
     get_filename_component(_qt_root "${_qt_prefix}/.." ABSOLUTE)
+    get_filename_component(_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_toolchain_root "${_cxx_dir}/.." ABSOLUTE)
     file(GLOB _zlib_libs
         "${_qt_root}/Tools/*/x86_64-w64-mingw32/lib/libz.a"
+        "${_toolchain_root}/x86_64-w64-mingw32/lib/libz.a"
+        "${_toolchain_root}/lib/libz.a"
         "$ENV{MINGW_PREFIX}/lib/libz.a")
+    message(STATUS "zlib fallback: qt_root=${_qt_root} toolchain=${_toolchain_root}"
+                   " MINGW_PREFIX=$ENV{MINGW_PREFIX} hits=${_zlib_libs}")
     if(NOT _zlib_libs)
-        message(FATAL_ERROR "zlib not found (needed for danmaku inflate)")
+        message(FATAL_ERROR "zlib not found (needed for danmaku inflate); searched under "
+                            "${_qt_root}/Tools/*, ${_toolchain_root} and MINGW_PREFIX")
     endif()
     list(GET _zlib_libs 0 _zlib_lib)
     get_filename_component(_zlib_libdir "${_zlib_lib}" DIRECTORY)
