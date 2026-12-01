@@ -358,11 +358,13 @@ jobs:
       - name: Save Android Qt kit path
         run: echo "QT_ANDROID_KIT=${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/android_arm64_v8a" >> "$GITHUB_ENV"
 
-      # qtwebview（内置网页登录的后端）单独补装，失败只告警：
-      # 它属于「有更好、没有也能用」的模块，绝不能因为一个可选模块把整条发版线拖死
-      # （v1.3.0 第一次发版就是这么挂的）。失败时 CMake 侧降级
-      # （BILI_HAVE_WEBVIEW=0，登录页隐藏网页登录入口），APK 仍然能出。
-      - name: Install QtWebView module (best effort)
+      # qtwebview（内置网页登录后端）是**必需项**，不是可选项：
+      # 登录页的验证码场景只能走网页登录，缺了它车机（无摄像头）等设备直接没法登录。
+      #
+      # 这一步仍然独立于上面的 kit 安装，原因只有一个：失败时能给出「哪一环挂了」，
+      # 而不是让整步 kit 安装甩一个 curl 错误。是否放行由下一步的 gate 决定。
+      - name: Install QtWebView module
+        id: qt_webview
         continue-on-error: true
         shell: bash
         run: |
@@ -371,10 +373,31 @@ jobs:
                 --version "$QT_VERSION" \
                 --outdir "${{ runner.temp }}/Qt" \
                 --components WebView; then
+            echo "QT_WEBVIEW_OK=1" >> "$GITHUB_ENV"
             echo "::notice::qtwebview 已并入 Android 套件，本次 APK 支持内置网页登录"
           else
-            echo "::warning::qtwebview 安装失败：本次 APK 不含内置网页登录（仅扫码登录），构建继续"
+            echo "QT_WEBVIEW_OK=0" >> "$GITHUB_ENV"
+            echo "::warning::qtwebview 安装失败（详见上一步日志）"
           fi
+
+      # 默认硬性要求 qtwebview：缺它就不发版，宁可不出包也不发一个登录不了的包。
+      # 紧急情况（Qt 镜像整站故障又必须发版）在仓库 Variables 里把
+      # ALLOW_APK_WITHOUT_WEBVIEW 设为 true 即可放行，APK 会降级为「仅扫码登录」。
+      #
+      # 注意：scripts/install_qt_mirror.sh 的 WebView 组件自带校验
+      #（sha1 + Qt6WebViewConfig.cmake 存在性），所以 OK=1 表示文件确实齐全。
+      - name: Verify QtWebView module
+        if: env.QT_WEBVIEW_OK != '1'
+        shell: bash
+        run: |
+          if [ "${{ vars.ALLOW_APK_WITHOUT_WEBVIEW }}" = "true" ]; then
+            echo "::warning::按仓库变量 ALLOW_APK_WITHOUT_WEBVIEW 放行：本次 APK 不含内置网页登录（仅扫码）"
+            exit 0
+          fi
+          echo "::error::qtwebview 未安装成功，拒绝构建「登录不了」的 APK。"
+          echo "::error::排查：本地执行 bash src/scripts/install_qt_mirror.sh --version $QT_VERSION --outdir /tmp/Qt --components WebView"
+          echo "::error::确需紧急发版，请在仓库 Variables 里设 ALLOW_APK_WITHOUT_WEBVIEW=true。"
+          exit 1
 
       # 交叉编译 host kit（QT_HOST_PATH）也走镜像脚本：aqtinstall 对 6.11 的 desktop
       # 新布局（linux_x64/desktop/qt6_6111/qt6_6111/，解包到 gcc_64/）支持不全，

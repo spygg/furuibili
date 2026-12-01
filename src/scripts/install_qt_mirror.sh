@@ -20,7 +20,7 @@
 #   # 产物：<outdir>/<ver>/android_arm64_v8a（arm64-v8a 全套 + qtmultimedia）
 #
 #   install_qt_mirror.sh --version 6.11.1 --outdir "$RUNNER_TEMP/Qt" --components WebView
-#   # 追加 qtwebview（内置浏览器后端，可选：装不上只影响网页登录，降级扫码）
+#   # 追加 qtwebview（内置浏览器后端）。本项目 CI 把它当必需项，缺就不发版。
 #
 #   install_qt_mirror.sh --version 6.11.1 --outdir "$RUNNER_TEMP/Qt" --components HostLinux
 #   # 产物：<outdir>/<ver>/gcc_64（Linux host kit，供 Android 交叉编译作 QT_HOST_PATH）
@@ -44,8 +44,9 @@ OUTDIR=''
 COMPONENTS_ARG=''
 MIRROR='https://download.qt.io/online/qtsdkrepository'
 # Android=基础 arm64-v8a kit；Multimedia=qtmultimedia（播放/弹幕音视频依赖）。
-# WebView 不放进默认集：本项目的网页登录是「有更好、没有也能用」的能力，
-# CI 里单独一步装，失败只告警（CMake 侧 BILI_HAVE_WEBVIEW=0 降级）。
+# WebView 仍不放进这里的默认集：脚本是通用工具，默认值只求「能配能编」。
+# 但本项目的发版流水线把 WebView 当**必需项**——单独一步装，再由 workflow 的
+# gate 决定成败（缺它登录页只能扫码，车机无摄像头时直接登录不了）。
 COMPONENTS='Android,Multimedia'
 RETRIES=3
 

@@ -66,11 +66,17 @@ qt_standard_project_setup(REQUIRES 6.5)
 # 失败只告警不阻断主构建，运行时自动回退单文件 MP4 下载。
 include(cmake/FuruiFfmpeg.cmake)
 
-# QtWebView（内置网页登录）：CI / 部分发行包可能没装该模块。
-# Android 上网页登录是密码登录验证码的唯一出口，缺了就只剩扫码登录 —— 但这是
-# 「功能降级」，不应该让整个包编不出来（v1.3.0 就是这么发的版：少装一个可选模块
-# 直接把 Android job 拖挂，tag 有了、Release 没有）。所以这里只告警，
-# BILI_HAVE_WEBVIEW=0，QML 侧按 Platform.webViewAvailable 把入口藏掉。
+# QtWebView（内置网页登录）：Android 上这是密码登录验证码的唯一出口，缺了就只剩
+# 扫码登录（车机没摄像头等于登录不了）。
+#
+# 这里仍按「可选」处理，但**只为本机构建兜底**：CI 侧已经把它改成硬性要求
+#（.github/workflows/release.yml 的 Verify QtWebView module 步骤，缺了直接 fail），
+# 所以正式发布的 APK 一定带它。本地少装模块时降级成 BILI_HAVE_WEBVIEW=0，
+# QML 侧按 Platform.webViewAvailable 把网页登录入口藏掉，不至于编不出来。
+#
+# 历史教训：v1.3.0 第一次发版就是因为「装一个可选模块失败」把整个 Android job
+# 拖挂，tag 有了、Release 没有。现在的做法是——模块缺了要拦，但拦在专门的 gate
+# 步骤上，日志能一眼看出是哪一环。
 find_package(Qt6 QUIET COMPONENTS WebView)
 if(Qt6WebView_FOUND)
     set(BILI_WEBVIEW Qt6::WebView)
@@ -79,7 +85,8 @@ elseif(ANDROID)
     set(BILI_WEBVIEW "")
     set(BILI_HAVE_WEBVIEW 0)
     message(WARNING "[webview] 缺少 Qt6 WebView 模块：本包不支持内置网页登录（验证码场景需扫码登录）。"
-                    "构建 Android 包请确保 Qt 套件安装了 qtwebview。")
+                    "本机构建请在 Qt Maintenance Tool 里给 Android 套件勾上 qtwebview；"
+                    "CI 会因缺少该模块直接失败，这是刻意的。")
 else()
     set(BILI_WEBVIEW "")
     set(BILI_HAVE_WEBVIEW 0)
