@@ -1083,7 +1083,10 @@ Item {
 
                                 Text {
                                     anchors.centerIn: parent
-                                    text: qsTr("打开所在目录")
+                                    // Android 的安装包在应用私有目录，文件管理器进不去，
+                                    // 这个按钮退化成「复制路径」（见 updatechecker.cpp）
+                                    text: Qt.platform.os === "android" ? qsTr("复制路径")
+                                                                       : qsTr("打开所在目录")
                                     color: Theme.sub
                                     font.pixelSize: Theme.px(11)
                                 }

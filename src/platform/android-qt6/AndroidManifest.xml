@@ -12,7 +12,21 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <!-- 在线升级：Android 8.0 起，应用要拉起系统安装器装 APK 必须声明这条权限，
+         否则 PackageInstaller 会直接拒绝（表现为点「安装更新」后安装器闪一下就没了，
+         或提示「不允许安装未知应用」，且无从判断原因）。声明后用户仍可能在系统设置里
+         关掉「安装未知应用」，那种情况安装器会给出引导，属于用户侧开关。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- %%INSERT_FEATURES -->
+
+    <!-- Android 11+ 的包可见性：在线升级要问 PackageManager「谁能处理 APK 安装意图」，
+         不声明这一段时 queryIntentActivities 会被过滤成空，只能退回系统选择器。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
 
     <!-- 车机中控屏普遍被判定为 xlarge，缺这一项时部分 ROM 会拒绝安装或强制兼容模式
          （界面被缩到一个小窗口里，横屏布局完全失效） -->

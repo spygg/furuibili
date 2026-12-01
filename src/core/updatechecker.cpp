@@ -11,6 +11,10 @@
 #include "version.h"
 
 #include <QDesktopServices>
+#ifdef Q_OS_ANDROID
+#include <QClipboard>
+#include <QGuiApplication>
+#endif
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -161,33 +165,184 @@ bool looksLikeAsset(const QByteArray &head)
 }
 
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+// 各家 ROM 的系统包安装器包名不同，先按已知列表探测（原生 / GSI 是
+// com.android.packageinstaller，Google 版带 google 前缀，国内 ROM 各有前缀）。
+QString findInstallerPackage(const QJniObject &context)
+{
+    static const QStringList known = {
+        QStringLiteral("com.android.packageinstaller"),
+        QStringLiteral("com.google.android.packageinstaller"),
+        QStringLiteral("com.miui.packageinstaller"),
+        QStringLiteral("com.huawei.android.packageinstaller"),
+        QStringLiteral("com.oplus.packageinstaller"),
+        QStringLiteral("com.coloros.packageinstaller"),
+        QStringLiteral("com.samsung.android.packageinstaller"),
+        QStringLiteral("com.android.packageinstaller2"),
+    };
+    QJniObject pm = context.callObjectMethod("getPackageManager",
+                                             "()Landroid/content/pm/PackageManager;");
+    if (!pm.isValid())
+        return QString();
+    for (const QString &name : known) {
+        QJniObject info = pm.callObjectMethod(
+            "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+            QJniObject::fromString(name).object<jstring>(), jint(0));
+        QJniEnvironment env;
+        // 没装会抛 NameNotFoundException，清掉即可（不清下一次 JNI 调用会崩）
+        if (env.checkAndClearExceptions())
+            continue;
+        if (info.isValid())
+            return name;
+    }
+    return QString();
+}
+
+// 已知列表没命中时，直接问 PackageManager「谁能处理这个 APK 意图」，
+// 取包名里带 packageinstaller 的那个。清单里的 <queries> 保证这里看得见系统安装器，
+// 否则 Android 11+ 的包可见性会把结果过滤成空。
+QString installerFromQuery(const QJniObject &context, const QJniObject &intent)
+{
+    QJniObject pm = context.callObjectMethod("getPackageManager",
+                                             "()Landroid/content/pm/PackageManager;");
+    if (!pm.isValid())
+        return QString();
+    QJniObject list = pm.callObjectMethod("queryIntentActivities",
+                                          "(Landroid/content/Intent;I)Ljava/util/List;",
+                                          intent.object(), jint(0));
+    QJniEnvironment env;
+    if (env.checkAndClearExceptions() || !list.isValid())
+        return QString();
+    const jint n = list.callMethod<jint>("size", "()I");
+    QStringList pkgs;
+    for (jint i = 0; i < n; ++i) {
+        QJniObject ri = list.callObjectMethod("get", "(I)Ljava/lang/Object;", i);
+        if (!ri.isValid())
+            continue;
+        QJniObject ai = ri.getObjectField("activityInfo", "Landroid/content/pm/ActivityInfo;");
+        if (!ai.isValid())
+            continue;
+        const QString p = ai.getObjectField("packageName", "Ljava/lang/String;").toString();
+        if (!p.isEmpty() && !pkgs.contains(p))
+            pkgs << p;
+    }
+    for (const QString &p : pkgs) {
+        if (p.contains(QLatin1String("packageinstaller"), Qt::CaseInsensitive))
+            return p;
+    }
+    // 只有一个候选（没有第三方 APK 管理器抢注）时也可以直接指定
+    return pkgs.size() == 1 ? pkgs.first() : QString();
+}
+
 // Android 7+ 不允许 file:// 跨应用共享，必须经 FileProvider 转 content://。
 // authority 用运行时包名拼（manifest 里声明的是 ${applicationId}.qtprovider），
 // 写死包名会在改 applicationId 后找不到 provider。
-bool installApk(const QString &path)
+//
+// 每一步失败都要写清楚原因：这条链路上任何一环出错（provider 没配上、路径不在
+// 白名单、缺 REQUEST_INSTALL_PACKAGES、ROM 没有安装器）在界面上都是同一句
+// 安装结果。必须区分「已拉起安装器」和「缺安装未知应用授权」——后者系统只会弹
+// 一句「出于安全考虑…」再给个「设置」按钮，用户多半直接按取消，看起来就是安装失败。
+enum class InstallResult { Started, NeedPermission, Failed };
+
+// 直接跳到本应用的「安装未知应用」授权页（Android 8+ 才有这个入口）
+void openUnknownSourcesSettings(const QJniObject &context, const QString &pkg)
 {
+    QJniObject uri = QJniObject::callStaticObjectMethod(
+        "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;",
+        QJniObject::fromString(QStringLiteral("package:") + pkg).object<jstring>());
+    QJniObject intent(
+        "android/content/Intent", "(Ljava/lang/String;)V",
+        QJniObject::fromString(QStringLiteral("android.settings.MANAGE_UNKNOWN_APP_SOURCES"))
+            .object<jstring>());
+    intent.callObjectMethod("setData", "(Landroid/net/Uri;)Landroid/content/Intent;", uri.object());
+    intent.callObjectMethod("addFlags", "(I)Landroid/content/Intent;", jint(0x10000000));
+    context.callMethod<void>("startActivity", "(Landroid/content/Intent;)V", intent.object());
+    QJniEnvironment env;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose)) {
+        Logger::write(QStringLiteral("W"),
+                      QStringLiteral("[update] 打开「安装未知应用」设置页失败"));
+        return;
+    }
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[update] 已打开「安装未知应用」设置页（%1）").arg(pkg));
+}
+
+// Android 8+ 装 APK 需要「安装未知应用」授权（appop REQUEST_INSTALL_PACKAGES）。
+// 没授权时 PackageInstaller 只会给一句拦截提示，什么都不会发生。
+bool canInstallPackages(const QJniObject &context)
+{
+    const jint sdkInt =
+        QJniObject::getStaticField<jint>("android/os/Build$VERSION", "SDK_INT");
+    if (sdkInt < 26)
+        return true; // Android 8 之前走「设置 → 安全 → 未知来源」全局开关，无需判断
+    QJniObject pm = context.callObjectMethod("getPackageManager",
+                                             "()Landroid/content/pm/PackageManager;");
+    if (!pm.isValid())
+        return true; // 查不到就别拦，交给系统安装器自己判断
+    const jboolean can = pm.callMethod<jboolean>("canRequestPackageInstalls", "()Z");
+    QJniEnvironment env;
+    if (env.checkAndClearExceptions())
+        return true;
+    return can;
+}
+
+// 「安装失败」，没有日志就只能靠猜。
+InstallResult installApk(const QString &path, QString *error)
+{
+    auto fail = [error](const QString &why) {
+        Logger::write(QStringLiteral("W"), QStringLiteral("[update] 拉起安装器失败：%1").arg(why));
+        if (error)
+            *error = why;
+        return InstallResult::Failed;
+    };
+
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile())
+        return fail(QStringLiteral("更新包不存在：%1").arg(path));
+    if (fi.size() <= 0)
+        return fail(QStringLiteral("更新包是空文件：%1").arg(path));
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[update] 准备安装 %1（%2 字节）").arg(path).arg(fi.size()));
+
+    // 用 Verbose 模式：JNI 异常的类名、消息、调用栈会经 qWarning 进 logcat
+    QJniEnvironment env;
     QJniObject context = QNativeInterface::QAndroidApplication::context();
     if (!context.isValid())
-        return false;
+        return fail(QStringLiteral("拿不到 Android Context"));
+
     const QString pkg =
         context.callObjectMethod("getPackageName", "()Ljava/lang/String;").toString();
     const QString authority =
         (pkg.isEmpty() ? QStringLiteral("cn.furui.bilibili") : pkg) + QStringLiteral(".qtprovider");
 
+    // 先确认「安装未知应用」已授权：未授权时拉安装器必然被拦，不如直接把用户
+    // 送到授权页，回来再点一次就能装上。
+    if (!canInstallPackages(context)) {
+        Logger::write(QStringLiteral("W"),
+                      QStringLiteral("[update] 未授权安装未知应用，跳转授权页"));
+        openUnknownSourcesSettings(context, pkg);
+        return InstallResult::NeedPermission;
+    }
+
     QJniObject file("java/io/File", "(Ljava/lang/String;)V",
                     QJniObject::fromString(path).object<jstring>());
-    if (!file.isValid())
-        return false;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose) || !file.isValid())
+        return fail(QStringLiteral("构造 File 对象失败（JNI 异常见上）"));
+
     QJniObject uri = QJniObject::callStaticObjectMethod(
         "androidx/core/content/FileProvider", "getUriForFile",
         "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;",
         context.object(), QJniObject::fromString(authority).object<jstring>(), file.object());
-    if (!uri.isValid())
-        return false;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose) || !uri.isValid())
+        return fail(QStringLiteral("FileProvider 转换 content:// 失败（authority=%1）").arg(authority));
+
+    const QString uriText =
+        uri.callObjectMethod("toString", "()Ljava/lang/String;").toString();
+    Logger::write(QStringLiteral("I"), QStringLiteral("[update] content uri = %1").arg(uriText));
 
     QJniObject intent("android/content/Intent", "()V");
-    if (!intent.isValid())
-        return false;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose) || !intent.isValid())
+        return fail(QStringLiteral("构造 Intent 失败"));
+
     intent.callObjectMethod(
         "setAction", "(Ljava/lang/String;)Landroid/content/Intent;",
         QJniObject::fromString(QStringLiteral("android.intent.action.VIEW")).object<jstring>());
@@ -200,16 +355,38 @@ bool installApk(const QString &path)
     intent.callObjectMethod("addFlags", "(I)Landroid/content/Intent;", jint(0x00000001));
     // FLAG_ACTIVITY_NEW_TASK：从非 Activity 上下文启动必须加
     intent.callObjectMethod("addFlags", "(I)Landroid/content/Intent;", jint(0x10000000));
-    context.callMethod<void>("startActivity", "(Landroid/content/Intent;)V", intent.object());
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose))
+        return fail(QStringLiteral("配置安装 Intent 失败"));
 
+    // 不指定包名时，系统会把「VIEW + APK」弹成「打开方式」选择器（装了 MT管理器、
+    // 某些输入法的设备上尤其明显：APK 助手/隔空传送都会出现在列表里）。用户点错
+    // 或把选择器关掉，现象就是「点安装更新没反应/失败」。这里显式指向系统安装器。
+    QString installer = findInstallerPackage(context);
+    if (installer.isEmpty())
+        installer = installerFromQuery(context, intent);
+    if (!installer.isEmpty()) {
+        intent.callObjectMethod("setPackage", "(Ljava/lang/String;)Landroid/content/Intent;",
+                                QJniObject::fromString(installer).object<jstring>());
+        Logger::write(QStringLiteral("I"),
+                      QStringLiteral("[update] 目标安装器 = %1").arg(installer));
+    } else {
+        Logger::write(QStringLiteral("W"),
+                      QStringLiteral("[update] 未识别系统安装器，回退到系统选择器"));
+    }
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose))
+        return fail(QStringLiteral("指定安装器包名失败"));
+
+    context.callMethod<void>("startActivity", "(Landroid/content/Intent;)V", intent.object());
     // 部分 ROM 没有安装器 Activity 会抛 ActivityNotFoundException；
     // JNI 侧的异常必须在这里清掉，否则下一次 JNI 调用会直接崩。
-    QJniEnvironment env;
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return false;
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose)) {
+        // 缺 REQUEST_INSTALL_PACKAGES 时系统多半不抛异常而是「安装器起来又被挡掉」，
+        // 所以这句提示要把系统设置的排查方向一起带上。
+        return fail(QStringLiteral("系统拒绝启动安装器（检查「安装未知应用」权限）"));
     }
-    return true;
+
+    Logger::write(QStringLiteral("I"), QStringLiteral("[update] 已拉起系统安装器"));
+    return InstallResult::Started;
 }
 #endif
 
@@ -731,15 +908,17 @@ void UpdateChecker::installUpdate()
         return;
     }
 #ifdef Q_OS_ANDROID
-    if (installApk(m_downloadedPath)) {
-        Logger::write(QStringLiteral("I"), QStringLiteral("[update] 已拉起系统安装器"));
+    QString reason;
+    const InstallResult r = installApk(m_downloadedPath, &reason);
+    if (r == InstallResult::Started)
+        return;
+    if (r == InstallResult::NeedPermission) {
+        // 授权页已经打开了：给一句明确的下一步，比让用户对着系统提示猜要好
+        emit notice(QStringLiteral("请允许「福瑞哔哩」安装应用，然后再次点「安装更新」"));
         return;
     }
-    // 部分 ROM 禁止应用内安装：如实给出路径，让用户去文件管理器手动装
-    const QString msg =
-        QStringLiteral("无法自动拉起安装器，请手动安装：%1").arg(m_downloadedPath);
-    Logger::write(QStringLiteral("W"), QStringLiteral("[update] %1").arg(msg));
-    emit notice(msg);
+    // 其它情况（ROM 没有安装器 / provider 异常等）：原因本身已经写清楚了
+    emit notice(QStringLiteral("无法拉起安装器：%1").arg(reason));
 #else
     // 桌面发布物是压缩包：解压覆盖由用户自己做，这里只把所在目录打开
     const QFileInfo fi(m_downloadedPath);
@@ -754,5 +933,14 @@ void UpdateChecker::openDownloadFolder()
         emit downloadFailed(QStringLiteral("更新包不存在，请重新下载"));
         return;
     }
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_downloadedPath).absolutePath()));
+    const QString dir = QFileInfo(m_downloadedPath).absolutePath();
+#ifdef Q_OS_ANDROID
+    // Android 上这个文件在应用私有目录（/data/user/0/<pkg>/files/update），
+    // 文件管理器根本进不去；file:// 交给别的应用还会被 FileUriExposedException 拦。
+    // 退化为「把路径放进剪贴板」，比打开一个空目录有用。
+    QGuiApplication::clipboard()->setText(m_downloadedPath);
+    emit notice(QStringLiteral("安装包路径已复制，可在文件管理器中粘贴定位"));
+#else
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+#endif
 }

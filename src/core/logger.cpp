@@ -107,6 +107,17 @@ void Logger::install()
 void Logger::write(const QString &level, const QString &message)
 {
     instance()->append(level, message);
+#ifdef Q_OS_ANDROID
+    // 显式写日志（Logger::write）不经过 qInstallMessageHandler，默认只会进内存环形缓冲。
+    // 排障时 adb logcat 里看不到「[update] 无法拉起安装器」这类关键结论，
+    // 只能靠猜。这里补一条，让显式日志也进 logcat（qInfo 那条由处理器负责，不会重复）。
+    int prio = ANDROID_LOG_INFO;
+    if (level == QLatin1String("W"))
+        prio = ANDROID_LOG_WARN;
+    else if (level == QLatin1String("E"))
+        prio = ANDROID_LOG_ERROR;
+    __android_log_write(prio, "FuruiBilibili", message.toUtf8().constData());
+#endif
 }
 
 void Logger::setFileEnabled(bool on)
