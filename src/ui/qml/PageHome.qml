@@ -14,9 +14,12 @@ Item {
     property int mode: 0
     property bool initialized: false
 
-    // 卡片最小宽度：车机横屏/桌面用大卡，720 宽竖屏用 3 列，手机用 2 列。
-    // 不按宽度分档的话，720 宽会挤出 4 列 160px 的小卡，标题和 UP 主全被截断。
-    readonly property int cellMinWidth: wide ? Theme.px(262)
+    // 卡片最小宽度：按「页面实际宽度」分档，不看 wide。
+    // 因为同一个进程里宽度会变：车机横屏 1828 → 6 列大卡、被系统分屏只剩 888 →
+    // 4 列中卡、720 竖屏 → 3 列。用 wide（侧栏有没有）来分档会把分屏当成全屏，
+    // 结果是「半个窗口里塞着大屏尺寸的卡片」。不按宽度分档则 720 宽会挤出 4 列
+    // 160px 的小卡，标题和 UP 主全被截断。
+    readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
     readonly property int sideMargin: wide ? 28 : Theme.margin
     readonly property int switchHeight: Theme.px(46)
@@ -116,8 +119,11 @@ Item {
                         width: parent.width
                         visible: Bili.banners.length > 0
                         height: visible
+                                // 横屏要同时受高度约束：车机 1920x720 只按宽度 0.27 算会得到
+                                // 345px 高的 banner，一条就吃掉半屏，下面推荐位只剩一条边。
                                 ? (page.wide
-                                   ? Math.min(Theme.px(300), Math.round(parent.width * 0.27))
+                                   ? Math.min(Theme.px(300), Math.round(parent.width * 0.27),
+                                              Math.round(page.height * 0.40))
                                    : Math.min(Math.round(parent.width * 0.52),
                                               Math.round(page.height * 0.33)))
                                 : 0

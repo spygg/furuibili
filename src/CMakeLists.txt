@@ -66,16 +66,23 @@ qt_standard_project_setup(REQUIRES 6.5)
 # 失败只告警不阻断主构建，运行时自动回退单文件 MP4 下载。
 include(cmake/FuruiFfmpeg.cmake)
 
-# QtWebView（内置网页登录）：CI / 部分发行包可能没装该模块。缺失时桌面降级为
-# 「请改用扫码登录」提示；Android 上网页登录是密码登录验证码的唯一出口，缺了直接报错。
+# QtWebView（内置网页登录）：CI / 部分发行包可能没装该模块。
+# Android 上网页登录是密码登录验证码的唯一出口，缺了就只剩扫码登录 —— 但这是
+# 「功能降级」，不应该让整个包编不出来（v1.3.0 就是这么发的版：少装一个可选模块
+# 直接把 Android job 拖挂，tag 有了、Release 没有）。所以这里只告警，
+# BILI_HAVE_WEBVIEW=0，QML 侧按 Platform.webViewAvailable 把入口藏掉。
 find_package(Qt6 QUIET COMPONENTS WebView)
 if(Qt6WebView_FOUND)
     set(BILI_WEBVIEW Qt6::WebView)
     set(BILI_HAVE_WEBVIEW 1)
 elseif(ANDROID)
-    message(FATAL_ERROR "[webview] Android 构建需要 Qt6 WebView 模块（密码登录的验证码靠内置网页完成）")
+    set(BILI_WEBVIEW "")
+    set(BILI_HAVE_WEBVIEW 0)
+    message(WARNING "[webview] 缺少 Qt6 WebView 模块：本包不支持内置网页登录（验证码场景需扫码登录）。"
+                    "构建 Android 包请确保 Qt 套件安装了 qtwebview。")
 else()
     set(BILI_WEBVIEW "")
+    set(BILI_HAVE_WEBVIEW 0)
     message(STATUS "[webview] 未找到 Qt6 WebView 模块，内置网页登录不可用（保留扫码登录）")
 endif()
 

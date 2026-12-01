@@ -10,8 +10,22 @@ Item {
     signal downloadRequested()
     // 用户卡片的 动态/关注/粉丝 统计点击 → 跳到「关注」页（该页即关注UP的动态feed）
     signal followingRequested()
-    readonly property int cellMinWidth: wide ? Theme.px(262)
+    readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
+
+    // 当前展开的收藏夹（0 = 全部收起）。同一时刻只展开一个：
+    // 收藏夹动辄十几个，全展开等于把整页铺满视频，又回到「不方便查看」的老问题。
+    property real expandedFid: 0
+
+    function toggleFolder(fid) {
+        if (expandedFid === fid) {
+            expandedFid = 0
+            return
+        }
+        expandedFid = fid
+        // 已经加载过同一个夹时 Bili 内部直接返回，不会重复请求
+        Bili.loadFavoriteFolder(fid)
+    }
 
     function scrollTo(target) {
         if (!target)
@@ -29,8 +43,12 @@ Item {
 
         Column {
             id: column
-            x: page.wide ? 28 : Theme.margin
-            width: parent.width - x * 2
+            // 大屏（车机 1920）上不要把内容拉满：1828px 宽的用户卡会被拉成一条长带，
+            // 收藏夹行也会宽到「标题在最左、数量在最右」的离谱程度。限宽居中，
+            // 横屏 / 分屏 / 竖屏三种形态看起来一致。
+            readonly property int maxContentWidth: Theme.px(1080)
+            width: Math.min(parent.width - Theme.px(page.wide ? 56 : 32), maxContentWidth)
+            x: Math.round((parent.width - width) / 2)
             spacing: Theme.px(16)
 
             Item { width: 1; height: Theme.px(4) }
@@ -428,56 +446,164 @@ Item {
                 }
             }
 
-            // 收藏夹切换（折叠夹类似横向标签）
-            Flickable {
-                id: favTabs
+            // 登录后：收藏夹做成竖向列表，点一行展开这个夹的视频，再点收起。
+            // 之前是横向标签 + 直接把选中夹的视频全铺在页面上 —— 收藏多了以后
+            // 一进「我的」就是一大片视频，想找某个夹得先横着扒标签，翻起来很累。
+            Column {
+                id: favFolders
                 width: parent.width
-                height: Account.loggedIn && Bili.favoriteFolders.count > 0 ? Theme.px(38) : 0
-                visible: height > 0
-                contentWidth: favTabsRow.width
-                flickableDirection: Flickable.HorizontalFlick
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
+                spacing: Theme.px(8)
+                visible: Account.loggedIn && Bili.favoriteFolders.count > 0
 
-                Row {
-                    id: favTabsRow
-                    spacing: Theme.px(8)
-                    Repeater {
-                        model: Bili.favoriteFolders
-                        delegate: Rectangle {
-                            property bool selected: model.fid === Bili.currentFavoriteId
-                            width: Math.max(Theme.px(76), favTabLabel.implicitWidth + Theme.px(22))
-                            height: Theme.px(30)
-                            radius: height / 2
-                            color: selected ? Theme.pink : Theme.card
-                            border.width: selected ? 0 : 1
-                            border.color: Theme.pinkSoft
+                Repeater {
+                    model: Bili.favoriteFolders
+                    delegate: Column {
+                        id: folderBlock
+                        width: favFolders.width
+                        spacing: Theme.px(6)
+
+                        // 是否展开：只认 page.expandedFid，同一时刻最多展开一个夹
+                        readonly property bool open: page.expandedFid === model.fid
+                        // 视频模型是全局唯一的一份，只有「当前已加载的那个夹」才显示内容，
+                        // 否则切到别的夹时会把上一个夹的视频先显示出来
+                        readonly property bool active: Bili.currentFavoriteId === model.fid
+
+                        Rectangle {
+                            id: folderRow
+                            width: parent.width
+                            height: Theme.px(52)
+                            radius: Theme.radiusSmall
+                            color: (folderRowMouse.containsMouse || folderBlock.open)
+                                   ? Theme.hover : Theme.card
+                            border.width: 1
+                            border.color: folderBlock.open ? Theme.pink : Theme.line
+
+                            Glyph {
+                                x: Theme.px(14)
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: "assets/ic_folder.svg"
+                                size: Theme.px(17)
+                                color: folderBlock.open ? Theme.pink : Theme.sub
+                            }
 
                             Text {
-                                id: favTabLabel
-                                anchors.centerIn: parent
-                                text: model.title + " (" + model.count + ")"
-                                color: selected ? "white" : Theme.text
-                                font.pixelSize: Theme.px(11)
+                                id: folderTitle
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.px(42)
+                                anchors.right: folderCount.left
+                                anchors.rightMargin: Theme.px(10)
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: model.title
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
                                 elide: Text.ElideRight
                             }
+
+                            Text {
+                                id: folderCount
+                                anchors.right: folderArrow.left
+                                anchors.rightMargin: Theme.px(10)
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: model.count + qsTr(" 个视频")
+                                color: Theme.sub
+                                font.pixelSize: Theme.px(11)
+                            }
+
+                            Glyph {
+                                id: folderArrow
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.px(14)
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: "assets/ic_arrow.svg"
+                                size: Theme.px(13)
+                                color: folderBlock.open ? Theme.pink : Theme.sub
+                                // 箭头朝右表示「收起」，转 90° 朝下表示「已展开」
+                                rotation: folderBlock.open ? 90 : 0
+                                Behavior on rotation {
+                                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                }
+                            }
+
                             MouseArea {
+                                id: folderRowMouse
                                 anchors.fill: parent
-                                onClicked: Bili.loadFavoriteFolder(model.fid)
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: page.toggleFolder(model.fid)
+                            }
+                        }
+
+                        // ---- 展开区 ----
+                        Item {
+                            width: parent.width
+                            height: folderBlock.open ? expanded.height : 0
+                            visible: height > 0
+
+                            Column {
+                                id: expanded
+                                width: parent.width
+                                spacing: Theme.px(8)
+
+                                CompVideoGrid {
+                                    width: parent.width
+                                    visible: folderBlock.active && Bili.favoriteVideos.count > 0
+                                    model: Bili.favoriteVideos
+                                    minCellWidth: page.cellMinWidth
+                                    onItemActivated: (video) => page.videoRequested(video.bvid)
+                                }
+
+                                Rectangle {
+                                    width: parent.width
+                                    height: Theme.px(34)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.pinkSoft
+                                    visible: folderBlock.active && Bili.favoriteHasMore
+                                             && !Bili.favoriteLoading
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: qsTr("加载更多")
+                                        color: Theme.pinkDark
+                                        font.pixelSize: Theme.px(12)
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: Bili.loadMoreFavoriteVideos()
+                                    }
+                                }
+
+                                Item {
+                                    width: parent.width
+                                    height: Theme.px(46)
+                                    visible: folderBlock.active && Bili.favoriteLoading
+                                             && Bili.favoriteVideos.count === 0
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: qsTr("正在同步云端收藏夹…")
+                                        color: Theme.sub
+                                        font.pixelSize: Theme.px(12)
+                                    }
+                                }
+
+                                Item {
+                                    width: parent.width
+                                    height: Theme.px(46)
+                                    visible: folderBlock.active && !Bili.favoriteLoading
+                                             && Bili.favoriteError.length === 0
+                                             && Bili.favoriteVideos.count === 0
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: qsTr("这个收藏夹还是空的")
+                                        color: Theme.sub
+                                        font.pixelSize: Theme.px(12)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            CompVideoGrid {
-                width: parent.width
-                visible: Account.loggedIn && Bili.favoriteVideos.count > 0
-                model: Bili.favoriteVideos
-                minCellWidth: page.cellMinWidth
-                onItemActivated: (video) => page.videoRequested(video.bvid)
-            }
-
+            // 未登录：本机星标收藏（没有收藏夹概念，保持平铺）
             CompVideoGrid {
                 width: parent.width
                 visible: !Account.loggedIn && Settings.favorites.length > 0
@@ -485,36 +611,6 @@ Item {
                 model: Settings.favorites
                 minCellWidth: page.cellMinWidth
                 onItemActivated: (video) => page.videoRequested(video.bvid)
-            }
-
-            Rectangle {
-                width: parent.width
-                height: Theme.px(34)
-                radius: Theme.radiusSmall
-                color: Theme.pinkSoft
-                visible: Account.loggedIn && Bili.favoriteHasMore && !Bili.favoriteLoading
-                Text {
-                    anchors.centerIn: parent
-                    text: qsTr("加载更多")
-                    color: Theme.pinkDark
-                    font.pixelSize: Theme.px(12)
-                }
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: Bili.loadMoreFavoriteVideos()
-                }
-            }
-
-            Item {
-                width: parent.width
-                height: Theme.px(52)
-                visible: Account.loggedIn && Bili.favoriteLoading && Bili.favoriteVideos.count === 0
-                Text {
-                    anchors.centerIn: parent
-                    text: qsTr("正在同步云端收藏夹…")
-                    color: Theme.sub
-                    font.pixelSize: Theme.px(12)
-                }
             }
 
             Item {
@@ -551,11 +647,11 @@ Item {
                 width: parent.width
                 height: Theme.px(52)
                 visible: Account.loggedIn && !Bili.favoriteLoading
-                         && Bili.favoriteError.length === 0 && Bili.favoriteVideos.count === 0
+                         && Bili.favoriteError.length === 0
+                         && Bili.favoriteFolders.count === 0
                 Text {
                     anchors.centerIn: parent
-                    text: Bili.favoriteFolders.count > 0 ? qsTr("这个收藏夹还是空的")
-                                                         : qsTr("账号下还没有收藏夹")
+                    text: qsTr("账号下还没有收藏夹")
                     color: Theme.sub
                     font.pixelSize: Theme.px(12)
                 }

@@ -26,12 +26,43 @@ ApplicationWindow {
     readonly property var tabTitles: [qsTr("首页"), qsTr("关注"), qsTr("消息"),
                                       qsTr("我的")]
 
-    // 形态断点：
-    //   车机横屏 1920x720、分屏（横屏一半）960x720 → 左侧 rail + 多列网格
-    //   车机竖屏 720x1920、手机 430x920        → 底部标签栏 + 单/双列
+    // ---------------- 形态（车机 / 平板 / 手机共用一套判定） ----------------
+    // 三档形态全部由「当前窗口尺寸」推出来，所以旋转、被系统分屏、拖动窗口都能跟上：
+    //   landscape  全屏横屏 1920x720：左侧 rail + 多列网格 + 1.15 倍字号
+    //   split      分屏（横屏的一半宽，约 960x720）：rail 收窄、字号回落到 1.0、
+    //              元素间距按真实宽度重算，不会把「半个窗口」当成大屏硬塞大号元素
+    //   portrait   竖屏 720x1920 / 手机 430x920：底部标签栏 + 单/双列
+    //
     // 光看宽度不够：720 宽的竖屏会被误判成宽屏，所以再加一条「宽大于高」的条件。
-    readonly property bool wide: (width >= 900 && width >= height * 1.02)
-                                 || (Platform.carMode && width >= 700 && width > height)
+    readonly property real aspect: width / Math.max(1, height)
+    // 侧栏 ↔ 底部导航是结构性切换，加 40px 迟滞：拖动窗口在阈值附近时不来回跳
+    property bool wideByWidth: false
+    readonly property bool wide: wideByWidth
+                                 || (Platform.carMode && width >= 700 && aspect > 1)
+    // 分屏：仍然是横向，但宽度只有全屏的一半上下 —— 侧栏和字号都要收一档
+    readonly property bool split: wide && width < 1180
+    readonly property bool landscapeForm: wide && !split
+
+    function updateForm() {
+        const next = wideByWidth ? (width >= 860 && aspect >= 1.0)
+                                 : (width >= 900 && aspect >= 1.02)
+        if (next !== wideByWidth)
+            wideByWidth = next
+    }
+
+    // 字号缩放跟着形态走：车机横屏放大 1.15，分屏/竖屏回落，桌面恒 1.0。
+    // 必须在形态变化时重算 —— 早期只在启动时算一次，进分屏或旋转后字号就卡在旧值上了。
+    readonly property real uiScaleTarget: !Platform.carMode ? 1.0
+                                          : (landscapeForm ? 1.15 : (split ? 1.0 : 1.06))
+    onUiScaleTargetChanged: Theme.uiScale = uiScaleTarget
+
+    onWidthChanged: updateForm()
+    onHeightChanged: updateForm()
+
+    Component.onCompleted: {
+        updateForm()
+        Theme.uiScale = uiScaleTarget
+    }
 
     property int currentTab: 0
     // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
@@ -39,12 +70,6 @@ ApplicationWindow {
     // 视频页全屏：隐藏自绘标题栏（含 overlay 的顶部让位），否则横屏时顶上
     // 还留着一条窗口标题栏，看起来就是「全屏了还有信息栏」
     property bool playerFullscreen: false
-
-    function applyScale() {
-        Theme.uiScale = Platform.carMode ? 1.15 : 1.0 // 与 C++ 初始缩放保持一致
-    }
-
-    Component.onCompleted: applyScale()
 
     // ---------------- 后台播放 ----------------
     // 关闭窗口：开着「后台播放」且系统托盘可用时，只隐藏窗口 —— 进程和播放器都还在，
@@ -174,10 +199,11 @@ ApplicationWindow {
             spacing: 0
 
             // ---------------- 车机 / 平板侧边栏 ----------------
+            // 分屏时窗口只有全屏的一半宽，rail 再占 92px 就太奢侈了，收窄到 72
             Rectangle {
                 id: rail
                 visible: window.wide
-                Layout.preferredWidth: visible ? Theme.px(92) : 0
+                Layout.preferredWidth: visible ? Theme.px(window.split ? 72 : 92) : 0
                 Layout.fillHeight: true
                 color: Theme.card
 
@@ -191,7 +217,7 @@ ApplicationWindow {
                 Item {
                     id: railLogo
                     width: parent.width
-                    height: Theme.px(84)
+                    height: Theme.px(window.split ? 58 : 84)
 
                     Column {
                         anchors.centerIn: parent
@@ -199,11 +225,13 @@ ApplicationWindow {
                         Image {
                             source: "assets/logo.svg"
                             sourceSize: Qt.size(72, 72)
-                            width: Theme.px(34)
-                            height: Theme.px(34)
+                            width: Theme.px(window.split ? 26 : 34)
+                            height: Theme.px(window.split ? 26 : 34)
                             anchors.horizontalCenter: parent.horizontalCenter
                         }
                         Text {
+                            // 分屏时 rail 只有 72px，"bilibili" 这行会撑破边，直接省掉
+                            visible: !window.split
                             text: "bilibili"
                             color: Theme.pink
                             font.pixelSize: Theme.px(10)
@@ -251,7 +279,8 @@ ApplicationWindow {
                             color: Account.loggedIn ? Theme.text : Theme.sub
                             font.pixelSize: Theme.px(10)
                             elide: Text.ElideRight
-                            width: Theme.px(74)
+                            // 跟着 rail 宽度走：分屏时 rail 只有 72px，写死 74 会压出边界
+                            width: parent.width - Theme.px(6)
                             horizontalAlignment: Text.AlignHCenter
                             anchors.horizontalCenter: parent.horizontalCenter
                         }

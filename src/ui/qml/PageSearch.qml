@@ -11,7 +11,7 @@ Item {
     property string keyword: ""
 
     // 卡片最小宽度分档：宽屏大卡 / 720 宽 3 列 / 手机 2 列
-    readonly property int cellMinWidth: wide ? Theme.px(262)
+    readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
 
     readonly property var hotWords: [

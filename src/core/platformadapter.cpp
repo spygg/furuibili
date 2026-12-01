@@ -50,21 +50,28 @@ bool PlatformAdapter::isAndroid() const
 bool PlatformAdapter::carMode() const
 {
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
-    // 移动端按「物理屏幕对角线 >= 7 英寸 且 当前横屏」自动判定车机/平板大屏。
-    // 手机竖屏不会被误判；车机中控横屏 10 英寸以上必定命中。
-    const QScreen *screen = QGuiApplication::primaryScreen();
-    if (!screen)
-        return false;
-    const QSizeF mm = screen->physicalSize();
-    const qreal diagonalInches = std::hypot(mm.width(), mm.height()) / 25.4;
-    const QRect geo = screen->geometry();
-    const bool landscape = geo.width() > geo.height();
-    const bool car = landscape && diagonalInches >= 7.0;
-    qInfo("[platform] 屏幕 %.1f 英寸 %s → 车机模式 %s", diagonalInches,
-          landscape ? "横屏" : "竖屏", car ? "开" : "关");
+    // 车机 / 平板大屏：只看物理对角线 >= 7 英寸。
+    // 早期版本还要求「当前是横屏」才认，但车机同样会用竖屏中控、也会被系统分屏
+    // 切成半个窗口（分屏那一半是竖的），那时 carMode 突然变 false、字号整体缩小，
+    // 用户看到的就是「一进分屏字全变小了」。屏幕多大是设备属性，跟当前朝向无关，
+    // 所以这里只判尺寸；横屏/竖屏/分屏的差别交给 QML 按窗口宽高决定。
+    qreal diagonalInches = 0;
+    if (const QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QSizeF mm = screen->physicalSize();
+        diagonalInches = std::hypot(mm.width(), mm.height()) / 25.4;
+    }
+    // 截图回归用：BILI_FORCE_CARMODE=1/0 强制开关，不然桌面上永远走不到车机分支
+    const QString forced = qEnvironmentVariable("BILI_FORCE_CARMODE");
+    if (!forced.isEmpty()) {
+        const bool on = forced != QLatin1String("0");
+        qInfo("[platform] 强制车机模式=%s（屏幕 %.1f 英寸）", on ? "开" : "关", diagonalInches);
+        return on;
+    }
+    const bool car = diagonalInches >= 7.0;
+    qInfo("[platform] 屏幕 %.1f 英寸 → 车机模式 %s", diagonalInches, car ? "开" : "关");
     return car;
 #else
-    // 桌面交给窗口宽度判断（Main.qml 的 wide），不强制放大字号
+    // 桌面交给窗口宽度判断（Main.qml 里的形态判定），不强制放大字号
     return false;
 #endif
 }

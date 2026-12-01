@@ -310,7 +310,10 @@ jobs:
           # "No available Qt version found by specified inputs"，这里绝不要覆盖。
           target: android
           arch: android_arm64_v8a
-          modules: 'qtmultimedia'
+          # qtwebview 是「密码登录遇验证码」时内置网页登录的后端，Android 上缺了
+          # 就只能扫码登录。早先漏配这个模块，CMake 里又是硬性 FATAL_ERROR，
+          # 结果 v1.3.0 的 Android job 直接构建失败、Release 没发出来。
+          modules: 'qtmultimedia,qtwebview'
           cache: false
 
       # 失败时把请求参数写成 annotation（日志下载 API 匿名不可读）。

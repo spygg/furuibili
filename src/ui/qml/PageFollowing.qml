@@ -11,7 +11,7 @@ Item {
 
     property bool initialized: false
 
-    readonly property int cellMinWidth: wide ? Theme.px(262)
+    readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
 
     function ensureLoaded() {

@@ -103,7 +103,12 @@ WebLoginBridge *WebLoginBridge::instance()
 
 bool WebLoginBridge::available() const
 {
-#if defined(Q_OS_ANDROID)
+    // 编译期没链上 QtWebView（套件缺这个可选模块）时，QML 里那层 CompWebLogin
+    // 连 import 都过不去。这里必须如实报 false，让入口藏起来、-105 也不再自动跳，
+    // 否则点下去就是一个白屏 + 一堆 import 报错。
+#if !defined(BILI_HAVE_WEBVIEW)
+    return false;
+#elif defined(Q_OS_ANDROID)
     return true;
 #elif defined(Q_OS_WIN)
     // 探测一次就缓存：插件是否随 exe 部署了（FuruiWebView2.cmake 负责部署，
