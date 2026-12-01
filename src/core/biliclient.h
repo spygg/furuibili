@@ -29,6 +29,8 @@ class BiliClient : public QObject
     Q_PROPERTY(VariantListModel *popular READ popular CONSTANT)
     Q_PROPERTY(VariantListModel *favoriteFolders READ favoriteFolders CONSTANT)
     Q_PROPERTY(VariantListModel *favoriteVideos READ favoriteVideos CONSTANT)
+    // 「全部收藏夹」时间线（fav/resource/list 的 type=1）：收藏页的「视频」视图用
+    Q_PROPERTY(VariantListModel *allFavorites READ allFavorites CONSTANT)
     Q_PROPERTY(VariantListModel *following READ following CONSTANT)
     Q_PROPERTY(VariantListModel *messages READ messages CONSTANT)
     Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageKindChanged)
@@ -51,6 +53,9 @@ class BiliClient : public QObject
     Q_PROPERTY(QString favoriteError READ favoriteError NOTIFY favoriteErrorChanged)
     Q_PROPERTY(qint64 currentFavoriteId READ currentFavoriteId NOTIFY currentFavoriteIdChanged)
     Q_PROPERTY(bool favoriteHasMore READ favoriteHasMore NOTIFY favoriteHasMoreChanged)
+    Q_PROPERTY(bool allFavoritesLoading READ allFavoritesLoading NOTIFY allFavoritesLoadingChanged)
+    Q_PROPERTY(QString allFavoritesError READ allFavoritesError NOTIFY allFavoritesErrorChanged)
+    Q_PROPERTY(bool allFavoritesHasMore READ allFavoritesHasMore NOTIFY allFavoritesHasMoreChanged)
     Q_PROPERTY(bool followingLoading READ followingLoading NOTIFY followingLoadingChanged)
     Q_PROPERTY(QString followingError READ followingError NOTIFY followingErrorChanged)
     Q_PROPERTY(bool homeHasMore READ homeHasMore NOTIFY homeHasMoreChanged)
@@ -75,6 +80,7 @@ public:
     VariantListModel *popular() { return &m_popular; }
     VariantListModel *favoriteFolders() { return &m_favoriteFolders; }
     VariantListModel *favoriteVideos() { return &m_favoriteVideos; }
+    VariantListModel *allFavorites() { return &m_allFavorites; }
     VariantListModel *following() { return &m_following; }
     VariantListModel *messages() { return &m_messages; }
 
@@ -98,6 +104,9 @@ public:
     QString favoriteError() const { return m_favoriteError; }
     qint64 currentFavoriteId() const { return m_currentFavoriteId; }
     bool favoriteHasMore() const { return m_favoriteHasMore; }
+    bool allFavoritesLoading() const { return m_allFavoritesLoading; }
+    QString allFavoritesError() const { return m_allFavoritesError; }
+    bool allFavoritesHasMore() const { return m_allFavoritesHasMore; }
     bool followingLoading() const { return m_followingLoading; }
     QString followingError() const { return m_followingError; }
     bool homeHasMore() const { return m_homeHasMore; }
@@ -154,6 +163,9 @@ public:
     Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个
     Q_INVOKABLE void loadFavoriteFolder(qint64 fid, int page = 1);
     Q_INVOKABLE void loadMoreFavoriteVideos();
+    // 「视频」视图：一次拉全部收藏夹（type=1），按收藏时间倒序，支持翻页
+    Q_INVOKABLE void refreshAllFavorites();
+    Q_INVOKABLE void loadMoreAllFavorites();
     Q_INVOKABLE void clearFavorites();
 
     // 开放 API 用：把模型内容导出成 QVariantList
@@ -175,6 +187,9 @@ signals:
     void favoriteErrorChanged();
     void currentFavoriteIdChanged();
     void favoriteHasMoreChanged();
+    void allFavoritesLoadingChanged();
+    void allFavoritesErrorChanged();
+    void allFavoritesHasMoreChanged();
     void followingLoadingChanged();
     void followingErrorChanged();
     void messageKindChanged();
@@ -223,8 +238,11 @@ private:
 
     void requestFavoriteFolders();
     void requestFavoriteVideos(qint64 fid, int page);
+    void requestAllFavoriteVideos(int page);
     void setFavoriteLoading(bool on);
     void setFavoriteError(const QString &message);
+    void setAllFavoritesLoading(bool on);
+    void setAllFavoritesError(const QString &message);
     void setFollowingLoading(bool on);
     void setFollowingError(const QString &message);
 
@@ -247,6 +265,7 @@ private:
     VariantListModel m_popular;
     VariantListModel m_favoriteFolders;
     VariantListModel m_favoriteVideos;
+    VariantListModel m_allFavorites;
     VariantListModel m_following;
     VariantListModel m_messages;
 
@@ -277,6 +296,10 @@ private:
     qint64 m_currentFavoriteId = 0;
     int m_favoritePage = 0;
     bool m_favoriteHasMore = false;
+    bool m_allFavoritesLoading = false;
+    QString m_allFavoritesError;
+    int m_allFavPage = 0;
+    bool m_allFavoritesHasMore = false;
 
     bool m_followingLoading = false;
     QString m_followingError;

@@ -23,7 +23,7 @@
 | 排行榜 | 与推荐流合并在首页，用顶部「推荐 / 排行」切换；全站走 `web-interface/popular`，分区走 `ranking/region?rid=X&day=3`（`ranking/v2` 对游客返回 `-352`，已避开） |
 | 我的关注 | `polymer/web-dynamic/v1/feed/all`（`type=video`）：取已关注 UP 主的最新投稿，字段按 `module_author` / `duration_text` / `stat.play` 解析，支持转发动态取 `orig` |
 | 消息中心 | `msgfeed/reply` `msgfeed/at` `msgfeed/like` + `msgfeed/unread`：回复我的 / @我的 / 收到的赞三分类，卡片点开按 `uri` 里的 BV 进视频页；未读在底部导航点红点。国际版 APK 走 IM 长连接（`bplus/im`），与网页接口不通用，这里用 web 接口 |
-| 云端收藏夹 | `fav/folder/created/list`（`list-all` 无签名时返回 `data:null`，故回退分页接口）+ `fav/resource/list`：登录后自动同步，`id`（qint64）才是 `media_id`，卡片字段是 `cover` / `cnt_info.play`。「我的」页把收藏夹做成竖向列表，点一行展开该夹视频、再点收起，同一时刻只展开一个 |
+| 云端收藏夹 | `fav/folder/created/list`（`list-all` 无签名时返回 `data:null`，故回退分页接口）+ `fav/resource/list`：登录后自动同步，`id`（qint64）才是 `media_id`，卡片字段是 `cover` / `cnt_info.play`。「我的」页只放一个入口，点进去是独立收藏页：**收藏夹**（竖列表，点一行进该夹的视频）/ **视频**（`type=1` 跨全部收藏夹，按收藏时间倒序）两个视图 |
 | 搜索 | `search/type`（视频），支持翻页与「加载更多」，搜索历史本地持久化 |
 | 视频播放 | `view` 取 cid → `player/playurl?fnval=1` 拿 MP4 直链；**本地 HTTP 中转**补 `Referer`/`UA` 绕过 CDN 防盗链，透传 `Range` 让 `QMediaPlayer` 能拖动进度 |
 | 播放互动 | 点赞 `web-interface/archive/like`、关注 UP 主 `relation/modify`（均 POST + `csrf=bili_jct`，且必须先把 `buvid3` 写进 Cookie 罐，否则强风控接口回 `-401 非法访问`）。**取消点赞 / 投币在 web 端已不可用**：`like=0` 固定 `-400`，`coin/add` 固定 `-401`（Gaia 风控要设备 token），所以 UI 只放点赞与倍速，投币等操作请到官方客户端 |
@@ -156,6 +156,7 @@ src\scripts\build_android.bat        # Windows 主机
 | `--tab N` | 启动即切到第 N 个标签页 |
 | `--video BV1xx` | 启动即打开指定视频 |
 | `--settings` / `--login` | 启动即打开设置页 / 登录页 |
+| `--favorites` | 启动即打开收藏页（收藏夹 / 视频 双视图，截图回归用） |
 | `--download BV1xx` | 直接下载指定视频（可重复多次，用于验证并发与续传） |
 | `--shot <png> --delay <ms>` | 等待若干毫秒后截图并退出 |
 | `--theme system\|light\|dark` | 强制本次运行的外观模式（不写回设置），配合 `--shot` 做浅色/深色视觉回归 |

@@ -188,6 +188,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageLogin.qml
         ui/qml/PageSettings.qml
         ui/qml/PageDownload.qml
+        ui/qml/PageFavorites.qml
     RESOURCES
         ui/qml/assets/logo.svg
         ui/qml/assets/ic_home.svg

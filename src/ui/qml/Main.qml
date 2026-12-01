@@ -140,6 +140,13 @@ ApplicationWindow {
         overlay.push(loginComponent, {})
     }
 
+    // 我的收藏：独立页面（收藏夹 / 视频 两个视图），从「我的」页进入
+    function openFavorites() {
+        overlayTitle = qsTr("我的收藏")
+        console.log("[nav] 打开收藏，depth=" + overlay.depth)
+        overlay.push(favoritesComponent, {})
+    }
+
     // 离线缓存（下载/已缓存）从「我的」页进入，不再是独立一级 tab
     function openDownloads() {
         overlayTitle = qsTr("离线缓存")
@@ -385,6 +392,7 @@ ApplicationWindow {
                             onLoginRequested: window.openLogin()
                             // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
                             onDownloadRequested: window.openDownloads()
+                            onFavoritesRequested: window.openFavorites()
                             onFollowingRequested: window.currentTab = 1
                         }
                     }
@@ -448,6 +456,9 @@ ApplicationWindow {
                 if (item && item.fullscreen === true
                         && typeof item.toggleFullscreen === "function") {
                     item.toggleFullscreen()
+                } else if (item && typeof item.handleBackKey === "function"
+                           && item.handleBackKey()) {
+                    // 页面自己消化了（例如收藏页从「某个收藏夹」回到收藏夹列表）
                 } else if (overlay.depth > 1) {
                     overlay.pop()
                 } else if (window.currentTab !== 0) {
@@ -517,6 +528,19 @@ ApplicationWindow {
                 console.log("[nav] 设置页返回，depth=" + overlay.depth)
                 overlay.pop()
             }
+        }
+    }
+
+    Component {
+        id: favoritesComponent
+        PageFavorites {
+            wide: window.wide
+            onBackRequested: {
+                console.log("[nav] 收藏页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            onLoginRequested: window.openLogin()
         }
     }
 

@@ -92,6 +92,8 @@ int main(int argc, char *argv[])
     QCommandLineOption themeOption(QStringLiteral("theme"),
                                    QStringLiteral("强制外观模式：system / light / dark"),
                                    QStringLiteral("mode"));
+    QCommandLineOption favoritesOption(QStringLiteral("favorites"),
+                                       QStringLiteral("直接打开收藏页（排障 / 截图）"));
     QCommandLineOption downloadOption(QStringLiteral("download"),
                                       QStringLiteral("直接下载指定视频（BV 号）"),
                                       QStringLiteral("bvid"));
@@ -121,7 +123,7 @@ int main(int argc, char *argv[])
                                        QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
                        loginOption, webLoginOption, fsOption, maxOption, themeOption,
-                       downloadOption, delayOption, logOption, apiPortOption, apiLanOption,
+                       favoritesOption, downloadOption, delayOption, logOption, apiPortOption, apiLanOption,
                        apiTokenOption, pwdOption, resetOption, updateCheckOption,
                        updateManifestOption, mergeTestOption});
     parser.process(app);
@@ -313,6 +315,9 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(webLoginOption))
         QMetaObject::invokeMethod(root, "openWebLogin");
+
+    if (parser.isSet(favoritesOption))
+        QMetaObject::invokeMethod(root, "openFavorites");
 
     if (parser.isSet(fsOption))
         QTimer::singleShot(2500, root, [root] {

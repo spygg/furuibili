@@ -836,6 +836,22 @@ void BiliClient::setFavoriteError(const QString &message)
     emit favoriteErrorChanged();
 }
 
+void BiliClient::setAllFavoritesLoading(bool on)
+{
+    if (m_allFavoritesLoading == on)
+        return;
+    m_allFavoritesLoading = on;
+    emit allFavoritesLoadingChanged();
+}
+
+void BiliClient::setAllFavoritesError(const QString &message)
+{
+    if (m_allFavoritesError == message)
+        return;
+    m_allFavoritesError = message;
+    emit allFavoritesErrorChanged();
+}
+
 void BiliClient::clearFavorites()
 {
     m_favoriteFolders.clear();
@@ -1041,6 +1057,98 @@ void BiliClient::loadMoreFavoriteVideos()
     if (m_favoriteLoading || !m_favoriteHasMore || m_currentFavoriteId <= 0)
         return;
     requestFavoriteVideos(m_currentFavoriteId, m_favoritePage + 1);
+}
+
+// ---------------- 「视频」视图：全部收藏夹时间线 ----------------
+// fav/resource/list 的 type=1 表示「查询范围 = 全部收藏夹」，一次请求拿到跨夹的
+// 收藏视频流（官方收藏页的「视频」标签就是这个），不用按收藏夹逐个抓再合并。
+void BiliClient::refreshAllFavorites()
+{
+    const QString session = cookieValue(QStringLiteral("SESSDATA"));
+    const QString mid = cookieValue(QStringLiteral("DedeUserID"));
+    if (session.isEmpty() || mid.isEmpty()) {
+        m_allFavorites.clear();
+        m_allFavoritesHasMore = false;
+        emit allFavoritesHasMoreChanged();
+        setAllFavoritesError(QStringLiteral("请先登录，再查看全部收藏"));
+        return;
+    }
+    setAllFavoritesError(QString());
+    requestAllFavoriteVideos(1);
+}
+
+void BiliClient::loadMoreAllFavorites()
+{
+    if (m_allFavoritesLoading || !m_allFavoritesHasMore)
+        return;
+    requestAllFavoriteVideos(m_allFavPage + 1);
+}
+
+void BiliClient::requestAllFavoriteVideos(int page)
+{
+    // type=1 时 media_id 只用来定位「谁的收藏」，传当前夹或第一个夹即可
+    qint64 mediaId = m_currentFavoriteId;
+    if (mediaId <= 0 && m_favoriteFolders.count() > 0)
+        mediaId = m_favoriteFolders.get(0).value(QStringLiteral("fid")).toLongLong();
+    if (mediaId <= 0) {
+        setAllFavoritesError(QStringLiteral("还没读到收藏夹列表，请先刷新收藏夹"));
+        return;
+    }
+
+    const bool first = page <= 1;
+    if (first) {
+        m_allFavorites.clear();
+        m_allFavPage = 0;
+    }
+
+    ensureWbi([this, mediaId, page, first] {
+        QUrlQuery params;
+        params.addQueryItem(QStringLiteral("media_id"), QString::number(mediaId));
+        params.addQueryItem(QStringLiteral("pn"), QString::number(page));
+        // 文档给的上限是 20，超过会被截断
+        params.addQueryItem(QStringLiteral("ps"), QStringLiteral("20"));
+        params.addQueryItem(QStringLiteral("type"), QStringLiteral("1"));
+        params.addQueryItem(QStringLiteral("order"), QStringLiteral("mtime"));
+        params.addQueryItem(QStringLiteral("platform"), QStringLiteral("web"));
+        params.addQueryItem(QStringLiteral("web_location"), QStringLiteral("333.1387"));
+        const QString url = QStringLiteral("%1%2?%3")
+                                .arg(kApiHome, kFavResourceListPath,
+                                     WbiSigner::sign(params, m_mixinKey));
+
+        setAllFavoritesLoading(true);
+        getJson(
+            url,
+            [this, page, first](const QJsonObject &doc) {
+                if (doc.value(QStringLiteral("code")).toInt(-1) == -101) {
+                    setAllFavoritesLoading(false);
+                    setAllFavoritesError(QStringLiteral("登录已失效，请重新登录"));
+                    return;
+                }
+                const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+                const QJsonArray medias = data.value(QStringLiteral("medias")).toArray();
+                QVariantList videos;
+                videos.reserve(medias.size());
+                for (const QJsonValue &value : medias)
+                    videos.append(videoCardFromFavorite(value.toObject()));
+
+                if (first)
+                    m_allFavorites.setItems(videos);
+                else
+                    m_allFavorites.appendItems(videos);
+
+                m_allFavPage = page;
+                m_allFavoritesHasMore =
+                    data.value(QStringLiteral("has_more")).toBool() && !videos.isEmpty();
+                emit allFavoritesHasMoreChanged();
+                setAllFavoritesLoading(false);
+                setAllFavoritesError(QString());
+                qInfo("[fav] 全部收藏第 %d 页就绪：%d 条", page, int(videos.size()));
+            },
+            [this](const QString &message) {
+                setAllFavoritesLoading(false);
+                setAllFavoritesError(QStringLiteral("全部收藏加载失败：%1").arg(message));
+            });
+    });
 }
 
 void BiliClient::setFollowingLoading(bool on)
