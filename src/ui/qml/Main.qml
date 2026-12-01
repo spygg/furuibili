@@ -19,9 +19,21 @@ ApplicationWindow {
 
     readonly property bool framed: Platform.framelessSupported
     readonly property bool mobile: Platform.isMobile
-    readonly property var insets: SafeArea.margins
-    readonly property real safeTop: mobile && insets ? insets.top : 0
-    readonly property real safeBottom: mobile && insets ? insets.bottom : 0
+    // 安全区：不用 Qt 的 SafeArea —— 它在「状态栏 + 挖孔」机型上会把两者相加，
+    // 顶部平白多出一个状态栏高度，横屏还会把同一个值同时塞进 left/top。
+    // 这里直接取平台侧读到的 WindowInsets，并且系统栏与挖孔**取 max 不相加**：
+    // 灵动岛本身就在状态栏区域内，相加必然补过头。
+    readonly property real safeTop: mobile ? Math.max(Platform.insetTop, Platform.cutoutTop) : 0
+    readonly property real safeBottom: mobile ? Math.max(Platform.insetBottom,
+                                                         Platform.cutoutBottom) : 0
+    // 横屏挖孔在左/右（竖屏时这两个值通常是 0）
+    readonly property real safeLeft: mobile ? Math.max(Platform.insetLeft, Platform.cutoutLeft) : 0
+    readonly property real safeRight: mobile ? Math.max(Platform.insetRight,
+                                                        Platform.cutoutRight) : 0
+
+    // 旋转、进出分屏、软键盘显隐都会改安全区，系统不会主动通知 Qt，这里显式补一次。
+    // 窗口尺寸变化覆盖了旋转与分屏；visible 变化覆盖「从后台回来」那一趟。
+    onVisibleChanged: if (mobile && visible) Platform.refreshInsets(window)
 
     readonly property var tabTitles: [qsTr("首页"), qsTr("关注"), qsTr("消息"),
                                       qsTr("我的")]
@@ -56,12 +68,56 @@ ApplicationWindow {
                                           : (landscapeForm ? 1.15 : (split ? 1.0 : 1.06))
     onUiScaleTargetChanged: Theme.uiScale = uiScaleTarget
 
-    onWidthChanged: updateForm()
-    onHeightChanged: updateForm()
+    onWidthChanged: {
+        updateForm()
+        // 旋转 / 进分屏都会改窗口尺寸，安全区跟着变；系统不通知 Qt，这里补一次
+        if (mobile)
+            Platform.refreshInsets(window)
+    }
+    onHeightChanged: {
+        updateForm()
+        if (mobile)
+            Platform.refreshInsets(window)
+    }
+
+    // 接管 Qt 6.9+ ApplicationWindow 的自动安全区内边距。
+    //
+    // 窗口已经由 FuruiActivity 改成「内容画进状态栏与挖孔」（LAYOUT_FULLSCREEN +
+    // 挖孔模式 ALWAYS），所以整页必须由我们按 WindowInsets 补一次内边距，否则
+    // 顶栏会钻到状态栏下面、被灵动岛压住。
+    //
+    // 这里显式赋值覆盖 Qt 那条 safeAreaMargins 绑定，好处有二：
+    //   · 键盘弹出时 Android 会把 IME 高度也算进 safeArea.top（实测 40→96dp），
+    //     跟着 Qt 走就是「点搜索框整页往下跳一截」；我们的值只取状态栏/挖孔。
+    //   · 口径唯一：osSafe* 与页面里用的 safeTop/safeBottom 同源，不会出现
+    //     「padding 让一次、QML 又补一次」的双倍空白。
+    // 全屏播放例外：整页铺满（含挖孔区），由 CompPlayerBar 自己按 cutout* 让开。
+    //
+    // 必须运行时探测：Qt5 的 ApplicationWindow 没有 topPadding，声明式写法会直接
+    // 「Cannot assign to non-existent property」把整页加载搞挂（本项目踩过一次）。
+    function bindSafeAreaPadding() {
+        if (typeof window.topPadding === "undefined")
+            return
+        // 照 free_music_hunyuan 的分工：
+        //   · topPadding 绑 osSafeTop（= Qt safeArea 的冻结值）。显式赋值覆盖 Qt 那条
+        //     自动绑定，键盘弹出时不再把 IME 高度当成状态栏把整页推下去；数值与 Qt
+        //     自己让的相同，不会双倍。
+        //   · 其余 padding 清零，差额（inset*）由下面的外壳 anchors 让。
+        // 全屏播放例外：整页铺满（含挖孔区），由 CompPlayerBar 自己按 cutout* 让开。
+        window.topPadding = Qt.binding(function() {
+            return (mobile && !playerFullscreen) ? Platform.osSafeTop : 0
+        })
+        window.leftPadding = 0
+        window.rightPadding = 0
+        window.bottomPadding = 0
+    }
 
     Component.onCompleted: {
+        bindSafeAreaPadding()
         updateForm()
         Theme.uiScale = uiScaleTarget
+        if (mobile)
+            Platform.refreshInsets(window)
     }
 
     property int currentTab: 0
@@ -185,6 +241,13 @@ ApplicationWindow {
 
     ColumnLayout {
         anchors.fill: parent
+        // 差额安全区（照 free_music_hunyuan 的外壳）：osSafe* 是 Qt 已让出的量
+        // （走上面的 padding），inset* 是补齐缺口的部分（差额），两者相加 = 完整
+        // 系统栏。横屏挖孔在左右、手势条在底，都由这里让开。
+        anchors.topMargin: (mobile && !playerFullscreen) ? Platform.insetTop : 0
+        anchors.bottomMargin: mobile && !playerFullscreen ? Platform.insetBottom : 0
+        anchors.leftMargin: mobile ? Platform.insetLeft : 0
+        anchors.rightMargin: mobile ? Platform.insetRight : 0
         spacing: 0
 
         TitleBar {
@@ -349,7 +412,9 @@ ApplicationWindow {
                     CompTopBar {
                         Layout.fillWidth: true
                         wide: window.wide
-                        extraTop: window.safeTop
+                        // 安全区已经由窗口 padding 让过（见 bindSafeAreaPadding），
+                        // 顶栏这里再补就是双倍 —— 留着参数只为车机/桌面自绘标题栏的场景。
+                        extraTop: 0
                         showSearch: true
                         title: window.tabTitles[window.currentTab]
                         onSearchOpened: window.openSearch()
@@ -399,7 +464,8 @@ ApplicationWindow {
 
                     CompNavBar {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: window.wide ? 0 : Theme.px(58) + window.safeBottom
+                        // 底部安全区同样由窗口 padding 让过，这里不再加 safeBottom
+                        Layout.preferredHeight: window.wide ? 0 : Theme.px(58)
                         visible: !window.wide
                         wide: false
                         current: window.currentTab

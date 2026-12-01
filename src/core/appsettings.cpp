@@ -18,6 +18,7 @@ AppSettings::AppSettings(QObject *parent)
     m_danmakuOpacity = s.value(QStringLiteral("danmaku/opacity"), 0.9).toDouble();
     m_danmakuFontSize = s.value(QStringLiteral("danmaku/fontSize"), 18).toInt();
     m_carMode = s.value(QStringLiteral("ui/carMode"), false).toBool();
+    m_playMode = s.value(QStringLiteral("player/playMode"), 0).toInt();
     m_autoPlay = s.value(QStringLiteral("player/autoPlay"), true).toBool();
     m_backgroundPlay = s.value(QStringLiteral("player/backgroundPlay"), true).toBool();
 
@@ -180,6 +181,17 @@ void AppSettings::setCarMode(bool on)
     m_carMode = on;
     QSettings().setValue(QStringLiteral("ui/carMode"), on);
     emit carModeChanged();
+}
+
+void AppSettings::setPlayMode(int mode)
+{
+    if (mode < 0 || mode > 2)
+        mode = 0;
+    if (m_playMode == mode)
+        return;
+    m_playMode = mode;
+    QSettings().setValue(QStringLiteral("player/playMode"), mode);
+    emit playModeChanged();
 }
 
 void AppSettings::setAutoPlay(bool on)

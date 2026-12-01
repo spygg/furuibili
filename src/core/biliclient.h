@@ -158,6 +158,9 @@ public:
     Q_INVOKABLE void loadInteraction(const QString &bvid, qint64 upMid);
     Q_INVOKABLE void toggleVideoLike(const QString &bvid);
     Q_INVOKABLE void toggleUpFollow(qint64 upMid);
+    // 官方播放历史 / 跨端续播进度上报（x/v2/history/report）：
+    // 登录后调用生效，未登录静默跳过；失败只记日志不打扰播放。
+    Q_INVOKABLE void reportProgress(qint64 aid, qint64 cid, int progressSec);
 
     // 云端收藏夹：所有请求走共享 Cookie 罐，登录后自动带 SESSDATA。
     Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个

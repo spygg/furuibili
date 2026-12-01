@@ -15,8 +15,10 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #endif
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -25,13 +27,16 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QRunnable>
 #include <QSaveFile>
 #include <QSysInfo>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <climits>
+#include <functional>
 
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QJniEnvironment>
@@ -390,6 +395,78 @@ InstallResult installApk(const QString &path, QString *error)
 }
 #endif
 
+#ifdef Q_OS_ANDROID
+// 复制到公共「下载」目录：真正的活在 Java 侧（MediaStore 分区存储），这里只做桥接。
+// 返回实际展示名（系统可能加 (1)(2) 后缀），空串表示失败；失败原因 Java 侧写
+// logcat（tag=FuruiUpdate），C++ 侧再记一条到应用日志。
+QString androidCopyToDownloads(const QString &path, const QString &displayName)
+{
+    QJniEnvironment env;
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid())
+        return QString();
+    QJniObject r = QJniObject::callStaticObjectMethod(
+        "cn/furui/bilibili/UpdateInstaller", "copyToDownloads",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        context.object(),
+        QJniObject::fromString(path).object<jstring>(),
+        QJniObject::fromString(displayName).object<jstring>());
+    if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose))
+        return QString();
+    return r.toString();
+}
+#endif
+
+// ---------------------------------------------------------------- 第二段：校验
+
+// 整包 SHA-256 放全局线程池：几十 MB 在手机上算一次要几百毫秒，放 GUI 线程会把
+// 进度条自己的动画卡住，看起来就像「校验到一半死掉了」。每 1 MiB 回投一次进度。
+class HashRunnable : public QRunnable
+{
+public:
+    HashRunnable(const QString &path, quint64 gen, std::function<void(quint64, int)> progress,
+                 std::function<void(quint64, const QString &, const QString &)> done)
+        : m_path(path), m_gen(gen), m_progress(std::move(progress)), m_done(std::move(done))
+    {
+        setAutoDelete(true);
+    }
+
+    void run() override
+    {
+        QFile f(m_path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            m_done(m_gen, QString(), QStringLiteral("无法读取更新包：%1").arg(f.errorString()));
+            return;
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        const qint64 total = f.size();
+        qint64 read = 0;
+        int lastPct = -1;
+        while (!f.atEnd()) {
+            const QByteArray chunk = f.read(1 << 20);
+            if (chunk.isEmpty() && f.error() != QFileDevice::NoError) {
+                m_done(m_gen, QString(),
+                       QStringLiteral("读取更新包失败：%1").arg(f.errorString()));
+                return;
+            }
+            hash.addData(chunk);
+            read += chunk.size();
+            const int pct = total > 0 ? int(read * 100 / total) : -1;
+            if (pct != lastPct) {
+                lastPct = pct;
+                m_progress(m_gen, pct);
+            }
+        }
+        m_done(m_gen, QString::fromLatin1(hash.result().toHex()), QString());
+    }
+
+private:
+    QString m_path;
+    quint64 m_gen;
+    std::function<void(quint64, int)> m_progress;
+    std::function<void(quint64, const QString &, const QString &)> m_done;
+};
+
 } // namespace
 
 // 一轮检查的并行拉取状态：pending 归零时用 best 出结论
@@ -477,6 +554,7 @@ void UpdateChecker::checkForUpdates()
     m_changelog.clear();
     m_history.clear();
     m_downloadUrlFromManifest.clear();
+    setStage(QStringLiteral("checking"));
     emit stateChanged();
 
     if (!m_manifestOverride.isEmpty()) {
@@ -501,6 +579,9 @@ void UpdateChecker::probeLatestRelease()
         if (reply->error() == QNetworkReply::NoError) {
             const QJsonObject obj = QJsonDocument::fromJson(body).object();
             tag = obj.value(QLatin1String("tag_name")).toString().trimmed();
+            // 顺手记下官方资产的 size / digest：第二段校验要用它当信任根。
+            // API 拿不到（限流/被墙）时只是没有 digest，校验退化为大小+结构检查。
+            rememberAssetMeta(obj);
         }
         if (tag.startsWith(QLatin1Char('v')))
             tag.remove(0, 1);
@@ -580,8 +661,56 @@ void UpdateChecker::finishCheck(const std::shared_ptr<FetchState> &state)
     m_remoteVersion.clear();
     m_lastResult = QStringLiteral("无法获取更新信息（网络不可达或全部镜像失败）");
     Logger::write(QStringLiteral("W"), QStringLiteral("[update] %1").arg(m_lastResult));
+    setStage(QStringLiteral("idle"));
     emit stateChanged();
     emit checkFinished(false, m_lastResult);
+}
+
+// 官方 release 里当前平台资产的 size / digest 就是第二段校验的信任根。
+// digest 形如 "sha256:<hex>"（GitHub 对新上传资产提供），老资产可能为空 ——
+// 为空时第二段退化为「大小 + 包结构」检查，仍然比不校验强。
+void UpdateChecker::rememberAssetMeta(const QJsonObject &release)
+{
+    m_expectedSha256.clear();
+    m_expectedSize = 0;
+    m_assetName.clear();
+
+    const QString want = releaseAsset();
+    const QJsonArray assets = release.value(QLatin1String("assets")).toArray();
+    for (const QJsonValue &v : assets) {
+        const QJsonObject a = v.toObject();
+        const QString name = a.value(QLatin1String("name")).toString();
+        if (name != want)
+            continue;
+        m_assetName = name;
+        m_expectedSize = qint64(a.value(QLatin1String("size")).toDouble());
+        const QString digest = a.value(QLatin1String("digest")).toString();
+        if (digest.startsWith(QLatin1String("sha256:"), Qt::CaseInsensitive))
+            m_expectedSha256 = digest.mid(7).trimmed().toLower();
+        break;
+    }
+    if (!m_assetName.isEmpty()) {
+        Logger::write(QStringLiteral("I"),
+                      QStringLiteral("[update] 官方资产 %1 size=%2 digest=%3")
+                          .arg(m_assetName)
+                          .arg(m_expectedSize)
+                          .arg(m_expectedSha256.isEmpty()
+                                   ? QStringLiteral("(无，退化为结构校验)")
+                                   : m_expectedSha256.left(16) + QStringLiteral("…")));
+    }
+}
+
+void UpdateChecker::setStage(const QString &stage)
+{
+    if (m_stage == stage)
+        return;
+    m_stage = stage;
+    emit stateChanged();
+}
+
+QString UpdateChecker::packageName() const
+{
+    return m_assetName.isEmpty() ? releaseAsset() : m_assetName;
 }
 
 bool UpdateChecker::applyManifest(const QJsonObject &obj)
@@ -608,12 +737,31 @@ bool UpdateChecker::applyManifest(const QJsonObject &obj)
     const QJsonObject dl = obj.value(QLatin1String("downloads")).toObject();
     m_downloadUrlFromManifest = dl.value(platformKey()).toString().trimmed();
 
+    // 清单可以自带校验值（{"sha256": {"android": "…"}} 或直接 "sha256": "…"）。
+    // 这是 GitHub API 拿不到 digest 时的补充手段（API 限流/被墙、自建镜像发版），
+    // 也是本地用假清单演练「下载→校验」整条链路的入口。
+    const QString pkey = platformKey();
+    if (obj.contains(QLatin1String("sha256"))) {
+        const QJsonValue sv = obj.value(QLatin1String("sha256"));
+        const QString hex = sv.isObject() ? sv.toObject().value(pkey).toString()
+                                          : sv.toString();
+        if (!hex.trimmed().isEmpty())
+            m_expectedSha256 = hex.trimmed().toLower();
+    }
+    if (obj.contains(QLatin1String("size"))) {
+        const QJsonValue sv = obj.value(QLatin1String("size"));
+        const double bytes = sv.isObject() ? sv.toObject().value(pkey).toDouble() : sv.toDouble();
+        if (bytes > 0)
+            m_expectedSize = qint64(bytes);
+    }
+
     const bool has = hasUpdate();
     m_lastResult = has ? QString() : QStringLiteral("已是最新版本");
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[update] 本地 %1，远端 %2，%3")
                       .arg(localVersion(), remote,
                            has ? QStringLiteral("有更新") : QStringLiteral("已是最新")));
+    setStage(QStringLiteral("idle"));
     emit stateChanged();
     emit checkFinished(has, has ? QString() : m_lastResult);
     return true;
@@ -735,6 +883,7 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     if (!url.isValid() || !schemeOk) {
         m_downloading = false;
         m_progress = 0;
+        setStage(QStringLiteral("failed"));
         emit stateChanged();
         emit downloadFailed(QStringLiteral("未找到当前平台的更新包下载地址"));
         return;
@@ -745,6 +894,7 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     if (!out->open(QIODevice::WriteOnly)) {
         m_downloading = false;
         m_progress = 0;
+        setStage(QStringLiteral("failed"));
         emit stateChanged();
         emit downloadFailed(QStringLiteral("无法写入更新包：%1").arg(out->errorString()));
         return;
@@ -758,6 +908,7 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     req.setTransferTimeout(kDownloadIdleTimeoutMs);
     QNetworkReply *reply = m_net->get(req);
     m_downloadReply = reply;
+    setStage(QStringLiteral("downloading"));
 
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, out, gen] {
         if (gen != m_gen)
@@ -769,8 +920,10 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
                 if (gen != m_gen)
                     return;
                 const int p = total > 0 ? int(received * 100 / total) : -1;
-                if (p != m_progress) {
+                if (p != m_progress || received != m_downloadedBytes || total != m_totalBytes) {
                     m_progress = p;
+                    m_downloadedBytes = received;
+                    m_totalBytes = total > 0 ? total : m_totalBytes;
                     emit stateChanged();
                 }
             });
@@ -800,11 +953,13 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
         m_downloadReply.clear();
         m_downloading = false;
         m_progress = 100;
-        m_downloadedPath = path;
         Logger::write(QStringLiteral("I"),
-                      QStringLiteral("[update] 下载完成：%1").arg(path));
-        emit stateChanged();
-        emit downloadFinished(path);
+                      QStringLiteral("[update] 下载完成：%1（%2 字节）")
+                          .arg(path)
+                          .arg(QFileInfo(path).size()));
+        // 第一段结束，直接进第二段（校验）。下载完就 emit downloadFinished 的老做法
+        // 等于「没校验就把包当成品」，而下载线路里包含第三方代理，不能这么信任。
+        beginVerify(path, gen);
     });
 }
 
@@ -820,6 +975,7 @@ void UpdateChecker::downloadNextCandidate()
     m_downloading = false;
     m_progress = 0;
     m_downloadedPath.clear();
+    setStage(QStringLiteral("failed"));
     emit stateChanged();
     emit downloadFailed(QStringLiteral("所有下载线路均失败，请检查网络后重试"));
 }
@@ -845,8 +1001,191 @@ QString UpdateChecker::targetPath() const
     QString version = m_remoteVersion;
     if (!isValidVersion(version))
         version = QStringLiteral("unknown");
-    return dir.filePath(
-        QStringLiteral("FuruiBilibili-v%1-%2.%3").arg(version, platformKey(), suffix));
+    const QString name =
+        QStringLiteral("FuruiBilibili-v%1-%2.%3").arg(version, platformKey(), suffix);
+
+    // 更新目录里的历史垃圾：真机上实测会留下三类东西 ——
+    //   1) 上一版/上上版的整包 APK（每版 30+ MB，几个版本就是上百 MB）
+    //   2) QSaveFile 中途被打断留下 0 字节的 `xxx.apk.XXXXXX` 半成品
+    //   3) 校验失败删包后残留的空壳
+    // 这里在每次开新下载时清一遍：临时半成品一律删，旧包只留最近的一个
+    // （留一个是为了「装完发现是坏包，退回上一版还能手动装」）。
+    const QFileInfoList olds = dir.entryInfoList(QDir::Files, QDir::Time);
+    int keptOld = 0;
+    for (const QFileInfo &fi : olds) {
+        const QString fn = fi.fileName();
+        if (fn == name)
+            continue;
+        const bool temp = fn.contains(QLatin1String(".apk."));
+        if (temp || keptOld >= 1) {
+            if (QFile::remove(fi.absoluteFilePath()))
+                Logger::write(QStringLiteral("I"),
+                              QStringLiteral("[update] 清理更新目录：%1（%2 字节）")
+                                  .arg(fn)
+                                  .arg(fi.size()));
+            continue;
+        }
+        ++keptOld;
+    }
+    return dir.filePath(name);
+}
+
+// ---------------------------------------------------------------- 第二段：校验
+//
+// 为什么必须有这一段：下载线路里包含第三方代理（ghproxy 之类），它有能力返回
+// 任意内容。只有和 GitHub 官方 release 的 digest 对上，才说明落盘的包就是发布
+// 出来的那个。校验不通过一律删包并重新走队列，绝不把坏包交给系统安装器。
+void UpdateChecker::beginVerify(const QString &path, quint64 gen)
+{
+    if (gen != m_gen)
+        return;
+    m_verifying = true;
+    m_verifyProgress = -1;
+    m_downloading = false;
+    m_progress = 100;
+    setStage(QStringLiteral("verifying"));
+    emit stateChanged();
+
+    const qint64 actualSize = QFileInfo(path).size();
+    m_pendingPath = path;
+    if (m_expectedSize > 0 && actualSize != m_expectedSize) {
+        finishVerify(path, false,
+                     QStringLiteral("更新包大小不符（应为 %1 字节，实际 %2 字节）")
+                         .arg(m_expectedSize)
+                         .arg(actualSize));
+        return;
+    }
+
+    // 没有官方 digest 可比时，至少确认它是 ZIP/APK/ELF 而不是代理塞回来的 HTML 错误页
+    if (m_expectedSha256.isEmpty()) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            finishVerify(path, false, QStringLiteral("无法读取更新包：%1").arg(f.errorString()));
+            return;
+        }
+        const QByteArray head = f.read(4096);
+        f.close();
+        if (!looksLikeAsset(head)) {
+            finishVerify(path, false, QStringLiteral("更新包不是有效的安装包（文件头不符）"));
+            return;
+        }
+        m_verifyProgress = 100;
+        Logger::write(QStringLiteral("I"),
+                      QStringLiteral("[update] 无官方 digest，仅做结构校验（%1 字节）").arg(actualSize));
+        finishVerify(path, true, QString());
+        return;
+    }
+
+    const auto progress = [this](quint64 g, int pct) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, g, pct] {
+                if (g != m_gen || !m_verifying || pct == m_verifyProgress)
+                    return;
+                m_verifyProgress = pct;
+                emit stateChanged();
+            },
+            Qt::QueuedConnection);
+    };
+    const auto done = [this](quint64 g, const QString &sha, const QString &err) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, g, sha, err] {
+                if (g != m_gen)
+                    return;
+                // path 由外部闭包带不进来（Runnable 只回传内容），这里从成员取：
+                // beginVerify 已把落盘路径记在 m_pendingPath
+                if (!err.isEmpty()) {
+                    finishVerify(m_pendingPath, false, err);
+                    return;
+                }
+                if (sha.compare(m_expectedSha256, Qt::CaseInsensitive) != 0) {
+                    finishVerify(m_pendingPath, false,
+                                 QStringLiteral("SHA-256 校验失败（包可能被篡改或下载不完整）"));
+                    return;
+                }
+                finishVerify(m_pendingPath, true, QString());
+            },
+            Qt::QueuedConnection);
+    };
+    QThreadPool::globalInstance()->start(new HashRunnable(path, gen, progress, done));
+}
+
+void UpdateChecker::finishVerify(QString path, bool ok, const QString &why)
+{
+    m_verifying = false;
+    m_pendingPath.clear();
+
+    if (!ok) {
+        m_verifyProgress = -1;
+        m_progress = 0;
+        m_downloadedPath.clear();
+        m_copiedName.clear();
+        // 坏包必须删掉：留着的话下次点「安装更新」会把旧包交给安装器
+        QFile::remove(path);
+        Logger::write(QStringLiteral("W"), QStringLiteral("[update] 校验失败：%1").arg(why));
+        setStage(QStringLiteral("failed"));
+        m_lastResult = why;
+        emit downloadFailed(why);
+        return;
+    }
+
+    m_verifyProgress = 100;
+    m_downloadedPath = path;
+    m_copiedName.clear();
+    Logger::write(QStringLiteral("I"), QStringLiteral("[update] 校验通过：%1").arg(path));
+    afterVerified();
+}
+
+void UpdateChecker::afterVerified()
+{
+    setStage(QStringLiteral("ready"));
+    emit stateChanged();
+    emit downloadFinished(m_downloadedPath);
+
+    // 下载完就自动装（与福瑞音乐一致）：用户点「下载更新」的意图就是装上，
+    // 再让他点一次纯属多余。校验没过时根本走不到这里。
+    QTimer::singleShot(600, this, [this] {
+        if (m_stage != QLatin1String("ready") || m_downloadedPath.isEmpty())
+            return;   // 期间被取消 / 重新下载 / 已安装
+        emit notice(QStringLiteral("校验通过，正在调用系统安装…"));
+        installUpdate();
+    });
+}
+
+QString UpdateChecker::copyToDownloads()
+{
+    if (m_downloadedPath.isEmpty() || !QFileInfo::exists(m_downloadedPath)) {
+        emit notice(QStringLiteral("更新包不存在，请先下载"));
+        return QString();
+    }
+    const QString name = packageName();
+    QString copied;
+#ifdef Q_OS_ANDROID
+    copied = androidCopyToDownloads(m_downloadedPath, name);
+#else
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (dir.isEmpty())
+        dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    if (!dir.isEmpty() && QDir().mkpath(dir)) {
+        const QString dest = QDir(dir).filePath(name);
+        // 同名先删：QFile::copy 不会覆盖，留着会让用户以为复制成功了
+        QFile::remove(dest);
+        if (QFile::copy(m_downloadedPath, dest))
+            copied = name;
+    }
+#endif
+    if (copied.isEmpty()) {
+        Logger::write(QStringLiteral("W"), QStringLiteral("[update] 复制到下载目录失败"));
+        emit notice(QStringLiteral("复制到下载目录失败（可改用「打开所在目录」）"));
+        return QString();
+    }
+    m_copiedName = copied;
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[update] 已复制到下载目录：%1").arg(copied));
+    emit notice(QStringLiteral("已复制到「下载」目录：%1").arg(copied));
+    emit stateChanged();
+    return copied;
 }
 
 void UpdateChecker::downloadUpdate()
@@ -868,10 +1207,17 @@ void UpdateChecker::downloadUpdate()
                       QStringLiteral("[update] 用户触发重新下载，作废在途请求"));
     }
     m_downloading = true;
+    m_verifying = false;
     m_progress = -1;
+    m_verifyProgress = -1;
+    m_downloadedBytes = 0;
+    m_totalBytes = m_expectedSize > 0 ? m_expectedSize : 0;
+    m_copiedName.clear();
     m_downloadedPath.clear();
+    m_pendingPath.clear();
     m_queue.clear();
     m_queueIndex = 0;
+    setStage(QStringLiteral("probing"));
     emit stateChanged();
 
     const QStringList candidates = downloadCandidates(m_remoteVersion);
@@ -892,11 +1238,17 @@ void UpdateChecker::cancelDownload()
             probe->abort();
     }
     m_probeReplies.clear();
-    if (!m_downloading)
+    if (!m_downloading && !m_verifying)
         return;
     m_downloading = false;
+    m_verifying = false;
     m_progress = 0;
+    m_verifyProgress = -1;
+    m_downloadedBytes = 0;
+    m_copiedName.clear();
     m_downloadedPath.clear();
+    m_pendingPath.clear();
+    setStage(QStringLiteral("idle"));
     emit stateChanged();
     Logger::write(QStringLiteral("I"), QStringLiteral("[update] 已取消下载"));
 }

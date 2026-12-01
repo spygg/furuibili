@@ -60,8 +60,11 @@
         <!-- configChanges 里不能写 multiWindow（AAPT 直接报错）：分屏/折叠/旋转的尺寸变化
              由 screenSize|smallestScreenSize|screenLayout|orientation|density 接住，
              Activity 不重建，播放进度与页面栈得以保留。 -->
+        <!-- 用自己的 Activity 接管全面屏：内容画进状态栏与挖孔区，安全区由 C++ 读
+             WindowInsets 后交给 QML 补 padding（见 FuruiActivity.java 顶部注释）。
+             不改成这行的话，窗口会被系统压在挖孔下方，沉浸式全屏也留一条 40dp 空带。 -->
         <activity
-            android:name="org.qtproject.qt.android.bindings.QtActivity"
+            android:name="cn.furui.bilibili.FuruiActivity"
             android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density"
             android:label="@string/app_name"
             android:launchMode="singleTop"

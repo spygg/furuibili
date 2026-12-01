@@ -47,6 +47,7 @@ constexpr const char *kHasLikePath = "/x/web-interface/archive/has/like";
 constexpr const char *kLikeActionPath = "/x/web-interface/archive/like";
 constexpr const char *kRelationPath = "/x/relation";
 constexpr const char *kRelationModifyPath = "/x/relation/modify";
+constexpr const char *kHistoryReportPath = "/x/v2/history/report";
 
 QString formatCount(qint64 value)
 {
@@ -649,6 +650,30 @@ void BiliClient::toggleVideoLike(const QString &bvid)
                  },
                  referer);
     });
+}
+
+void BiliClient::reportProgress(qint64 aid, qint64 cid, int progressSec)
+{
+    if (aid <= 0 || cid <= 0 || progressSec < 5)
+        return;
+    // 未登录：官方历史同步不可用，本地历史照常记，这里静默跳过
+    if (cookieValue(QStringLiteral("bili_jct")).isEmpty())
+        return;
+    QUrlQuery body;
+    body.addQueryItem(QStringLiteral("aid"), QString::number(aid));
+    body.addQueryItem(QStringLiteral("cid"), QString::number(cid));
+    body.addQueryItem(QStringLiteral("progress"), QString::number(progressSec));
+    body.addQueryItem(QStringLiteral("type"), QStringLiteral("3")); // 3=视频稿件
+    const QString referer = QStringLiteral("https://www.bilibili.com/video/");
+    postForm(QStringLiteral("%1%2").arg(kApiHome, kHistoryReportPath), body,
+             [this](const QJsonObject &) {
+                 qInfo("[history] 播放进度已同步官方历史");
+             },
+             [](const QString &message) {
+                 // 后台动作失败不打扰播放，只留一行日志
+                 qInfo("[history] 进度上报未成功：%s", qUtf8Printable(message));
+             },
+             referer);
 }
 
 void BiliClient::toggleUpFollow(qint64 upMid)

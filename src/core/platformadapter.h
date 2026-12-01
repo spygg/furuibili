@@ -2,7 +2,9 @@
 
 #include <QObject>
 #include <QQmlEngine>
+#include <QPointer>
 #include <QQuickWindow>
+#include <QRect>
 #include <QString>
 
 // 平台适配层：把「窗口是不是无边框」「标题栏该画成哪一家的样子」「拖动/缩放/最小化
@@ -26,6 +28,28 @@ class PlatformAdapter : public QObject
     // 车机/中控大屏自动判定：物理屏 >= 7 英寸且横屏，设置页不再提供手动开关
     Q_PROPERTY(bool carMode READ carMode CONSTANT)
 
+    // 系统栏安全区（dp）：状态栏在顶、导航栏在底；横屏侧边导航会给 left/right
+    Q_PROPERTY(qreal insetLeft READ insetLeft NOTIFY insetsChanged)
+    Q_PROPERTY(qreal insetTop READ insetTop NOTIFY insetsChanged)
+    Q_PROPERTY(qreal insetRight READ insetRight NOTIFY insetsChanged)
+    Q_PROPERTY(qreal insetBottom READ insetBottom NOTIFY insetsChanged)
+    // 挖孔 / 灵动岛安全区（dp）：与系统栏分开报 —— 沉浸式全屏时系统栏变 0，但挖孔还在
+    Q_PROPERTY(qreal cutoutLeft READ cutoutLeft NOTIFY insetsChanged)
+    Q_PROPERTY(qreal cutoutTop READ cutoutTop NOTIFY insetsChanged)
+    Q_PROPERTY(qreal cutoutRight READ cutoutRight NOTIFY insetsChanged)
+    Q_PROPERTY(qreal cutoutBottom READ cutoutBottom NOTIFY insetsChanged)
+    Q_PROPERTY(bool hasCutout READ hasCutout NOTIFY insetsChanged)
+    // 要交给 QML 补的安全区（dp）= 按边取 max(系统栏, 挖孔)，窗口没铺满屏幕时归 0。
+    // QML 把 ApplicationWindow 的 topPadding/leftPadding/... **显式赋值**成这里的值：
+    // 显式赋值会覆盖 Qt 6.9+ 自己那条 safeAreaMargins 绑定，所以内容只让开一次。
+    // 为什么要抢过来：Qt 那条绑定会把软键盘高度也算进 top，导致「一点搜索框整页下移」；
+    // 而且它的数值来自 safeAreaMargins，在「状态栏 + 挖孔」机上会把两者相加（实测
+    // 141px + 141px）。这里统一用我们自己从 WindowInsets 读到的数，口径唯一。
+    Q_PROPERTY(qreal osSafeTop READ osSafeTop NOTIFY insetsChanged)
+    Q_PROPERTY(qreal osSafeBottom READ osSafeBottom NOTIFY insetsChanged)
+    Q_PROPERTY(qreal osSafeLeft READ osSafeLeft NOTIFY insetsChanged)
+    Q_PROPERTY(qreal osSafeRight READ osSafeRight NOTIFY insetsChanged)
+
 public:
     explicit PlatformAdapter(QObject *parent = nullptr);
 
@@ -36,6 +60,27 @@ public:
     bool isAndroid() const;
     bool carMode() const;
 
+    qreal insetLeft() const { return m_insetLeft; }
+    qreal insetTop() const { return m_insetTop; }
+    qreal insetRight() const { return m_insetRight; }
+    qreal insetBottom() const { return m_insetBottom; }
+    qreal cutoutLeft() const { return m_cutoutLeft; }
+    qreal cutoutTop() const { return m_cutoutTop; }
+    qreal cutoutRight() const { return m_cutoutRight; }
+    qreal cutoutBottom() const { return m_cutoutBottom; }
+    qreal osSafeTop() const { return m_osSafeTop; }
+    qreal osSafeBottom() const { return m_osSafeBottom; }
+    qreal osSafeLeft() const { return m_osSafeLeft; }
+    qreal osSafeRight() const { return m_osSafeRight; }
+    bool hasCutout() const
+    {
+        return m_cutoutLeft > 0 || m_cutoutTop > 0 || m_cutoutRight > 0 || m_cutoutBottom > 0;
+    }
+
+    // 重新读一次 WindowInsets 并广播。旋转、进出分屏、切全屏（沉浸）、软键盘显隐之后
+    // 都要调一次 —— 系统不会主动通知 Qt 这些变化。
+    Q_INVOKABLE void refreshInsets(QQuickWindow *window = nullptr);
+
     // 返回 false 表示当前窗口系统不支持（Wayland 等），调用方需自行退化处理
     Q_INVOKABLE bool startSystemMove(QQuickWindow *window);
     Q_INVOKABLE bool startSystemResize(QQuickWindow *window, int edges);
@@ -44,6 +89,40 @@ public:
     Q_INVOKABLE void toggleMaximize(QQuickWindow *window);
     Q_INVOKABLE void closeWindow(QQuickWindow *window);
 
+signals:
+    void insetsChanged();
+
 private:
+    // 照 free_music_hunyuan 的差额算法需要的中间量：
+    //   surfaceOffset*   android.R.id.content 的实测屏幕原点（dp）—— 部分 ROM 让出
+    //                    系统栏的方式是「把内容层整个下移」，却谎报窗口全屏
+    //   insetRetries     WindowInsets 尚未就绪时的重试计数（最多 6 次，间隔 220ms）
+    //   lastGeom         上一次窗口几何，变化时延迟重查（旋转后 statusBars 有过渡期）
+    //   emittedSafe*     上一次广播给 QML 的 osSafe*，用于变化检测
     QString m_osName;
+    qreal m_insetLeft = 0;
+    qreal m_insetTop = 0;
+    qreal m_insetRight = 0;
+    qreal m_insetBottom = 0;
+    qreal m_cutoutLeft = 0;
+    qreal m_cutoutTop = 0;
+    qreal m_cutoutRight = 0;
+    qreal m_cutoutBottom = 0;
+    // Qt 已让出的安全区（safeAreaMargins）。IME 可见期间冻结，避免把键盘高度当成
+    // 状态栏高度写进 padding（参考 free_music_hunyuan 的 IME 污染结论）。
+    qreal m_osSafeTop = 0;
+    qreal m_osSafeBottom = 0;
+    qreal m_osSafeLeft = 0;
+    qreal m_osSafeRight = 0;
+    qreal m_surfaceOffsetTop = 0;
+    qreal m_surfaceOffsetLeft = 0;
+    int m_insetRetries = 0;
+    QRect m_lastGeom;
+    qreal m_emittedSafeTop = 0;
+    qreal m_emittedSafeLeft = 0;
+    qreal m_emittedSafeRight = 0;
+    QPointer<QQuickWindow> m_safeAreaWindow;
+
+    // 照 free_music_hunyuan：量 android.R.id.content 的实测屏幕原点
+    void querySurfaceOffset(QQuickWindow *window);
 };

@@ -73,6 +73,10 @@ Item {
             } else if (playbackState === MediaPlayer.StoppedState) {
                 audioPlayer.stop()
             }
+            // 播放时向系统申请音频焦点，暂停时释放：申请到之后别的应用出声
+            // （来电、导航播报、另一个播放器）系统会通知我们，见下面的 Connections
+            if (typeof Audio !== "undefined")
+                Audio.setPlaying(playbackState === MediaPlayer.PlayingState)
             page.syncTray()
         }
 
@@ -104,6 +108,57 @@ Item {
         playbackRate: page.playbackRate
 
         onErrorOccurred: (error, errorString) => console.log("[audio]", errorString)
+    }
+
+    // 音频焦点 / 耳机断开：系统说「该让出去了」就暂停。
+    // 蓝牙或有线耳机断开时（ACTION_AUDIO_BECOMING_NOISY）不暂停，声音会突然从
+    // 外放响起来；别的应用要出声（来电、导航播报）时同理，抢不过就该让开。
+    Connections {
+        target: (typeof Audio !== "undefined") ? Audio : null
+
+        function onInterrupted(reason) {
+            if (player.playbackState === MediaPlayer.PlayingState) {
+                player.pause()
+                if (page.dashAudio)
+                    audioPlayer.pause()
+                page.controlsVisible = true
+            }
+            page.showToast(reason)
+        }
+    }
+
+    // 官方历史 / 跨端续播进度同步：播放中每 15 秒上报一次（官方客户端同款节流）。
+    // 未登录时 C++ 侧静默跳过，本地历史不受影响。
+    Timer {
+        interval: 15000
+        repeat: true
+        running: player.playbackState === MediaPlayer.PlayingState && page.info.aid > 0
+        onTriggered: Bili.reportProgress(page.info.aid,
+                                         page.currentPage ? page.currentPage.cid : 0,
+                                         Math.floor(page.posMs / 1000))
+    }
+
+    // 手动暂停时补报一次进度。换片的 stop 不在这里报——那时 info/pages 已被
+    // videoReady 换成新视频，会拿新 cid 配旧进度造成错报；换片终点在 playPage 开头报。
+    Connections {
+        target: player
+
+        function onPlaybackStateChanged() {
+            if (player.playbackState !== MediaPlayer.PausedState || page.info.aid <= 0)
+                return
+            if (page.posMs > 5000)
+                Bili.reportProgress(page.info.aid,
+                                    page.currentPage ? page.currentPage.cid : 0,
+                                    Math.floor(page.posMs / 1000))
+        }
+    }
+
+    // 旋转、进出全屏会让挖孔位置整个变（竖屏在顶部 ↔ 横屏在左右），
+    // 系统不会通知 Qt，转完等一下再读一次 WindowInsets
+    Timer {
+        id: insetsTimer
+        interval: 350
+        onTriggered: Platform.refreshInsets(page.Window.window)
     }
 
     Connections {
@@ -169,6 +224,11 @@ Item {
     function playPage(index) {
         if (!pages || index < 0 || index >= pages.length)
             return
+        // 换分P/换片前把当前进度补报一次官方历史（此刻 info/pages 还是旧的，
+        // 再往后 posMs 就被清零、cid 也换了，没有正确的上报时机）
+        if (page.info.aid > 0 && posMs > 5000)
+            Bili.reportProgress(page.info.aid, page.currentPage ? page.currentPage.cid : 0,
+                                Math.floor(posMs / 1000))
         pageIndex = index
         posMs = 0
         durMs = 0
@@ -190,14 +250,68 @@ Item {
     }
 
     function onPlaybackEnded() {
-        if (pages && pageIndex + 1 < pages.length) {
-            playPage(pageIndex + 1)
+        // 播放模式：0=顺序 / 1=单集循环 / 2=列表循环（EndOfMedia 时已停，重播要显式拉起）
+        if (Settings.playMode === 1) {
+            replayCurrent()
+            return
+        }
+        if (pages && pages.length > 0) {
+            if (pageIndex + 1 < pages.length) {
+                playPage(pageIndex + 1)
+            } else if (Settings.playMode === 2) {
+                playPage(0)   // 列表循环：最后一P播完回到P1（单P视频即重播本集）
+            } else if (autoPlayNextRelated()) {
+                // 顺序模式：分P播完自动连播相关推荐（系列剧常是独立 bvid 的一串）
+            } else {
+                // EndOfMedia 时 playbackState 已是 StoppedState，联动分支会停音频，
+                // 这里再显式停一次兜底（音频轨偶尔比视频轨长一两秒）
+                if (page.info.aid > 0 && posMs > 5000)
+                    Bili.reportProgress(page.info.aid, page.currentPage ? page.currentPage.cid : 0,
+                                        Math.floor(posMs / 1000))
+                audioPlayer.stop()
+                controlsVisible = true
+            }
+        } else if (autoPlayNextRelated()) {
+            // 单P视频播完同样走连播
         } else {
-            // EndOfMedia 时 playbackState 已是 StoppedState，联动分支会停音频，
-            // 这里再显式停一次兜底（音频轨偶尔比视频轨长一两秒）
             audioPlayer.stop()
             controlsVisible = true
         }
+    }
+
+    // 顺序模式的自动连播：取相关推荐第一条接着播（切换走 page.bvid 赋值，
+    // 会触发 loadVideo → videoReady → playPage(0) 的完整换片流程）。返回是否成功发起。
+    function autoPlayNextRelated() {
+        if (Settings.playMode !== 0 || Settings.autoPlay === false)
+            return false
+        if (!Bili.related || Bili.related.count <= 0)
+            return false
+        var next = Bili.related.get(0)
+        if (!next || !next.bvid || next.bvid === page.bvid)
+            return false
+        showToast(qsTr("自动连播：%1").arg(next.title || ""))
+        page.bvid = next.bvid
+        return true
+    }
+
+    // 单集循环：视频/音频两条轨都从 0 重播（EndOfMedia 下 play() 本身会重头，
+    // 但音频轨要显式对齐，避免偶尔从中间接着响）
+    function replayCurrent() {
+        player.setPosition(0)
+        player.play()
+        posMs = 0
+        if (dashAudio && audioPlayer.source.toString() !== "") {
+            audioPlayer.setPosition(0)
+            audioPlayer.play()
+        }
+    }
+
+    // 循环切换播放模式：顺序 → 单集循环 → 列表循环 → 顺序
+    function cyclePlayMode() {
+        var modes = [0, 1, 2]
+        var names = [qsTr("顺序播放"), qsTr("单集循环"), qsTr("列表循环")]
+        Settings.playMode = (Settings.playMode + 1) % 3
+        showToast(names[Settings.playMode])
     }
 
     function togglePlay() {
@@ -257,6 +371,8 @@ Item {
                 win.contentOrientation = fullscreen ? Qt.LandscapeOrientation
                                                     : Qt.PrimaryOrientation
         }
+        // 转屏后挖孔从顶部挪到左右（或反过来），重新读一次安全区
+        insetsTimer.restart()
         fullscreenToggled(fullscreen)
         pokeControls()
     }
@@ -393,7 +509,9 @@ Item {
             id: danmakuToggle
             anchors.top: parent.top
             anchors.right: parent.right
-            anchors.margins: Theme.px(12)
+            // 全屏时让开挖孔（横屏挖孔可能在右上角），非全屏时窗口已让出状态栏
+            anchors.topMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutTop : 0)
+            anchors.rightMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutRight : 0)
             width: Theme.px(34)
             height: Theme.px(34)
             radius: Theme.px(9)
@@ -443,11 +561,18 @@ Item {
             posMs: page.posMs
             durMs: page.durMs
             danmakuOn: Settings.danmakuEnabled
+            playMode: Settings.playMode
             fullscreen: page.fullscreen
             title: page.wide || page.fullscreen ? (page.info.title || "") : ""
             qualityName: page.qualityName
             controlsVisible: page.controlsVisible
             showQuality: true
+            // 全屏是沉浸式（系统栏被隐藏），此时只剩挖孔还在挡视线：
+            // 顶部让开灵动岛、左右让开横屏挖孔、底部让开手势条
+            safeTop: page.fullscreen ? Platform.cutoutTop : 0
+            safeBottom: page.fullscreen ? Platform.cutoutBottom : 0
+            safeLeft: page.fullscreen ? Platform.cutoutLeft : 0
+            safeRight: page.fullscreen ? Platform.cutoutRight : 0
 
             onTogglePlay: page.togglePlay()
             onSeekTo: (ms) => {
@@ -456,6 +581,7 @@ Item {
                 page.seekDragging = false
             }
             onToggleDanmaku: Settings.danmakuEnabled = !Settings.danmakuEnabled
+            onLoopClicked: page.cyclePlayMode()
             onQualityClicked: qualityPopup.open()
             onFullscreenClicked: page.toggleFullscreen()
             onBackClicked: page.toggleFullscreen()

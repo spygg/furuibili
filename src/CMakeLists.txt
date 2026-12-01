@@ -114,6 +114,8 @@ qt_add_executable(FuruiBilibili
     core/openapiserver.cpp
     core/platformadapter.h
     core/platformadapter.cpp
+    core/audiogate.h
+    core/audiogate.cpp
     core/wbisigner.h
     core/wbisigner.cpp
     core/biliclient.h
@@ -212,6 +214,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/assets/ic_star.svg
         ui/qml/assets/ic_like.svg
         ui/qml/assets/ic_speed.svg
+        ui/qml/assets/ic_loop.svg
         ui/qml/assets/ic_message.svg
         ui/qml/assets/ic_comment.svg
         ui/qml/assets/ic_arrow.svg

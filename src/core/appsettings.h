@@ -14,6 +14,9 @@ class AppSettings : public QObject
     Q_PROPERTY(qreal danmakuOpacity READ danmakuOpacity WRITE setDanmakuOpacity NOTIFY danmakuOpacityChanged)
     Q_PROPERTY(int danmakuFontSize READ danmakuFontSize WRITE setDanmakuFontSize NOTIFY danmakuFontSizeChanged)
     Q_PROPERTY(bool carMode READ carMode WRITE setCarMode NOTIFY carModeChanged)
+    // 播放模式：0=顺序播完停 / 1=单集循环 / 2=列表循环（多P播完回到P1），
+    // 作用在分P（pages）上；单P视频时单集循环与列表循环等价于重播本集
+    Q_PROPERTY(int playMode READ playMode WRITE setPlayMode NOTIFY playModeChanged)
     Q_PROPERTY(bool autoPlay READ autoPlay WRITE setAutoPlay NOTIFY autoPlayChanged)
     // 后台播放：开启后窗口关闭退到托盘、最小化都继续出声；关闭时最小化即暂停、关闭即退出
     Q_PROPERTY(bool backgroundPlay READ backgroundPlay WRITE setBackgroundPlay
@@ -53,6 +56,8 @@ public:
 
     bool carMode() const { return m_carMode; }
     void setCarMode(bool on);
+    int playMode() const { return m_playMode; }
+    void setPlayMode(int mode);
     bool autoPlay() const { return m_autoPlay; }
     void setAutoPlay(bool on);
     bool backgroundPlay() const { return m_backgroundPlay; }
@@ -95,6 +100,7 @@ signals:
     void danmakuOpacityChanged();
     void danmakuFontSizeChanged();
     void carModeChanged();
+    void playModeChanged();
     void autoPlayChanged();
     void backgroundPlayChanged();
     void historyChanged();
@@ -113,6 +119,7 @@ private:
     qreal m_danmakuOpacity = 0.9;
     int m_danmakuFontSize = 18;
     bool m_carMode = false;
+    int m_playMode = 0;
     bool m_autoPlay = true;
     bool m_backgroundPlay = true;
     QVariantList m_history;

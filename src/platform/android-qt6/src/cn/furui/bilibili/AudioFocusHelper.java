@@ -1,0 +1,171 @@
+// 福瑞哔哩 - 音频焦点 / 耳机断开监听
+//
+// Qt Multimedia 不管 Android 的音频焦点，也不监听耳机拔出，所以：
+//   · 蓝牙耳机一断，声音立刻从外放响起来；
+//   · 来电 / 导航播报 / 另一个播放器出声时两边一起放，声音打架。
+//
+// 这里申请 AUDIOFOCUS_GAIN（USAGE_MEDIA），系统一收回焦点就 nativeOnFocusChange
+// 回调到 C++；ACTION_AUDIO_BECOMING_NOISY（拔耳机 / 断蓝牙）走另一个回调。
+// C++ 侧落点见 src/core/audiogate.cpp。
+package cn.furui.bilibili;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.os.Build;
+import android.util.Log;
+
+public final class AudioFocusHelper {
+    private static final String TAG = "FuruiAudio";
+
+    private static AudioManager sAm;
+    private static AudioFocusRequest sRequest;   // API 26+
+    private static BroadcastReceiver sNoisy;
+    private static BroadcastReceiver sSelfTest;
+    private static boolean sFocused;
+
+    /** 焦点变化：-1 永久丢失、-2 暂时丢失、-3 建议压低、1 恢复 */
+    private static native void nativeOnFocusChange(int change);
+
+    /** 拔出有线耳机 / 断开蓝牙耳机 */
+    private static native void nativeOnBecomingNoisy();
+
+    private AudioFocusHelper() {}
+
+    private static final AudioManager.OnAudioFocusChangeListener LISTENER = change -> {
+        Log.i(TAG, "focus change=" + change);
+        if (change == AudioManager.AUDIOFOCUS_LOSS)
+            sFocused = false;
+        nativeOnFocusChange(change);
+    };
+
+    private static AudioManager am(Context context) {
+        if (sAm == null && context != null) {
+            sAm = (AudioManager) context.getApplicationContext()
+                    .getSystemService(Context.AUDIO_SERVICE);
+        }
+        return sAm;
+    }
+
+    /**
+     * 申请音频焦点。已持有则不重复申请。顺带注册耳机断开广播（只注册一次）。
+     * 返回是否拿到焦点。
+     */
+    public static synchronized boolean request(Context context) {
+        AudioManager mgr = am(context);
+        if (mgr == null) return false;
+
+        registerNoisy(context.getApplicationContext());
+        registerSelfTest(context.getApplicationContext());
+
+        if (sFocused) return true;
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (sRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build();
+                sRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(LISTENER)
+                        // 不自动 ducking：收到 -3 由上层决定要不要处理
+                        .setWillPauseWhenDucked(false)
+                        .build();
+            }
+            result = mgr.requestAudioFocus(sRequest);
+        } else {
+            result = mgr.requestAudioFocus(LISTENER, AudioManager.STREAM_MUSIC,
+                                           AudioManager.AUDIOFOCUS_GAIN);
+        }
+        sFocused = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        Log.i(TAG, "requestAudioFocus granted=" + sFocused);
+        return sFocused;
+    }
+
+    /** 释放焦点（暂停/停止播放时调用）。收音机等场景不要长期占着焦点。 */
+    public static synchronized void abandon(Context context) {
+        AudioManager mgr = am(context);
+        if (mgr == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (sRequest != null) mgr.abandonAudioFocusRequest(sRequest);
+            } else {
+                mgr.abandonAudioFocus(LISTENER);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "abandonAudioFocus failed", t);
+        }
+        sFocused = false;
+    }
+
+    /**
+     * 自测钩子：只给「可调试包」注册，发布包（FLAG_DEBUGGABLE=0）直接跳过。
+     *
+     * 真机上没有可靠办法让别的应用主动来抢焦点（QQ音乐/福瑞音乐启动后都不自动播），
+     * 所以留一个广播入口。它走的是和真实焦点回调**完全相同**的入口
+     * （AudioManager.OnAudioFocusChangeListener），验证的正是
+     * JNI → C++ → QML 这一段有没有断，不是另写一条假路径。
+     *
+     *   adb shell am broadcast -a cn.furui.bilibili.SELFTEST --es what focus --ei code -1
+     *   adb shell am broadcast -a cn.furui.bilibili.SELFTEST --es what noisy
+     */
+    private static void registerSelfTest(Context appContext) {
+        if (sSelfTest != null || appContext == null) return;
+        if ((appContext.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0)
+            return;
+        sSelfTest = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent intent) {
+                if (intent == null) return;
+                String what = intent.getStringExtra("what");
+                Log.i(TAG, "SELFTEST " + what);
+                if ("noisy".equals(what)) {
+                    nativeOnBecomingNoisy();
+                    return;
+                }
+                int code = intent.getIntExtra("code", AudioManager.AUDIOFOCUS_LOSS);
+                LISTENER.onAudioFocusChange(code);
+            }
+        };
+        IntentFilter filter = new IntentFilter("cn.furui.bilibili.SELFTEST");
+        try {
+            if (Build.VERSION.SDK_INT >= 33)
+                appContext.registerReceiver(sSelfTest, filter, Context.RECEIVER_EXPORTED);
+            else
+                appContext.registerReceiver(sSelfTest, filter);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerReceiver(selftest) failed", t);
+            sSelfTest = null;
+        }
+    }
+
+    private static void registerNoisy(Context appContext) {        if (sNoisy != null || appContext == null) return;
+        sNoisy = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent intent) {
+                if (intent == null) return;
+                if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                    Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY");
+                    nativeOnBecomingNoisy();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        try {
+            // Android 13+ 注册广播必须带导出标记；这是系统保护的广播，用 EXPORTED 合法
+            if (Build.VERSION.SDK_INT >= 33)
+                appContext.registerReceiver(sNoisy, filter, Context.RECEIVER_EXPORTED);
+            else
+                appContext.registerReceiver(sNoisy, filter);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerReceiver(noisy) failed", t);
+            sNoisy = null;
+        }
+    }
+}

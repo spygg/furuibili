@@ -15,6 +15,7 @@
 
 #include "core/accountmanager.h"
 #include "core/appsettings.h"
+#include "core/audiogate.h"
 #include "core/biliclient.h"
 #include "core/downloadmanager.h"
 #include "core/ffmpegmuxer.h"
@@ -222,6 +223,8 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Download"), &download);
     context->setContextProperty(QStringLiteral("Api"), api);
     context->setContextProperty(QStringLiteral("Updater"), updater);
+    // 音频焦点 / 耳机断开：PageVideo 播放时申请焦点，系统收回时发 interrupted 信号
+    context->setContextProperty(QStringLiteral("Audio"), AudioGate::instance());
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
     context->setContextProperty(QStringLiteral("Tray"), TrayController::instance());
     context->setContextProperty(QStringLiteral("AppVersion"),
