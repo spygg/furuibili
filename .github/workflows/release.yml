@@ -310,22 +310,50 @@ jobs:
           # "No available Qt version found by specified inputs"，这里绝不要覆盖。
           target: android
           arch: android_arm64_v8a
-          # qtwebview 是「密码登录遇验证码」时内置网页登录的后端，Android 上缺了
-          # 就只能扫码登录。早先漏配这个模块，CMake 里又是硬性 FATAL_ERROR，
-          # 结果 v1.3.0 的 Android job 直接构建失败、Release 没发出来。
-          modules: 'qtmultimedia,qtwebview'
+          # 只装确定存在的模块。qtwebview（内置网页登录的后端）单独在后面
+          # 以「尽力而为」的方式补装：它装不上就不支持网页登录（降级为扫码登录），
+          # 但绝不能因此让整个 APK 出不来 —— v1.3.0 第一次发版就是这么挂的。
+          modules: 'qtmultimedia'
           cache: false
 
       # 失败时把请求参数写成 annotation（日志下载 API 匿名不可读）。
+      # 注意：这里不要写死模块清单 —— 之前写死成 modules=qtmultimedia，
+      # 结果真实失败原因（模块名/镜像）全被这句描述带偏了。
       - name: Qt install failure diagnostics
         if: failure() && steps.qt_android_install.outcome == 'failure'
         run: |
-          echo "::error::Android Qt install failed: version=${{ env.QT_VERSION }} target=android arch=android_arm64_v8a modules=qtmultimedia (host 由 action 自动选 all_os)"
+          echo "::error::Android Qt install failed: version=${{ env.QT_VERSION }} target=android arch=android_arm64_v8a（基础模块，见 install 步骤日志）"
 
       # 下一次 install-qt-action 会把 QT_ROOT_DIR 覆盖成桌面 kit 的路径，
       # 所以这里先把 Android kit 的位置存进自定义变量，供 build_android_linux.sh 用。
       - name: Save Android Qt kit path
         run: echo "QT_ANDROID_KIT=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+
+      # qtwebview（内置网页登录的后端）单独补装，失败只告警。
+      # 放在这里是因为：它属于「有更好、没有也能用」的模块，而 install-qt-action
+      # 一旦拿不到模块就会整体失败，等于一个可选模块把整条发版线拖死。
+      # 失败时 CMake 侧会降级（BILI_HAVE_WEBVIEW=0，登录页隐藏网页登录入口），
+      # APK 仍然能出，只是验证码场景改用扫码登录。
+      - name: Install QtWebView module (best effort)
+        id: qt_webview
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check aqtinstall || true
+          OUT="$RUNNER_TEMP/qtwebview"
+          if python3 -m aqt install-qt linux android "$QT_VERSION" android_arm64_v8a \
+                --outputdir "$OUT" --modules qtwebview; then
+            SRC="$OUT/$QT_VERSION/android_arm64_v8a"
+            if [ -d "$SRC" ]; then
+              # aqt 只装了这一个模块，把它的文件并进完整套件
+              cp -a "$SRC/." "$QT_ANDROID_KIT/"
+              echo "::notice::qtwebview 已并入 Android 套件，本次 APK 支持内置网页登录"
+            else
+              echo "::warning::aqt 输出目录不符合预期（$SRC），跳过 qtwebview"
+            fi
+          else
+            echo "::warning::qtwebview 安装失败：本次 APK 不含内置网页登录（仅扫码登录），构建继续"
+          fi
 
       - name: Install Qt host kit (QT_HOST_PATH)
         uses: jurplel/install-qt-action@v4
