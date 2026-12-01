@@ -94,38 +94,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 桌面三条腿统一 Qt **6.11.1**：与本地主交付（Qt 6.11.1/6.11.x + MinGW 13.1）
+          # 和 Android job 完全一致。版本错配会踩到「本地好、流水线包坏」的坑：
+          # 自编译的 WebView2 后端用的就是 6.11.x 的 QtWebView 私有头
+          # （见 src/cmake/FuruiWebView2.cmake，只在 6.11.x 编译）。
+          # aqtinstall / install-qt-action 不支持 6.11 的 desktop 新布局
+          # （qt6_6111/qt6_6111_mingw/…），统一改走仓库内镜像直装脚本。
+          # archdir 是解包后的 kit 目录名，由 install_qt_mirror.sh 决定。
           - name: Windows (MinGW 13.1 x64)
             key: windows-x64
             os: windows-2022
-            qt: '6.8.3'
-            host: windows
-            target: desktop
-            arch: win64_mingw
-            # Qt 包不含编译器；MinGW 工具已从 tools_mingw（只到 810）拆到 tools_mingw1310
-            tools: 'tools_mingw1310,qt.tools.win64_mingw1310'
-            modules: 'qtmultimedia'
+            qt: '6.11.1'
+            archdir: mingw_64
+            component: DesktopWindows
             artifact: FuruiBilibili-windows-x64.zip
           - name: Linux (x86_64)
             key: linux-x86_64
             os: ubuntu-22.04
-            qt: '6.8.3'
-            host: linux
-            target: desktop
-            # Qt 元数据里 linux x86_64 的架构 id 已由 gcc_64 改名 linux_gcc_64
-            arch: linux_gcc_64
-            tools: ''
-            modules: 'qtmultimedia'
+            qt: '6.11.1'
+            archdir: gcc_64
+            component: DesktopLinux
             artifact: FuruiBilibili-linux-x86_64.AppImage
           - name: macOS (x86_64)
             key: macos-x86_64
             os: macos-15-intel
-            qt: '6.8.3'
-            host: mac
-            target: desktop
-            arch: clang_64
-            tools: ''
-            # Qt 6 把 Multimedia 拆成独立模块，基础包不含 Qt6Multimedia
-            modules: 'qtmultimedia'
+            qt: '6.11.1'
+            archdir: macos
+            component: DesktopMac
             artifact: FuruiBilibili-macos-x86_64.zip
 
     steps:
@@ -133,23 +128,61 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref }}
 
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ matrix.qt }}
-          host: ${{ matrix.host }}
-          target: ${{ matrix.target }}
-          arch: ${{ matrix.arch }}
-          tools: ${{ matrix.tools }}
-          modules: ${{ matrix.modules }}
-          cache: false
+      # 桌面 Qt kit 走仓库内镜像脚本（与 Android job 同一份）：aqtinstall 对 6.11
+      # 新布局解析失败，而版本必须与本地主交付严格一致。脚本按 <ver>/<archdir>
+      # 解包，与 install-qt-action 的目录布局相同；这里手动补齐 QT_ROOT_DIR/PATH
+      #（后续 Configure/Deploy 步骤都靠这两个环境变量定位工具）。
+      - name: Install Qt ${{ matrix.qt }} (mirror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 7z：Ubuntu 走 apt；macOS runner 自带 p7zip 但不一定有 7z 命令，兜底 brew
+          if ! command -v 7z >/dev/null 2>&1 && ! command -v 7za >/dev/null 2>&1 \
+             && [ ! -f "/c/Program Files/7-Zip/7z.exe" ]; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends p7zip-full
+            else
+              brew install p7zip
+            fi
+          fi
+          bash src/scripts/install_qt_mirror.sh \
+            --version "${{ matrix.qt }}" \
+            --components "${{ matrix.component }}" \
+            --outdir "${{ runner.temp }}/Qt"
+          QTDIR="${{ runner.temp }}/Qt/${{ matrix.qt }}/${{ matrix.archdir }}"
+          test -d "$QTDIR" || { echo "::error::Qt kit 目录不存在: $QTDIR"; exit 1; }
+          echo "QT_ROOT_DIR=$QTDIR" >> "$GITHUB_ENV"
+          echo "$QTDIR/bin" >> "$GITHUB_PATH"
+
+      # Qt 包本身不含编译器：Windows 额外装 MinGW 13.1 工具链（tools_mingw1310）。
+      # 工具包是 meta 包（Updates.xml 里只有 MetadataName），镜像脚本不解析，
+      # 交给 aqtinstall 装 —— 它只负责工具，不碰 Qt 本体，版本错配风险为零。
+      - name: Install MinGW 13.1 toolchain (Windows)
+        if: matrix.key == 'windows-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade aqtinstall
+          python -m aqt install-tool windows desktop tools_mingw1310 \
+            qt.tools.win64_mingw1310 -O "${{ runner.temp }}/Qt"
+          TOOLDIR="$(ls -d "${{ runner.temp }}"/Qt/Tools/mingw1310* 2>/dev/null | head -1)"
+          [ -n "$TOOLDIR" ] || { echo "::error::未找到 MinGW 工具链目录"; exit 1; }
+          echo "$TOOLDIR/bin" >> "$GITHUB_PATH"
+          echo "MINGW_BIN=$TOOLDIR/bin" >> "$GITHUB_ENV"
 
       - name: Install Linux runtime deps
         if: matrix.key == 'linux-x86_64'
         run: |
           sudo apt-get update
+          # Qt 6.11 的 libQt6Multimedia 在 Linux 上链了 PulseAudio 与 ALSA，
+          # 缺 dev 包会在链接期报大量 undefined reference；linuxdeploy-plugin-qt
+          # 扫描 xcb 平台插件依赖时缺 libxcb-icccm.so.4 等会直接 ERROR 退出。
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libxkbcommon-x11-0 libxcb-xinerama0 libxcb-cursor0 \
+            libpulse-dev libasound2-dev \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xkb1 libxcb-xfixes0 libxcb-sync1 libxcb-shm0 \
             zlib1g-dev desktop-file-utils patchelf file
 
       - name: Configure
@@ -161,9 +194,9 @@ jobs:
           if [ "${{ matrix.key }}" = "windows-x64" ]; then
             # runner 默认 MSVC 生成器；Qt 6 配套的 MinGW 13.1 不在默认 PATH
             EXTRA="-G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++"
-            export PATH="$IQTA_TOOLS/mingw1310_64/bin:$PATH"
+            export PATH="$MINGW_BIN:$PATH"
           fi
-          echo "QT_ROOT_DIR=$QT_ROOT_DIR  IQTA_TOOLS=$IQTA_TOOLS"
+          echo "QT_ROOT_DIR=$QT_ROOT_DIR  MINGW_BIN=${MINGW_BIN:-}"
           # CI 关掉内置 FFmpeg 自编译：FuruiFfmpeg.cmake 会在 configure 阶段
           # execute_process 调 build_ffmpeg.sh，在 Linux/Windows runner 上直接报
           # CMake Error（macOS 正常）。它只是 DASH 音视频合并后端，关掉后运行时
@@ -179,7 +212,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo "QT_ROOT_DIR=$QT_ROOT_DIR  IQTA_TOOLS=$IQTA_TOOLS"
+            echo "QT_ROOT_DIR=$QT_ROOT_DIR  MINGW_BIN=${MINGW_BIN:-}"
             grep -A 5 -Ei "CMake Error|Could NOT find|not found|FATAL|error:|No such file" cmake-configure.log | head -n 24 || true
           } | while IFS= read -r line; do
             line="${line//%/%25}"
@@ -190,7 +223,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.key }}" = "windows-x64" ]; then
-            export PATH="$IQTA_TOOLS/mingw1310_64/bin:$PATH"
+            export PATH="$MINGW_BIN:$PATH"
           fi
           cmake --build build --config Release --parallel
 
@@ -200,7 +233,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:IQTA_TOOLS) { $env:PATH = "$env:IQTA_TOOLS\mingw1310_64\bin;$env:PATH" }
+          if ($env:MINGW_BIN) { $env:PATH = "$env:MINGW_BIN;$env:PATH" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item build\FuruiBilibili.exe dist\
           # 不加 --qmldir 时 QtQuick / Controls 模块不会被复制，程序启动即白屏
@@ -285,9 +318,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
-      QT_VERSION: '6.8.3'
-      ANDROID_BUILD_TOOLS: '35.0.0'
-      ANDROID_NDK_VER: '26.1.10909125'
+      # 必须与本地构建一致（本地 = Qt 6.11.x + NDK 27.2）。Qt 6.11 的 gradle 模板
+      # 带进 androidx.core:1.17.0，要求 compileSdk ≥ 36；androiddeployqt 用已安装的
+      # 最高 platform 当 compileSdk，所以 SDK 侧必须装 android-36（targetSdk 仍是
+      # CMake 里的 34，不影响运行时行为）。host kit 同版本，避免 qmlcachegen 错配。
+      QT_VERSION: '6.11.1'
+      ANDROID_BUILD_TOOLS: '36.0.0'
+      ANDROID_PLATFORM: 'android-36'
+      ANDROID_NDK_VER: '27.2.12479018'
       ARTIFACT: FuruiBilibili-android-arm64-v8a.apk
     steps:
       - uses: actions/checkout@v4
@@ -300,72 +338,58 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Qt (Android + host)
-        id: qt_android_install
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          # Qt >= 6.7 的 Android 目标走 all_os host（install-qt-action 的默认值）。
-          # 之前显式写 host: linux 直接报
-          # "No available Qt version found by specified inputs"，这里绝不要覆盖。
-          target: android
-          arch: android_arm64_v8a
-          # 只装确定存在的模块。qtwebview（内置网页登录的后端）单独在后面
-          # 以「尽力而为」的方式补装：它装不上就不支持网页登录（降级为扫码登录），
-          # 但绝不能因此让整个 APK 出不来 —— v1.3.0 第一次发版就是这么挂的。
-          modules: 'qtmultimedia'
-          cache: false
-
-      # 失败时把请求参数写成 annotation（日志下载 API 匿名不可读）。
-      # 注意：这里不要写死模块清单 —— 之前写死成 modules=qtmultimedia，
-      # 结果真实失败原因（模块名/镜像）全被这句描述带偏了。
-      - name: Qt install failure diagnostics
-        if: failure() && steps.qt_android_install.outcome == 'failure'
+      # Qt 6.8+ 的 Android kit 已从 <host>_x86/android 移到 all_os/android/，旧树内容
+      # 已清空，aqtinstall 3.3.0（install-qt-action 默认）不支持新布局 —— CI 上就是
+      # "No latest version available for this request"。改用仓库内镜像直装脚本：
+      # 读 Updates.xml 逐包下载、sha1 校验、7z 解包到 install-qt-action 同款目录布局
+      #（产物 <outdir>/<ver>/android_arm64_v8a 含 qtmultimedia）。
+      - name: Install Qt 6 Android kit (mirror)
+        shell: bash
         run: |
-          echo "::error::Android Qt install failed: version=${{ env.QT_VERSION }} target=android arch=android_arm64_v8a（基础模块，见 install 步骤日志）"
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends p7zip-full
+          bash src/scripts/install_qt_mirror.sh \
+            --version "$QT_VERSION" \
+            --outdir "${{ runner.temp }}/Qt"
 
-      # 下一次 install-qt-action 会把 QT_ROOT_DIR 覆盖成桌面 kit 的路径，
-      # 所以这里先把 Android kit 的位置存进自定义变量，供 build_android_linux.sh 用。
+      # 后面的 host kit 步骤与 Android kit 同根目录，这里显式记下路径，
+      # 供 build_android_linux.sh 用（不依赖 QT_ROOT_DIR，它含义会随步骤变化）。
       - name: Save Android Qt kit path
-        run: echo "QT_ANDROID_KIT=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+        run: echo "QT_ANDROID_KIT=${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/android_arm64_v8a" >> "$GITHUB_ENV"
 
-      # qtwebview（内置网页登录的后端）单独补装，失败只告警。
-      # 放在这里是因为：它属于「有更好、没有也能用」的模块，而 install-qt-action
-      # 一旦拿不到模块就会整体失败，等于一个可选模块把整条发版线拖死。
-      # 失败时 CMake 侧会降级（BILI_HAVE_WEBVIEW=0，登录页隐藏网页登录入口），
-      # APK 仍然能出，只是验证码场景改用扫码登录。
+      # qtwebview（内置网页登录的后端）单独补装，失败只告警：
+      # 它属于「有更好、没有也能用」的模块，绝不能因为一个可选模块把整条发版线拖死
+      # （v1.3.0 第一次发版就是这么挂的）。失败时 CMake 侧降级
+      # （BILI_HAVE_WEBVIEW=0，登录页隐藏网页登录入口），APK 仍然能出。
       - name: Install QtWebView module (best effort)
-        id: qt_webview
         continue-on-error: true
+        shell: bash
         run: |
           set -uo pipefail
-          python3 -m pip install --quiet --disable-pip-version-check aqtinstall || true
-          OUT="$RUNNER_TEMP/qtwebview"
-          if python3 -m aqt install-qt linux android "$QT_VERSION" android_arm64_v8a \
-                --outputdir "$OUT" --modules qtwebview; then
-            SRC="$OUT/$QT_VERSION/android_arm64_v8a"
-            if [ -d "$SRC" ]; then
-              # aqt 只装了这一个模块，把它的文件并进完整套件
-              cp -a "$SRC/." "$QT_ANDROID_KIT/"
-              echo "::notice::qtwebview 已并入 Android 套件，本次 APK 支持内置网页登录"
-            else
-              echo "::warning::aqt 输出目录不符合预期（$SRC），跳过 qtwebview"
-            fi
+          if bash src/scripts/install_qt_mirror.sh \
+                --version "$QT_VERSION" \
+                --outdir "${{ runner.temp }}/Qt" \
+                --components WebView; then
+            echo "::notice::qtwebview 已并入 Android 套件，本次 APK 支持内置网页登录"
           else
             echo "::warning::qtwebview 安装失败：本次 APK 不含内置网页登录（仅扫码登录），构建继续"
           fi
 
-      - name: Install Qt host kit (QT_HOST_PATH)
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          host: linux
-          target: desktop
-          arch: linux_gcc_64
-          cache: false
+      # 交叉编译 host kit（QT_HOST_PATH）也走镜像脚本：aqtinstall 对 6.11 的 desktop
+      # 新布局（linux_x64/desktop/qt6_6111/qt6_6111/，解包到 gcc_64/）支持不全，
+      # 且 host 与 target 必须同版本（qmlcachegen 字节码格式）。
+      - name: Install Qt 6 host kit (QT_HOST_PATH, mirror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash src/scripts/install_qt_mirror.sh \
+            --version "$QT_VERSION" \
+            --outdir "${{ runner.temp }}/Qt" \
+            --components HostLinux
 
       - name: Save host Qt kit path
-        run: echo "QT_HOST_KIT=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+        run: echo "QT_HOST_KIT=${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64" >> "$GITHUB_ENV"
 
       - name: Install NDK + build-tools
         run: |
@@ -374,7 +398,8 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$SDK/cmdline-tools/latest/bin/sdkmanager" \
-            "ndk;${ANDROID_NDK_VER}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-34" > /dev/null
+            "ndk;${ANDROID_NDK_VER}" "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "platforms;${ANDROID_PLATFORM}" "platforms;android-34" > /dev/null
           echo "ANDROID_NDK_ROOT=$SDK/ndk/${ANDROID_NDK_VER}" >> "$GITHUB_ENV"
 
           # Qt for Android 不带 OpenSSL：APK 里少了 libssl_3 / libcrypto_3，
@@ -390,8 +415,7 @@ jobs:
         id: build_apk
         run: |
           set -euo pipefail
-          # 直接用前面存到 $GITHUB_ENV 的两个 kit 路径，别让脚本去猜 QT_ROOT_DIR
-          #（它已被第二次 install-qt-action 覆盖成桌面 kit）。
+          # 直接用前面存到 $GITHUB_ENV 的两个 kit 路径，别让脚本去猜 QT_ROOT_DIR。
           export QT_ANDROID="$QT_ANDROID_KIT"
           export QT_HOST="$QT_HOST_KIT"
           # 与桌面 configure 同理：CI 不做 FFmpeg NDK 交叉编译
@@ -399,6 +423,11 @@ jobs:
           test -x "$QT_ANDROID/bin/qt-cmake" \
             || { echo "::error::Android Qt kit 路径无效：$QT_ANDROID"; exit 1; }
           test -d "$QT_HOST" || { echo "::error::桌面 Qt kit 路径无效：$QT_HOST"; exit 1; }
+          # Qt 6.11 的 Linux 包里 qmlcachegen 在 libexec/（6.8 及更早在 bin/）
+          if [ ! -f "$QT_HOST/bin/qmlcachegen" ] && [ ! -f "$QT_HOST/libexec/qmlcachegen" ]; then
+            echo "::error::host kit 里找不到 qmlcachegen：$QT_HOST"
+            exit 1
+          fi
           bash src/scripts/build_android_linux.sh 2>&1 | tee android-build.log
           # 脚本产出的是「未签名」包（-unsigned.apk），签名后才是 ARTIFACT。
           # 之前这里检查的是最终包名，CI 会在这一步必然失败。
@@ -433,7 +462,7 @@ jobs:
           SDK="${ANDROID_SDK_ROOT}"
           BT="$SDK/build-tools/${ANDROID_BUILD_TOOLS}"
           # 用脚本统一拷贝出来的未签名包，不写死 Qt 的 android-build 目录
-          #（Qt 6.8 在 build/android/android-build，本机 6.11 在 build/android/src/android-build）。
+          #（Qt 6.11 在 build/android/src/android-build，6.8 在 build/android/android-build）。
           UNSIGNED="bin_android/FuruiBilibili-android-arm64-v8a-unsigned.apk"
           test -f "$UNSIGNED"
           OUT="bin_android/${ARTIFACT}"

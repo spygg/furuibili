@@ -4,8 +4,8 @@
 //
 // NOTE: 本目录的插件源码复制自 Qt 6.11.1，下方私有头（qwebviewfactory_p.h /
 // qfunctions_win_p.h）与 Qt6::WebViewPrivate 只在 Qt 6.11.x 下匹配。
-// src/cmake/FuruiWebView2.cmake 会在其他 Qt 版本（例如 CI 的 6.8.3）下跳过
-// 本插件，请不要在未经适配的情况下手工把它编进其他版本。
+// src/cmake/FuruiWebView2.cmake 会在其他 Qt 版本（如 6.12+）下跳过本插件
+// （CI 桌面三条腿已统一到 Qt 6.11.1，与本地一致，会编译本插件）。
 
 #include "qwebview2webview_p.h"
 #include "webview2_cookie_bridge.h"
