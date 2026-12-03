@@ -104,14 +104,22 @@ QString releaseAsset()
     return QStringLiteral("FuruiBilibili-linux-x86_64.AppImage");
 }
 
-// GitHub Releases 国内直连经常超时，这些是「前缀 + 完整原始 URL」式的公开反向代理。
-// 下载前会 Range 探测挑最快且真返回压缩包的一条，所以某条失效不影响其它条。
+// GitHub Releases 在国内直连经常慢/超时/打不开。这里维护一组公开可用的反向代理前缀，
+// 下载前用 Range 探测挑选当前网络下最快且返回真安装包的一条（与福瑞音乐一致）。
+// 约定用法是「前缀 + 完整原始 github.com URL」。探测是运行时做的，某条失效不影响其它条，
+// 也不写死顺序。
 QStringList githubProxyPrefixes()
 {
     return {
         QStringLiteral("https://gh-proxy.com/"),
-        QStringLiteral("https://ghproxy.net/"),
         QStringLiteral("https://gh-proxy.org/"),
+        QStringLiteral("https://ghproxy.net/"),
+        QStringLiteral("https://ghfast.top/"),
+        QStringLiteral("https://githubproxy.cc/"),
+        QStringLiteral("https://gh.llkk.cc/"),
+        QStringLiteral("https://mirror.ghproxy.com/"),
+        QStringLiteral("https://github.moeyy.xyz/"),
+        QStringLiteral("https://ghp.ci/"),
     };
 }
 
@@ -129,6 +137,9 @@ QList<QUrl> manifestUrls(const QString &ref)
                      .arg(QString::fromLatin1(kRepo), ref)
                  + path);
     urls << QUrl(QStringLiteral("https://fastly.jsdelivr.net/gh/%1@%2/")
+                     .arg(QString::fromLatin1(kRepo), ref)
+                 + path);
+    urls << QUrl(QStringLiteral("https://gcore.jsdelivr.net/gh/%1@%2/")
                      .arg(QString::fromLatin1(kRepo), ref)
                  + path);
     return urls;
@@ -417,16 +428,17 @@ QString androidCopyToDownloads(const QString &path, const QString &displayName)
 }
 #endif
 
-// ---------------------------------------------------------------- 第二段：校验
+// ---------------------------------------------------------------- 校验
 
-// 整包 SHA-256 放全局线程池：几十 MB 在手机上算一次要几百毫秒，放 GUI 线程会把
-// 进度条自己的动画卡住，看起来就像「校验到一半死掉了」。每 1 MiB 回投一次进度。
+// 整包 SHA-256 放全局线程池：几十 MB 在手机上算一次要几百毫秒，放 GUI 线程会卡住界面。
+// 与福瑞音乐的 PackageVerifier 一致：校验阶段不回投分段进度，只回传最终哈希，
+// 界面上始终只有一条进度（下载那条），校验期间沿用下载完成值。
 class HashRunnable : public QRunnable
 {
 public:
-    HashRunnable(const QString &path, quint64 gen, std::function<void(quint64, int)> progress,
+    HashRunnable(const QString &path, quint64 gen,
                  std::function<void(quint64, const QString &, const QString &)> done)
-        : m_path(path), m_gen(gen), m_progress(std::move(progress)), m_done(std::move(done))
+        : m_path(path), m_gen(gen), m_done(std::move(done))
     {
         setAutoDelete(true);
     }
@@ -439,9 +451,6 @@ public:
             return;
         }
         QCryptographicHash hash(QCryptographicHash::Sha256);
-        const qint64 total = f.size();
-        qint64 read = 0;
-        int lastPct = -1;
         while (!f.atEnd()) {
             const QByteArray chunk = f.read(1 << 20);
             if (chunk.isEmpty() && f.error() != QFileDevice::NoError) {
@@ -450,12 +459,6 @@ public:
                 return;
             }
             hash.addData(chunk);
-            read += chunk.size();
-            const int pct = total > 0 ? int(read * 100 / total) : -1;
-            if (pct != lastPct) {
-                lastPct = pct;
-                m_progress(m_gen, pct);
-            }
         }
         m_done(m_gen, QString::fromLatin1(hash.result().toHex()), QString());
     }
@@ -463,7 +466,6 @@ public:
 private:
     QString m_path;
     quint64 m_gen;
-    std::function<void(quint64, int)> m_progress;
     std::function<void(quint64, const QString &, const QString &)> m_done;
 };
 
@@ -554,7 +556,6 @@ void UpdateChecker::checkForUpdates()
     m_changelog.clear();
     m_history.clear();
     m_downloadUrlFromManifest.clear();
-    setStage(QStringLiteral("checking"));
     emit stateChanged();
 
     if (!m_manifestOverride.isEmpty()) {
@@ -661,7 +662,6 @@ void UpdateChecker::finishCheck(const std::shared_ptr<FetchState> &state)
     m_remoteVersion.clear();
     m_lastResult = QStringLiteral("无法获取更新信息（网络不可达或全部镜像失败）");
     Logger::write(QStringLiteral("W"), QStringLiteral("[update] %1").arg(m_lastResult));
-    setStage(QStringLiteral("idle"));
     emit stateChanged();
     emit checkFinished(false, m_lastResult);
 }
@@ -698,14 +698,6 @@ void UpdateChecker::rememberAssetMeta(const QJsonObject &release)
                                    ? QStringLiteral("(无，退化为结构校验)")
                                    : m_expectedSha256.left(16) + QStringLiteral("…")));
     }
-}
-
-void UpdateChecker::setStage(const QString &stage)
-{
-    if (m_stage == stage)
-        return;
-    m_stage = stage;
-    emit stateChanged();
 }
 
 QString UpdateChecker::packageName() const
@@ -761,7 +753,6 @@ bool UpdateChecker::applyManifest(const QJsonObject &obj)
                   QStringLiteral("[update] 本地 %1，远端 %2，%3")
                       .arg(localVersion(), remote,
                            has ? QStringLiteral("有更新") : QStringLiteral("已是最新")));
-    setStage(QStringLiteral("idle"));
     emit stateChanged();
     emit checkFinished(has, has ? QString() : m_lastResult);
     return true;
@@ -829,15 +820,21 @@ void UpdateChecker::probeAndDownload(const QStringList &candidates, quint64 gen)
                         return; // 已被「重新下载」作废
                     ProbeState::Item item;
                     item.url = urlString;
-                    // 只读 2KB 判断文件头：服务器忽略 Range 返回整包时也不会读进内存
+                    // 与福瑞音乐一致：只认 HTTP 200/206 且响应头是 zip/ELF 的线路，
+                    // 反代返回的 HTML 错误页在这里就被挡掉。只读 2KB，服务器忽略
+                    // Range 返回整包时也不会读进内存。
+                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    const QByteArray head = reply->read(2048);
                     item.valid = reply->error() == QNetworkReply::NoError
-                                 && looksLikeAsset(reply->read(2048));
+                                 && (status == 200 || status == 206)
+                                 && looksLikeAsset(head);
                     item.elapsedMs = clock->elapsed();
                     state->items.append(item);
                     Logger::write(QStringLiteral("I"),
-                                  QStringLiteral("[update] 线路 %1 → %2（%3ms）")
+                                  QStringLiteral("[update] 线路 %1 → %2（status=%3, %4ms）")
                                       .arg(urlString, item.valid ? QStringLiteral("OK")
                                                                  : QStringLiteral("不可用"))
+                                      .arg(status)
                                       .arg(item.elapsedMs));
                     if (--state->pending > 0)
                         return;
@@ -883,7 +880,6 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     if (!url.isValid() || !schemeOk) {
         m_downloading = false;
         m_progress = 0;
-        setStage(QStringLiteral("failed"));
         emit stateChanged();
         emit downloadFailed(QStringLiteral("未找到当前平台的更新包下载地址"));
         return;
@@ -894,7 +890,6 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     if (!out->open(QIODevice::WriteOnly)) {
         m_downloading = false;
         m_progress = 0;
-        setStage(QStringLiteral("failed"));
         emit stateChanged();
         emit downloadFailed(QStringLiteral("无法写入更新包：%1").arg(out->errorString()));
         return;
@@ -908,22 +903,20 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     req.setTransferTimeout(kDownloadIdleTimeoutMs);
     QNetworkReply *reply = m_net->get(req);
     m_downloadReply = reply;
-    setStage(QStringLiteral("downloading"));
 
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, out, gen] {
         if (gen != m_gen)
             return;
         out->write(reply->readAll());
     });
+    // 与福瑞音乐一致：只有一条进度（0..100，总量未知为 -1），校验不再单列一段
     connect(reply, &QNetworkReply::downloadProgress, this,
             [this, gen](qint64 received, qint64 total) {
                 if (gen != m_gen)
                     return;
                 const int p = total > 0 ? int(received * 100 / total) : -1;
-                if (p != m_progress || received != m_downloadedBytes || total != m_totalBytes) {
+                if (p != m_progress) {
                     m_progress = p;
-                    m_downloadedBytes = received;
-                    m_totalBytes = total > 0 ? total : m_totalBytes;
                     emit stateChanged();
                 }
             });
@@ -951,14 +944,12 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
             return;
         }
         m_downloadReply.clear();
-        m_downloading = false;
-        m_progress = 100;
         Logger::write(QStringLiteral("I"),
                       QStringLiteral("[update] 下载完成：%1（%2 字节）")
                           .arg(path)
                           .arg(QFileInfo(path).size()));
-        // 第一段结束，直接进第二段（校验）。下载完就 emit downloadFinished 的老做法
-        // 等于「没校验就把包当成品」，而下载线路里包含第三方代理，不能这么信任。
+        // 落盘后先校验（下载线路含第三方代理，不能信任返回内容）。校验通过才置
+        // 下载完成并通知 QML 自动拉起安装；进度只有上面那一条，不单列校验段。
         beginVerify(path, gen);
     });
 }
@@ -975,7 +966,6 @@ void UpdateChecker::downloadNextCandidate()
     m_downloading = false;
     m_progress = 0;
     m_downloadedPath.clear();
-    setStage(QStringLiteral("failed"));
     emit stateChanged();
     emit downloadFailed(QStringLiteral("所有下载线路均失败，请检查网络后重试"));
 }
@@ -1030,20 +1020,17 @@ QString UpdateChecker::targetPath() const
     return dir.filePath(name);
 }
 
-// ---------------------------------------------------------------- 第二段：校验
+// ---------------------------------------------------------------- 校验
 //
-// 为什么必须有这一段：下载线路里包含第三方代理（ghproxy 之类），它有能力返回
-// 任意内容。只有和 GitHub 官方 release 的 digest 对上，才说明落盘的包就是发布
-// 出来的那个。校验不通过一律删包并重新走队列，绝不把坏包交给系统安装器。
+// 下载线路里包含第三方代理，它有能力返回任意内容。只有和 GitHub 官方 release 的
+// digest 对上，才说明落盘的包就是发布出来的那个。校验不通过一律删包，绝不把坏包
+// 交给系统安装器。与福瑞音乐的 PackageVerifier 一致：校验阶段只翻 verifying 标志，
+// 不回投分段进度——界面上始终只有下载那一条进度条。
 void UpdateChecker::beginVerify(const QString &path, quint64 gen)
 {
     if (gen != m_gen)
         return;
     m_verifying = true;
-    m_verifyProgress = -1;
-    m_downloading = false;
-    m_progress = 100;
-    setStage(QStringLiteral("verifying"));
     emit stateChanged();
 
     const qint64 actualSize = QFileInfo(path).size();
@@ -1056,7 +1043,8 @@ void UpdateChecker::beginVerify(const QString &path, quint64 gen)
         return;
     }
 
-    // 没有官方 digest 可比时，至少确认它是 ZIP/APK/ELF 而不是代理塞回来的 HTML 错误页
+    // 没有官方 digest 可比时，至少确认它是 ZIP/APK/ELF 而不是代理塞回来的 HTML 错误页。
+    // 这条兜底也方便用 --update-manifest 指向本地假清单演练整条链路。
     if (m_expectedSha256.isEmpty()) {
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) {
@@ -1069,24 +1057,12 @@ void UpdateChecker::beginVerify(const QString &path, quint64 gen)
             finishVerify(path, false, QStringLiteral("更新包不是有效的安装包（文件头不符）"));
             return;
         }
-        m_verifyProgress = 100;
         Logger::write(QStringLiteral("I"),
                       QStringLiteral("[update] 无官方 digest，仅做结构校验（%1 字节）").arg(actualSize));
         finishVerify(path, true, QString());
         return;
     }
 
-    const auto progress = [this](quint64 g, int pct) {
-        QMetaObject::invokeMethod(
-            this,
-            [this, g, pct] {
-                if (g != m_gen || !m_verifying || pct == m_verifyProgress)
-                    return;
-                m_verifyProgress = pct;
-                emit stateChanged();
-            },
-            Qt::QueuedConnection);
-    };
     const auto done = [this](quint64 g, const QString &sha, const QString &err) {
         QMetaObject::invokeMethod(
             this,
@@ -1108,49 +1084,37 @@ void UpdateChecker::beginVerify(const QString &path, quint64 gen)
             },
             Qt::QueuedConnection);
     };
-    QThreadPool::globalInstance()->start(new HashRunnable(path, gen, progress, done));
+    QThreadPool::globalInstance()->start(new HashRunnable(path, gen, done));
 }
 
 void UpdateChecker::finishVerify(QString path, bool ok, const QString &why)
 {
     m_verifying = false;
     m_pendingPath.clear();
+    m_downloading = false;
 
     if (!ok) {
-        m_verifyProgress = -1;
         m_progress = 0;
         m_downloadedPath.clear();
         m_copiedName.clear();
         // 坏包必须删掉：留着的话下次点「安装更新」会把旧包交给安装器
         QFile::remove(path);
         Logger::write(QStringLiteral("W"), QStringLiteral("[update] 校验失败：%1").arg(why));
-        setStage(QStringLiteral("failed"));
         m_lastResult = why;
+        emit stateChanged();
         emit downloadFailed(why);
         return;
     }
 
-    m_verifyProgress = 100;
+    m_progress = 100;
     m_downloadedPath = path;
     m_copiedName.clear();
+    m_lastResult = QStringLiteral("更新包已通过 SHA-256 校验");
     Logger::write(QStringLiteral("I"), QStringLiteral("[update] 校验通过：%1").arg(path));
-    afterVerified();
-}
-
-void UpdateChecker::afterVerified()
-{
-    setStage(QStringLiteral("ready"));
     emit stateChanged();
-    emit downloadFinished(m_downloadedPath);
-
-    // 下载完就自动装（与福瑞音乐一致）：用户点「下载更新」的意图就是装上，
-    // 再让他点一次纯属多余。校验没过时根本走不到这里。
-    QTimer::singleShot(600, this, [this] {
-        if (m_stage != QLatin1String("ready") || m_downloadedPath.isEmpty())
-            return;   // 期间被取消 / 重新下载 / 已安装
-        emit notice(QStringLiteral("校验通过，正在调用系统安装…"));
-        installUpdate();
-    });
+    // 自动拉起安装交给 QML 的 onDownloadFinished（与福瑞音乐一致）：
+    // 下载中关掉弹层转入后台时，完成信号也能触发安装。
+    emit downloadFinished(path);
 }
 
 QString UpdateChecker::copyToDownloads()
@@ -1192,32 +1156,28 @@ void UpdateChecker::downloadUpdate()
 {
     if (m_checking || m_remoteVersion.isEmpty())
         return;
-    // 下载中再点＝重新下载：递增 gen 让旧探测/旧下载的迟到回调全部作废，
-    // 并 abort 在途连接。没有这条路径时，断网或线路卡死会把按钮锁死在「下载中」。
-    if (m_downloading) {
-        ++m_gen;
-        if (m_downloadReply)
-            m_downloadReply->abort();
-        for (QPointer<QNetworkReply> &probe : m_probeReplies) {
-            if (probe)
-                probe->abort();
-        }
-        m_probeReplies.clear();
-        Logger::write(QStringLiteral("I"),
-                      QStringLiteral("[update] 用户触发重新下载，作废在途请求"));
+    // 与福瑞音乐一致：每次下载都开启新代次，旧探测/下载/校验的迟到回调全部作废，
+    // 并 abort 在途连接。下载中再点就是「重新下载」，断网或线路卡死时不会锁死按钮。
+    ++m_gen;
+    if (m_downloadReply) {
+        m_downloadReply->abort();
+        m_downloadReply.clear();
     }
+    for (QPointer<QNetworkReply> &probe : m_probeReplies) {
+        if (probe)
+            probe->abort();
+    }
+    m_probeReplies.clear();
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[update] 用户触发下载，作废旧请求"));
     m_downloading = true;
     m_verifying = false;
-    m_progress = -1;
-    m_verifyProgress = -1;
-    m_downloadedBytes = 0;
-    m_totalBytes = m_expectedSize > 0 ? m_expectedSize : 0;
+    m_progress = -1;   // 探测阶段不确定进度，与福瑞音乐一致
     m_copiedName.clear();
     m_downloadedPath.clear();
     m_pendingPath.clear();
     m_queue.clear();
     m_queueIndex = 0;
-    setStage(QStringLiteral("probing"));
     emit stateChanged();
 
     const QStringList candidates = downloadCandidates(m_remoteVersion);
@@ -1243,12 +1203,9 @@ void UpdateChecker::cancelDownload()
     m_downloading = false;
     m_verifying = false;
     m_progress = 0;
-    m_verifyProgress = -1;
-    m_downloadedBytes = 0;
     m_copiedName.clear();
     m_downloadedPath.clear();
     m_pendingPath.clear();
-    setStage(QStringLiteral("idle"));
     emit stateChanged();
     Logger::write(QStringLiteral("I"), QStringLiteral("[update] 已取消下载"));
 }

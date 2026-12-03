@@ -28,6 +28,11 @@ Item {
         function onDownloadFailed(error) {
             page.updateNotice = error
         }
+        // 与福瑞音乐一致：校验通过即自动拉起安装（桌面打开所在目录）。
+        // 下载中关掉设置页转入后台时，完成信号同样会触发，不必守着页面。
+        function onDownloadFinished(path) {
+            Updater.installUpdate()
+        }
         function onCheckFinished(hasUpdate, message) {
             // 有更新时下面会展开说明，这里不用再重复一句
             page.updateNotice = ""
@@ -825,38 +830,21 @@ Item {
                 height: updateColumn.height + Theme.px(28)
 
                 // 「已是最新」和「拉不到清单」必须分得开，否则断网时也会写「已是最新版本」
-                readonly property string stage: Updater.stage
+                // 与福瑞音乐一致：校验阶段只翻 verifying，不再单列一段进度
                 readonly property string statusText: {
                     if (Updater.checking)
                         return qsTr("正在检查更新…")
-                    if (stage === "probing")
-                        return qsTr("正在选择下载线路…")
-                    if (stage === "downloading")
+                    if (Updater.verifying)
+                        return qsTr("正在校验更新包 SHA-256…")
+                    if (Updater.downloading)
                         return Updater.progress >= 0
                                ? qsTr("正在下载更新 %1%").arg(Updater.progress)
                                : qsTr("正在下载更新…")
-                    // 第二段：下载已落盘，正在和 GitHub 官方 digest 比对
-                    if (stage === "verifying")
-                        return Updater.verifyProgress >= 0
-                               ? qsTr("正在校验更新包 %1%").arg(Updater.verifyProgress)
-                               : qsTr("正在校验更新包…")
-                    if (stage === "ready")
-                        return qsTr("校验通过，正在调用系统安装…")
-                    if (stage === "failed" && Updater.lastResult.length > 0)
-                        return Updater.lastResult
                     if (Updater.downloadedPath.length > 0)
                         return qsTr("更新包已下载，点「安装更新」继续")
                     if (Updater.hasUpdate)
                         return qsTr("发现新版本 v%1").arg(Updater.remoteVersion)
                     return Updater.lastResult.length > 0 ? Updater.lastResult : qsTr("尚未检查")
-                }
-
-                // 字节数转人类可读（下载段右侧显示「31.7 MB / 31.7 MB」）
-                function fmtSize(n) {
-                    if (!n || n <= 0) return "—"
-                    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB"
-                    if (n >= 1024) return (n / 1024).toFixed(0) + " KB"
-                    return n + " B"
                 }
 
                 Column {
@@ -902,7 +890,7 @@ Item {
                             radius: height / 2
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            enabled: !Updater.checking && !Updater.downloading
+                            enabled: !Updater.checking && !Updater.downloading && !Updater.verifying
                             opacity: enabled ? 1 : 0.45
                             color: Theme.bg
                             border.width: 1
@@ -1012,136 +1000,69 @@ Item {
                             }
                         }
 
-                        // 两段式进度：下载段 → 校验段。两段各有自己的轨道，
-                        // 一眼能看出卡在「下载」还是「校验」，而不是一根条走两遍让人以为重来。
-                        Column {
+                        // 与福瑞音乐一致：只有一条进度。探测中/总大小未知时 progress=-1，
+                        // 按不确定进度显示；下载阶段 0..100；校验阶段沿用下载完成值，通过后置 100。
+                        Item {
                             width: parent.width
-                            spacing: Theme.px(6)
+                            height: Theme.px(14)
                             visible: Updater.downloading || Updater.verifying
                                      || Updater.downloadedPath.length > 0
 
-                            // —— 第一段：下载 ——
+                            Text {
+                                id: dlLabel
+                                anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Theme.px(28)
+                                text: qsTr("进度")
+                                color: Theme.sub
+                                font.pixelSize: Theme.px(10)
+                            }
+
                             Item {
-                                width: parent.width
-                                height: Theme.px(14)
+                                id: dlTrack
+                                anchors.left: dlLabel.right
+                                anchors.right: dlPct.left
+                                anchors.rightMargin: Theme.px(8)
+                                anchors.verticalCenter: parent.verticalCenter
+                                height: Theme.px(6)
 
-                                Text {
-                                    id: dlLabel
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Theme.px(28)
-                                    text: qsTr("下载")
-                                    color: Theme.sub
-                                    font.pixelSize: Theme.px(10)
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: height / 2
+                                    color: Theme.bg
                                 }
 
-                                Item {
-                                    anchors.left: dlLabel.right
-                                    anchors.right: dlPct.left
-                                    anchors.rightMargin: Theme.px(8)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    height: Theme.px(6)
+                                Rectangle {
+                                    // 不确定进度：一段半透明的固定宽度（对应 ProgressBar 的
+                                    // indeterminate）；确定进度则按百分比填满。
+                                    width: Updater.progress < 0
+                                           ? (Updater.downloading ? dlTrack.width * 0.35 : 0)
+                                           : dlTrack.width
+                                             * Math.min(100, Math.max(0, Updater.progress)) / 100
+                                    height: dlTrack.height
+                                    radius: height / 2
+                                    color: Theme.pink
+                                    opacity: Updater.progress < 0 && Updater.downloading ? 0.4 : 1
 
-                                    Rectangle {
-                                        anchors.fill: parent
-                                        radius: height / 2
-                                        color: Theme.bg
+                                    Behavior on width {
+                                        NumberAnimation { duration: 180 }
                                     }
-
-                                    Rectangle {
-                                        // 总大小未知（progress<0）时用一段固定宽度 + 半透明表示
-                                        // 「在动但不知道还剩多少」
-                                        width: Updater.progress < 0
-                                               ? (Updater.downloading ? parent.width * 0.35 : 0)
-                                               : parent.width
-                                                 * Math.min(100, Math.max(0, Updater.progress)) / 100
-                                        height: parent.height
-                                        radius: height / 2
-                                        color: Theme.pink
-                                        opacity: Updater.progress < 0 && Updater.downloading ? 0.4 : 1
-
-                                        Behavior on width {
-                                            NumberAnimation { duration: 180 }
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    id: dlPct
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Theme.px(88)
-                                    horizontalAlignment: Text.AlignRight
-                                    text: Updater.downloading
-                                          ? updateCard.fmtSize(Updater.downloadedBytes) + " / "
-                                            + updateCard.fmtSize(Updater.totalBytes)
-                                          : (Updater.downloadedPath.length > 0 ? qsTr("已完成") : "")
-                                    color: Theme.faint
-                                    font.pixelSize: Theme.px(10)
-                                    elide: Text.ElideLeft
                                 }
                             }
 
-                            // —— 第二段：校验（SHA-256 对照官方 digest）——
-                            Item {
-                                width: parent.width
-                                height: Theme.px(14)
-
-                                Text {
-                                    id: vfLabel
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Theme.px(28)
-                                    text: qsTr("校验")
-                                    color: Theme.sub
-                                    font.pixelSize: Theme.px(10)
-                                }
-
-                                Item {
-                                    anchors.left: vfLabel.right
-                                    anchors.right: vfPct.left
-                                    anchors.rightMargin: Theme.px(8)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    height: Theme.px(6)
-
-                                    Rectangle {
-                                        anchors.fill: parent
-                                        radius: height / 2
-                                        color: Theme.bg
-                                    }
-
-                                    Rectangle {
-                                        // 校验段的进度是「算到第几个字节」，不透明底、颜色稍浅，
-                                        // 与下载段的实心进度区分开
-                                        width: Updater.verifyProgress < 0
-                                               ? (Updater.verifying ? parent.width * 0.25 : 0)
-                                               : parent.width
-                                                 * Math.min(100, Math.max(0, Updater.verifyProgress)) / 100
-                                        height: parent.height
-                                        radius: height / 2
-                                        color: Theme.pink
-                                        opacity: Updater.verifyProgress < 0 && Updater.verifying ? 0.3 : 0.6
-
-                                        Behavior on width {
-                                            NumberAnimation { duration: 180 }
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    id: vfPct
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Theme.px(88)
-                                    horizontalAlignment: Text.AlignRight
-                                    text: Updater.verifying
-                                          ? (Updater.verifyProgress >= 0
-                                             ? Updater.verifyProgress + "%" : qsTr("校验中…"))
-                                          : (Updater.downloadedPath.length > 0 ? qsTr("已通过") : "")
-                                    color: Theme.faint
-                                    font.pixelSize: Theme.px(10)
-                                    elide: Text.ElideLeft
-                                }
+                            Text {
+                                id: dlPct
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Theme.px(88)
+                                horizontalAlignment: Text.AlignRight
+                                text: Updater.verifying ? qsTr("校验中…")
+                                      : (Updater.downloading
+                                         ? (Updater.progress >= 0 ? Updater.progress + "%" : qsTr("…"))
+                                         : (Updater.downloadedPath.length > 0 ? qsTr("已完成") : ""))
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                elide: Text.ElideLeft
                             }
                         }
 
@@ -1162,9 +1083,8 @@ Item {
                                     anchors.centerIn: parent
                                     text: Updater.verifying ? qsTr("校验中…")
                                           : Updater.downloadedPath.length > 0 ? qsTr("安装更新")
-                                          : (Updater.downloading || Updater.stage === "probing")
-                                            ? qsTr("重新下载")
-                                            : qsTr("下载更新")
+                                          : Updater.downloading ? qsTr("重新下载")
+                                          : qsTr("下载更新")
                                     color: "white"
                                     font.pixelSize: Theme.px(12)
                                 }

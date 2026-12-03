@@ -8,12 +8,16 @@
 //   2) 按该 ref 并行拉多镜像的 version.json，取其中最大的版本号——
 //      jsDelivr 各节点对 main 的缓存进度不一致，只认「第一个返回的」会被旧缓存带偏；
 //   3) 与本地版本做点分比较（不能做字符串不等判断：镜像里清单比本机旧时会误报新版本）；
-//   4) 有更新时下载当前平台产物：先 Range 探测各线路挑最快的，下载中途失败顺着队列回退；
-//   5) 下载完成后进第二段：算 SHA-256 与 GitHub 官方 release 资产的 digest 比对，
-//      通过才置 ready 并**自动拉起安装**（桌面打开所在目录）；校验失败一律重新下载，
+//   4) 有更新时先 Range 并行探测 GitHub 原链 + 各家加速镜像，只认返回真安装包的线路，
+//      按耗时排序后从最快的一条开始下载，中途失败顺着队列回退（与福瑞音乐一致）；
+//   5) 下载完成进校验：算 SHA-256 与 GitHub 官方 release 资产的 digest 比对，
+//      通过才置下载完成并通知 QML 自动拉起安装（桌面打开所在目录）；校验失败删包，
 //      绝不把一个可能被中间人替换的包交给系统安装器；
 //   6) 车机常禁应用内安装：copyToDownloads() 把包复制到公共「下载」目录（Android
 //      MediaStore，Android 10+ 无需存储权限），供系统文件管理器手动安装。
+//
+// 进度只有一条（progress）：探测阶段 -1（不确定进度），下载阶段 0..100，
+// 校验阶段沿用下载完成值，校验通过后置 100。校验不再单列一段进度条。
 //
 // 清单的唯一定义在仓库 src/version.json，下载地址支持 {version} 占位符。
 #include <QJsonObject>
@@ -44,20 +48,12 @@ class UpdateChecker : public QObject
     Q_PROPERTY(QVariantList history READ history NOTIFY stateChanged)
     Q_PROPERTY(bool checking READ checking NOTIFY stateChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY stateChanged)
-    // 第二段（校验）进行中：下载已落盘、正在算 SHA-256
+    // 校验进行中：下载已落盘、正在算 SHA-256（与福瑞音乐一致，不单列进度条）
     Q_PROPERTY(bool verifying READ verifying NOTIFY stateChanged)
-    // 两段式进度的阶段名（界面据此决定显示哪一段、按钮写什么）：
-    //   idle / checking / probing / downloading / verifying / ready / failed
-    Q_PROPERTY(QString stage READ stage NOTIFY stateChanged)
     // 远端版本是否真的比本地新（界面据此决定「下载更新」是否可用）
     Q_PROPERTY(bool hasUpdate READ hasUpdate NOTIFY stateChanged)
-    // 下载进度 0..100；总大小未知时为 -1
+    // 唯一的下载进度 0..100；探测中或总大小未知时为 -1（界面显示不确定进度）
     Q_PROPERTY(int progress READ progress NOTIFY stateChanged)
-    // 校验进度 0..100；未开始或总量未知时为 -1
-    Q_PROPERTY(int verifyProgress READ verifyProgress NOTIFY stateChanged)
-    // 已下载字节 / 总字节（界面显示「31.7 MB / 31.7 MB」）
-    Q_PROPERTY(qint64 downloadedBytes READ downloadedBytes NOTIFY stateChanged)
-    Q_PROPERTY(qint64 totalBytes READ totalBytes NOTIFY stateChanged)
     // 更新包的展示文件名（复制到下载目录时用它命名）
     Q_PROPERTY(QString packageName READ packageName CONSTANT)
     // 下载完成后安装包落盘路径
@@ -80,12 +76,8 @@ public:
     bool checking() const { return m_checking; }
     bool downloading() const { return m_downloading; }
     bool verifying() const { return m_verifying; }
-    QString stage() const { return m_stage; }
     bool hasUpdate() const;
     int progress() const { return m_progress; }
-    int verifyProgress() const { return m_verifyProgress; }
-    qint64 downloadedBytes() const { return m_downloadedBytes; }
-    qint64 totalBytes() const { return m_totalBytes; }
     QString packageName() const;
     QString downloadedPath() const { return m_downloadedPath; }
     QString copiedName() const { return m_copiedName; }
@@ -137,15 +129,13 @@ private:
     void downloadNextCandidate();
     QString targetPath() const;
 
-    // 第二段：校验落盘文件（SHA-256 对照官方 digest，或退化为结构与大小校验）
+    // 校验落盘文件（SHA-256 对照官方 digest，或退化为结构与大小校验）。
+    // 与福瑞音乐一致：校验阶段只翻 verifying 标志，不再单列一段进度条。
     void beginVerify(const QString &path, quint64 gen);
     // 注意按值收 path：调用方可能直接传 m_pendingPath，而函数体第一件事就是清它
     void finishVerify(QString path, bool ok, const QString &why);
-    // 校验通过后的收尾：置 ready、通知界面、按平台自动安装/打开目录
-    void afterVerified();
 
-    void setStage(const QString &stage);
-    // 记录官方 release 资产元信息（大小 + digest），供第二段比对
+    // 记录官方 release 资产元信息（大小 + digest），供校验比对
     void rememberAssetMeta(const QJsonObject &release);
 
     // 发一个 GET，body 有上限（清单很小，避免被异常响应撑爆内存）
@@ -167,11 +157,7 @@ private:
     bool m_checking = false;
     bool m_downloading = false;
     bool m_verifying = false;
-    QString m_stage = QStringLiteral("idle");
     int m_progress = 0;
-    int m_verifyProgress = -1;
-    qint64 m_downloadedBytes = 0;
-    qint64 m_totalBytes = 0;
     // 官方 release 资产元信息：digest 形如 "sha256:..."，缺失时退化为大小+魔数校验
     QString m_expectedSha256;
     qint64 m_expectedSize = 0;
