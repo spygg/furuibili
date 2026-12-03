@@ -14,10 +14,13 @@ QString g_initialMode; // 非空时覆盖本次运行的外观模式
 constexpr auto kModeKey = "ui/themeMode";
 }
 
+Theme *Theme::s_instance = nullptr;
+
 Theme::Theme(QObject *parent)
     : QObject(parent)
     , m_scale(g_initialScale)
 {
+    s_instance = this;
     // 外观模式存在 QSettings 里：必须在 QCoreApplication 设置了组织/应用名之后构造
     // （main.cpp 里是 QML 引擎首次访问 Theme 时才创建，时机满足）。
     QSettings s;

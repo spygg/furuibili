@@ -1,45 +1,35 @@
 package cn.furui.bilibili;
 
-import android.graphics.Color;
-import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
-import android.view.Window;
-import android.view.WindowManager;
 
 import org.qtproject.qt.android.bindings.QtActivity;
 
 /**
- * 照 free_music_hunyuan FuruiActivity 原样移植的全面屏设置：
- *   · decorFitsSystemWindows(true)：软键盘继续走 adjustResize，输入框不会被键盘挡住；
- *   · SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|LAYOUT_STABLE：内容画到状态栏下面，且旋转/切
- *     主题时 insets 高度稳定（legado ActivityExtensions.fullScreen() 的核心两行）；
- *   · 清掉半透明系统栏 flag、加 DRAWS_SYSTEM_BAR_BACKGROUNDS、状态栏透明。
- * 安全区数值全部由 C++ 的差额算法（PlatformAdapter::refreshInsets）算出后交给 QML。
+ * 照 FuruiFrench 真机验证过的方案接入 SystemUi（见 SystemUi.java 顶部注释）：
+ *   · prepare() 早于 super.onCreate()：SHORT_EDGES + 主题底色要赶在 Qt 读窗口
+ *     尺寸之前生效；
+ *   · onCreate / onPostResume / 获得焦点三个时机都跑一遍 setup()，加上 2s 守卫
+ *     线程，对抗 Qt 6.11 attach 后把 cutoutMode 重置回 never（挖孔区域露黑的根源）；
+ *   · 安全区数值仍由 C++ 的差额算法（PlatformAdapter::refreshInsets）算出后交给 QML。
  */
 public class FuruiActivity extends QtActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        SystemUi.prepare(this);
         super.onCreate(savedInstanceState);
-        applyEdgeToEdge();
+        SystemUi.setup(this);
     }
 
-    private void applyEdgeToEdge() {
-        Window window = getWindow();
-        if (window == null)
-            return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Android 11+ 的官方开关：decor 不自动为系统栏留白，由 View 的 insets 处理。
-            window.setDecorFitsSystemWindows(true);
-        }
-        View decor = window.getDecorView();
-        // LAYOUT_FULLSCREEN + LAYOUT_STABLE：内容可以画到状态栏下，且旋转/切主题时
-        // insets 高度稳定。这是 legado ActivityExtensions.fullScreen() 的核心两行。
-        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
-        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
-                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(Color.TRANSPARENT);
+    @Override
+    protected void onPostResume() {
+        super.onPostResume();
+        SystemUi.setup(this);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus)
+            SystemUi.setup(this);
     }
 }

@@ -33,6 +33,10 @@
 #if defined(BILI_HAVE_WEBVIEW)
 #include <QtWebView/qtwebviewfunctions.h>
 #endif
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#include <QJniObject>
+#include <QtCore/qcoreapplication_platform.h>
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -262,6 +266,26 @@ int main(int argc, char *argv[])
     auto *root = engine.rootObjects().value(0);
     if (!root)
         return -1;
+
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    // 挖孔区域/状态栏底色跟随应用主题：把页面底色 Theme.bg 显式下发给 Java 侧
+    // （SystemUi.setLightSystemBars），同时按明暗切状态栏图标。Java 侧另有守卫
+    // 线程对抗 Qt attach 后的窗口属性重置；这里只负责主题变化时补推。
+    if (Theme *theme = Theme::instance()) {
+        auto pushSystemBars = [theme] {
+            QJniObject context = QNativeInterface::QAndroidApplication::context();
+            if (!context.isValid())
+                return;
+            QJniObject::callStaticMethod<void>(
+                "cn/furui/bilibili/SystemUi", "setLightSystemBars",
+                "(Landroid/content/Context;ZI)V",
+                context.object<jobject>(),
+                !theme->isDark(), theme->bg().rgba());
+        };
+        QObject::connect(theme, &Theme::paletteChanged, &app, pushSystemBars);
+        pushSystemBars();
+    }
+#endif
 
     api->setUiRoot(root);
     api->applyConfig();

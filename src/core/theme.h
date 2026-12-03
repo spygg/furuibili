@@ -62,6 +62,10 @@ class Theme : public QObject
 public:
     explicit Theme(QObject *parent = nullptr);
 
+    // QML_SINGLETON 的实例由引擎在加载 QML 时创建；main.cpp 拿它把主题色
+    // 下发给 Android 系统栏（挖孔区域底色跟随应用主题）。
+    static Theme *instance() { return s_instance; }
+
     // 引擎加载 QML 之前设置初始缩放（车机模式）
     static void setInitialScale(qreal scale);
     // 引擎加载 QML 之前强制本次运行的外观模式（--theme 截图 / 排障用），
@@ -184,4 +188,6 @@ private:
     qreal m_scale = 1.0;
     // 拿不到 colorScheme 的平台上（部分 Linux 桌面）定期复核系统外观
     QTimer m_watch;
+
+    static Theme *s_instance;
 };

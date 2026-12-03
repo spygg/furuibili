@@ -1,0 +1,216 @@
+package cn.furui.bilibili;
+
+import android.app.Activity;
+import android.content.Context;
+import android.os.Build;
+import android.util.Log;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+
+import java.lang.ref.WeakReference;
+
+/**
+ * 全面屏（edge-to-edge）适配 —— 照 FuruiFrench 真机验证过的方案移植。
+ *
+ * 问题：默认窗口被系统 fit 在挖孔/状态栏之下，挖孔区域露出系统黑底；
+ * 且 Qt 6.11 在 attach 后约 0.5s 会把 layoutInDisplayCutoutMode 重置回 never，
+ * 浅色主题下顶部就是一条黑带。
+ *
+ * 处理：
+ *   · layoutInDisplayCutoutMode = SHORT_EDGES，允许内容画进挖孔两侧；
+ *   · statusBarColor / decorView 背景按主题色补刷（C++ 经 setLightSystemBars 下发），
+ *     即使窗口仍被系统 fit，状态栏区域也被画上主题底色，不会露黑；
+ *   · 300ms × 7 的守卫线程反复重申窗口属性，对抗 Qt attach 后的重置；
+ *   · 冷启动按系统深浅色给初值，避免启动瞬间闪黑。
+ *
+ * 安全区（状态栏/导航条/挖孔高度）不在这层上报 —— C++ 的 PlatformAdapter
+ * 用差额算法直接读 WindowInsets，职责单一。
+ */
+public class SystemUi {
+    private static final String TAG = "FuruiSystemUi";
+
+    /** onCreate 时记下 Activity；C++ 侧传进来的是 Context，不能直接当 Activity 强转。 */
+    private static WeakReference<Activity> sActivity = new WeakReference<>(null);
+    /**
+     * 最近一次 C++ 下发的系统栏底色（挖孔区域/状态栏背景，与 QML 页面底色同色）。
+     * onWindowFocusChanged / onPostResume 会反复走 setup()，必须重刷这个值。
+     * 注意不能用 -1 当「未设置」哨兵：浅色底 #F4F5F7 虽不是 -1，但白色系很容易
+     * 撞上 jint 溢出陷阱，统一用布尔哨兵（FuruiFrench 真机实测的坑）。
+     */
+    private static volatile boolean sHasBg = false;
+    private static volatile int sLastBg = 0xFFF4F5F7;
+
+    /**
+     * 统一的 edge-to-edge 属性应用（prepare / setup / 守卫线程都走这里）：
+     * legacy flags（LAYOUT_FULLSCREEN|LAYOUT_STABLE）+ SHORT_EDGES + 主题底色。
+     * 幂等，重复调用无副作用。
+     */
+    private static void applyEdgeToEdge(Activity activity) {
+        final Window window = activity.getWindow();
+        if (window == null)
+            return;
+        final View decor = window.getDecorView();
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        applyBarColors(window);
+        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            window.setNavigationBarContrastEnforced(false);
+    }
+
+    /**
+     * Qt 6.11 在 attach 后约 0.5~1s 会把 layoutInDisplayCutoutMode 重置回 never
+     * （FuruiFrench 真机 dumpsys 取证），系统因此把整个窗口 fit 到挖孔/状态栏之下，
+     * 顶部露出黑条。生命周期里的重刷不够及时（focus 回调先于 Qt 的重置），所以
+     * 这里放一个约 2s 的守卫：每 300ms 重申一次 edge-to-edge 属性，期间无论 Qt
+     * 何时重置都会被补回。
+     */
+    private static int sGuardRounds = 0;
+
+    private static final Runnable sGuardTick = new Runnable() {
+        @Override
+        public void run() {
+            final Activity activity = sActivity.get();
+            if (activity == null || sGuardRounds <= 0)
+                return;
+            applyEdgeToEdge(activity);
+            sGuardRounds--;
+            activity.getWindow().getDecorView().postDelayed(this, 300);
+        }
+    };
+
+    private static void armGuard(Activity activity) {
+        sGuardRounds = 7;
+        activity.getWindow().getDecorView().removeCallbacks(sGuardTick);
+        activity.getWindow().getDecorView().postDelayed(sGuardTick, 300);
+    }
+
+    /** 必须在 Activity.super.onCreate() **之前**调用：cutoutMode 要赶在 Qt 读窗口尺寸前生效。 */
+    public static void prepare(Activity activity) {
+        if (activity == null || activity.getWindow() == null)
+            return;
+        // C++ 主题下发前的冷启动初值：按系统深浅色给底色（应用默认「跟随系统」，
+        // 两者一致），避免启动瞬间挖孔区域闪黑或闪白。色值取 Theme.bg 的两套值。
+        final int night = activity.getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        sLastBg = night == android.content.res.Configuration.UI_MODE_NIGHT_YES
+                ? 0xFF101116 : 0xFFF4F5F7;
+        sHasBg = true;
+        Log.i(TAG, "prepare: night=" + night + " bg=0x" + Integer.toHexString(sLastBg));
+        applyEdgeToEdge(activity);
+    }
+
+    public static void setup(Activity activity) {
+        if (activity == null)
+            return;
+        sActivity = new WeakReference<>(activity);
+        if (activity.getWindow() == null)
+            return;
+        Log.i(TAG, "setup: hasBg=" + sHasBg + " bg=0x" + Integer.toHexString(sLastBg));
+        applyEdgeToEdge(activity);
+        armGuard(activity);
+    }
+
+    /**
+     * 状态栏/导航栏图标明暗 + 挖孔区域底色：浅色主题用深色图标，深色主题用浅色图标。
+     * 底色由 C++ 按当前 QML 页面底色（Theme.bg）显式下发，保证挖孔区域与页面无缝、
+     * 且随应用主题（默认跟随系统深浅色）实时切换。
+     *
+     * C++ 侧可能在非 UI 线程调用；Window/View 的 API 只能在 Android 主线程执行，
+     * 否则触发 CalledFromWrongThreadException，所以统一切到 UI 线程。
+     */
+    public static void setLightSystemBars(Context context, boolean light, int bgColor) {
+        final Activity activity = resolveActivity(context);
+        Log.i(TAG, "setLightSystemBars: light=" + light + " bg=0x" + Integer.toHexString(bgColor)
+                + " activity=" + (activity != null));
+        if (activity == null)
+            return;
+        sLastBg = bgColor;
+        sHasBg = true;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                applySystemBars(activity, light);
+            }
+        });
+    }
+
+    private static void applySystemBars(final Activity activity, final boolean light) {
+        Window window = activity.getWindow();
+        if (window == null)
+            return;
+        // 状态栏那条区域要么被 QML 内容盖住（窗口铺满时），要么由系统用
+        // statusBarColor 绘制（窗口被 fit 时）——两种情况下刷主题色都正确。
+        applyBarColors(window);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            applyLightBars(window, light);
+            // Qt 在窗口 attach / 页面切换时会重设系统栏外观，延后一帧再补一次
+            // （图标明暗 + 挖孔区域底色一起补）。
+            window.getDecorView().postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    final Window w = activity.getWindow();
+                    if (w == null)
+                        return;
+                    applyBarColors(w);
+                    applyLightBars(w, light);
+                }
+            }, 120);
+            return;
+        }
+        View decor = window.getDecorView();
+        int flags = decor.getSystemUiVisibility();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            flags = light ? (flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+                    : (flags & ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags = light ? (flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR)
+                    : (flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+        decor.setSystemUiVisibility(flags);
+    }
+
+    /** 状态栏/窗口背景统一切换点：所有路径（prepare/setup/applySystemBars）都走这里。 */
+    private static void applyBarColors(Window window) {
+        if (window == null)
+            return;
+        window.setStatusBarColor(sLastBg);
+        window.getDecorView().setBackgroundColor(sLastBg);
+    }
+
+    private static void applyLightBars(Window window, boolean light) {
+        if (window == null)
+            return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller == null)
+                return;
+            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            controller.setSystemBarsAppearance(light ? mask : 0, mask);
+        }
+    }
+
+    private static Activity resolveActivity(Context context) {
+        Activity fromRef = sActivity.get();
+        if (fromRef != null)
+            return fromRef;
+        if (context instanceof Activity)
+            return (Activity) context;
+        return null;
+    }
+}
