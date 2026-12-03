@@ -2,7 +2,6 @@
 
 一套用 **Qt 6 + QML** 写的跨端哔哩哔哩客户端：桌面（Windows / Linux / macOS）与 Android **共用同一套 QML 界面与 C++ 后端**，界面按窗口宽高比自动在「手机窄屏 / 分屏 / 车机横屏」三套外壳之间切换。
 
-工程骨架、脚本组织与 Android 打包流程参照同作者的 [free_music_hunyuan](https://github.com/spygg/furuimusic)（Qt + QML 跨端音乐播放器）：`core/` 纯 C++ 后端、`ui/` 单一 QML 前端、`platform/` 只放平台打包资源、`scripts/` 放构建脚本，桌面与移动端共享同一个可执行目标。
 
 ## 项目定位
 
