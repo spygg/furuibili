@@ -126,12 +126,10 @@ if(ANDROID)
 
             file(TO_CMAKE_PATH "${_bili_ff_script}" _bili_ff_script_cmake)
             message(STATUS "Android FFmpeg：NDK 交叉编译 ${ANDROID_ABI} (api ${_bili_ff_api}) → ${_bili_ff_abi_dir}")
+            # execute_process 没有 ENVIRONMENT 选项（只有 add_test 才有），
+            # 环境变量用「cmake -E env」前缀传给子进程。
             execute_process(
-                COMMAND "${_bili_ff_sh}" "${_bili_ff_script_cmake}"
-                RESULT_VARIABLE _bili_ff_result
-                OUTPUT_VARIABLE _bili_ff_out
-                ERROR_VARIABLE _bili_ff_err
-                ENVIRONMENT
+                COMMAND "${CMAKE_COMMAND}" -E env
                     "MSYS=winsymlinks:lnk"
                     "FURUI_FFMPEG_NDK=${_bili_ff_ndk}"
                     "FURUI_FFMPEG_ABI=${ANDROID_ABI}"
@@ -144,6 +142,10 @@ if(ANDROID)
                     "FURUI_FFMPEG_STAMP_FILE=${_bili_ff_stamp}"
                     "FURUI_FFMPEG_RECONFIGURE=${_bili_ff_reconfigure}"
                     "FURUI_FFMPEG_MAKE=${_bili_ff_make}"
+                "${_bili_ff_sh}" "${_bili_ff_script_cmake}"
+                RESULT_VARIABLE _bili_ff_result
+                OUTPUT_VARIABLE _bili_ff_out
+                ERROR_VARIABLE _bili_ff_err
             )
             if(NOT _bili_ff_result EQUAL 0)
                 message(WARNING "Android FFmpeg 交叉编译失败（DASH 合并将不可用）：\n${_bili_ff_out}\n${_bili_ff_err}")
