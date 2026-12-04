@@ -129,6 +129,16 @@ private:
     void downloadNextCandidate();
     QString targetPath() const;
 
+    // —— 后台保活 / 后台停滞不误判 ——
+    // 切后台不取消下载；被系统冻结导致空闲超时时按「暂停」处理，回前台再续，
+    // 而不是把这一条线路判死、白丢已下载字节。
+    void onApplicationStateChanged(Qt::ApplicationState state);
+    void pauseForBackground(const QString &why);
+    // 前台服务（dataSync）+ WakeLock，仅 Android；桌面空实现
+    void startKeepAlive();
+    void updateKeepAliveProgress();
+    void stopKeepAlive();
+
     // 校验落盘文件（SHA-256 对照官方 digest，或退化为结构与大小校验）。
     // 与福瑞音乐一致：校验阶段只翻 verifying 标志，不再单列一段进度条。
     void beginVerify(const QString &path, quint64 gen);
@@ -157,6 +167,12 @@ private:
     bool m_checking = false;
     bool m_downloading = false;
     bool m_verifying = false;
+    // 后台停滞：已暂停等回前台（已下载字节保留在 QSaveFile 里的话沿用，
+    // 单流下载无法续传时从本条线路重来，但绝不消耗其它镜像）
+    bool m_paused = false;
+    bool m_appActive = true;
+    // 前台服务/WakeLock 是否已持有，避免重复 start/stop
+    bool m_keepAlive = false;
     int m_progress = 0;
     // 官方 release 资产元信息：digest 形如 "sha256:..."，缺失时退化为大小+魔数校验
     QString m_expectedSha256;

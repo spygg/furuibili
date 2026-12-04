@@ -17,6 +17,11 @@
          或提示「不允许安装未知应用」，且无从判断原因）。声明后用户仍可能在系统设置里
          关掉「安装未知应用」，那种情况安装器会给出引导，属于用户侧开关。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 升级包下载期间的前台服务：ColorOS 之类会冻结没有前台服务的后台进程，
+         下载会在切后台后停滞并超时失败。dataSync 类型（Android 14 / targetSdk 34）
+         必须在清单里声明对应权限，否则 startForeground 直接抛异常。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- %%INSERT_FEATURES -->
 
     <!-- Android 11+ 的包可见性：在线升级要问 PackageManager「谁能处理 APK 安装意图」，
@@ -96,6 +101,13 @@
              FileProvider 转成 content:// 才能交给系统安装器，否则抛 FileUriExposedException。
              authority 用 ${applicationId} 而不是写死包名，与 updatechecker.cpp 里
              按运行时包名拼出来的值一致。 -->
+        <!-- 升级下载前台服务：切后台/锁屏时不让系统冻结进程与网络，配合
+             PARTIAL_WAKE_LOCK 保证下载能跑完；结束/失败/取消即 stopSelf。 -->
+        <service
+            android:name="cn.furui.bilibili.UpdateService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.qtprovider"
