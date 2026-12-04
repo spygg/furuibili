@@ -24,6 +24,7 @@ class BiliClient : public QObject
     Q_PROPERTY(VariantListModel *recommend READ recommend CONSTANT)
     Q_PROPERTY(VariantListModel *ranking READ ranking CONSTANT)
     Q_PROPERTY(VariantListModel *searchResults READ searchResults CONSTANT)
+    Q_PROPERTY(VariantListModel *searchSuggestions READ searchSuggestions CONSTANT)
     Q_PROPERTY(VariantListModel *related READ related CONSTANT)
     Q_PROPERTY(VariantListModel *comments READ comments CONSTANT)
     Q_PROPERTY(VariantListModel *popular READ popular CONSTANT)
@@ -75,6 +76,7 @@ public:
     VariantListModel *recommend() { return &m_recommend; }
     VariantListModel *ranking() { return &m_ranking; }
     VariantListModel *searchResults() { return &m_searchResults; }
+    VariantListModel *searchSuggestions() { return &m_searchSuggestions; }
     VariantListModel *related() { return &m_related; }
     VariantListModel *comments() { return &m_comments; }
     VariantListModel *popular() { return &m_popular; }
@@ -147,6 +149,10 @@ public:
     Q_INVOKABLE QString bvidFromUri(const QString &uri) const;
     Q_INVOKABLE void loadRanking(const QString &rid = QStringLiteral("0"));
     Q_INVOKABLE void search(const QString &keyword, int page = 1);
+    // 搜索联想（s.search.bilibili.com/main/suggest）：结果进 searchSuggestions。
+    // 尽力而为：失败静默清空，不触发全局 errorOccurred；输入为空时清空列表。
+    Q_INVOKABLE void suggest(const QString &keyword);
+    Q_INVOKABLE void clearSuggestions();
     Q_INVOKABLE void loadPopular(int page = 1);
     Q_INVOKABLE void loadVideo(const QString &bvid);
     Q_INVOKABLE void resolvePlay(const QString &bvid, qint64 cid, int qn = 0);
@@ -160,7 +166,9 @@ public:
     Q_INVOKABLE void toggleUpFollow(qint64 upMid);
     // 官方播放历史 / 跨端续播进度上报（x/v2/history/report）：
     // 登录后调用生效，未登录静默跳过；失败只记日志不打扰播放。
-    Q_INVOKABLE void reportProgress(qint64 aid, qint64 cid, int progressSec);
+    // durationSec 用于官方同款的「接近片尾判定」，playType 4 = 播放结束（上报 progress=-1）。
+    Q_INVOKABLE void reportProgress(qint64 aid, qint64 cid, int progressSec,
+                                    int durationSec, qint64 startTs, int playType);
 
     // 云端收藏夹：所有请求走共享 Cookie 罐，登录后自动带 SESSDATA。
     Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个
@@ -263,6 +271,7 @@ private:
     VariantListModel m_recommend;
     VariantListModel m_ranking;
     VariantListModel m_searchResults;
+    VariantListModel m_searchSuggestions;
     VariantListModel m_related;
     VariantListModel m_comments;
     VariantListModel m_popular;
@@ -315,6 +324,7 @@ private:
     qint64 m_messageCursorTime = 0;
     int m_messageSeq = 0;
     int m_searchSeq = 0; // 防止旧搜索响应覆盖新结果
+    int m_suggestSeq = 0; // 防止旧联想响应覆盖新输入
     int m_videoSeq = 0;  // 防止旧视频详情覆盖新页面
     int m_unreadReply = 0;
     int m_unreadAt = 0;
@@ -328,4 +338,9 @@ private:
     bool m_interactionBusy = false;
     QString m_interactionBvid;
     qint64 m_interactionUpMid = 0;
+
+    // 播放历史上报去重：官方同一 cid 的同一进度状态 1 秒内不重复发请求。
+    qint64 m_lastReportCid = 0;
+    int m_lastReportProgress = -1;
+    qint64 m_lastReportAtMs = 0;
 };

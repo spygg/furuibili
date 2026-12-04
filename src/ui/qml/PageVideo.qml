@@ -31,6 +31,14 @@ Item {
     property string localFile: ""
     // 进全屏前窗口是不是最大化：退出全屏要还原成最大化，否则窗口会莫名变小
     property bool wasMaximized: false
+    // 官方历史上报的「当前播放身份」。换片时 videoReady 会先把 info/pages 换成新视频，
+    // 再用实时 info/currentPage 配旧 posMs 就会把新 cid 报上旧进度；记住真正在播的
+    // aid/cid，等这一集收尾时还能用正确的身份补报。
+    property real reportAid: 0
+    property real reportCid: 0
+    property real reportStartTs: 0
+    // 这一集是否已经按「看完」报过：播完后的换片补报不要再重复发 progress=-1
+    property bool reportEnded: false
 
     signal backRequested()
     // 名字不能用 fullscreenChanged：property bool fullscreen 自动生成的
@@ -132,24 +140,26 @@ Item {
     Timer {
         interval: 15000
         repeat: true
-        running: player.playbackState === MediaPlayer.PlayingState && page.info.aid > 0
-        onTriggered: Bili.reportProgress(page.info.aid,
-                                         page.currentPage ? page.currentPage.cid : 0,
-                                         Math.floor(page.posMs / 1000))
+        running: player.playbackState === MediaPlayer.PlayingState && page.reportAid > 0
+        onTriggered: Bili.reportProgress(page.reportAid, page.reportCid,
+                                         Math.floor(page.posMs / 1000),
+                                         Math.round(page.durMs / 1000),
+                                         page.reportStartTs, 0)
     }
 
-    // 手动暂停时补报一次进度。换片的 stop 不在这里报——那时 info/pages 已被
-    // videoReady 换成新视频，会拿新 cid 配旧进度造成错报；换片终点在 playPage 开头报。
+    // 手动暂停时补报一次进度。换片的 stop 不在这里报——那由 playPage 用
+    // reportAid/reportCid 补报，避免拿新视频的 cid 配旧进度。
     Connections {
         target: player
 
         function onPlaybackStateChanged() {
-            if (player.playbackState !== MediaPlayer.PausedState || page.info.aid <= 0)
+            if (player.playbackState !== MediaPlayer.PausedState || page.reportAid <= 0)
                 return
             if (page.posMs > 5000)
-                Bili.reportProgress(page.info.aid,
-                                    page.currentPage ? page.currentPage.cid : 0,
-                                    Math.floor(page.posMs / 1000))
+                Bili.reportProgress(page.reportAid, page.reportCid,
+                                    Math.floor(page.posMs / 1000),
+                                    Math.round(page.durMs / 1000),
+                                    page.reportStartTs, 2)
         }
     }
 
@@ -224,12 +234,18 @@ Item {
     function playPage(index) {
         if (!pages || index < 0 || index >= pages.length)
             return
-        // 换分P/换片前把当前进度补报一次官方历史（此刻 info/pages 还是旧的，
-        // 再往后 posMs 就被清零、cid 也换了，没有正确的上报时机）
-        if (page.info.aid > 0 && posMs > 5000)
-            Bili.reportProgress(page.info.aid, page.currentPage ? page.currentPage.cid : 0,
-                                Math.floor(posMs / 1000))
+        // 换分P/换片前把当前进度补报一次官方历史。这里必须用 reportAid/reportCid：
+        // 自动连播时 videoReady 已经把 info/pages 换成新视频，用实时值会错报。
+        if (!page.reportEnded && page.reportAid > 0 && page.reportCid > 0 && posMs > 5000)
+            Bili.reportProgress(page.reportAid, page.reportCid,
+                                Math.floor(posMs / 1000),
+                                Math.round(durMs / 1000),
+                                page.reportStartTs, 0)
         pageIndex = index
+        page.reportAid = page.info.aid
+        page.reportCid = pages[index].cid
+        page.reportStartTs = Math.floor(Date.now() / 1000)
+        page.reportEnded = false
         posMs = 0
         durMs = 0
         danmakuItems = []
@@ -250,6 +266,9 @@ Item {
     }
 
     function onPlaybackEnded() {
+        // 先按「已看完」上报当前这一集（官方 progress=-1），再决定下一集。
+        // EndOfMedia 之后 posMs 可能已被重置，用 durMs 作为进度更稳。
+        reportFinished()
         // 播放模式：0=顺序 / 1=单集循环 / 2=列表循环（EndOfMedia 时已停，重播要显式拉起）
         if (Settings.playMode === 1) {
             replayCurrent()
@@ -265,9 +284,6 @@ Item {
             } else {
                 // EndOfMedia 时 playbackState 已是 StoppedState，联动分支会停音频，
                 // 这里再显式停一次兜底（音频轨偶尔比视频轨长一两秒）
-                if (page.info.aid > 0 && posMs > 5000)
-                    Bili.reportProgress(page.info.aid, page.currentPage ? page.currentPage.cid : 0,
-                                        Math.floor(posMs / 1000))
                 audioPlayer.stop()
                 controlsVisible = true
             }
@@ -277,6 +293,30 @@ Item {
             audioPlayer.stop()
             controlsVisible = true
         }
+    }
+
+    // 播放结束上报：进度直接取总时长，C++ 侧会转成官方的 progress=-1。
+    function reportFinished() {
+        if (page.reportEnded || page.reportAid <= 0 || page.reportCid <= 0)
+            return
+        var durSec = Math.round(durMs / 1000)
+        if (durSec <= 0)
+            durSec = durationSeconds()
+        Bili.reportProgress(page.reportAid, page.reportCid, durSec, durSec,
+                            page.reportStartTs, 4)
+        page.reportEnded = true
+        posMs = 0   // 防止随后的 playPage 再补报一次
+    }
+
+    // info.duration 是「mm:ss / h:mm:ss」的展示串，播放器还没给出 durMs 时兜底用
+    function durationSeconds() {
+        var text = String(page.info.duration || "")
+        var parts = text.split(":")
+        if (parts.length === 3)
+            return (+parts[0]) * 3600 + (+parts[1]) * 60 + (+parts[2])
+        if (parts.length === 2)
+            return (+parts[0]) * 60 + (+parts[1])
+        return 0
     }
 
     // 顺序模式的自动连播：取相关推荐第一条接着播（切换走 page.bvid 赋值，
@@ -300,6 +340,8 @@ Item {
         player.setPosition(0)
         player.play()
         posMs = 0
+        page.reportStartTs = Math.floor(Date.now() / 1000)
+        page.reportEnded = false
         if (dashAudio && audioPlayer.source.toString() !== "") {
             audioPlayer.setPosition(0)
             audioPlayer.play()

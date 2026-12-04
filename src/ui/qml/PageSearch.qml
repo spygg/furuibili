@@ -9,6 +9,10 @@ Item {
     signal backRequested()
 
     property string keyword: ""
+    // 联想下拉是否悬浮在列表上：用来让鼠标移进下拉时不因失焦而隐藏
+    property bool suggestHovered: false
+    // 主动填充输入框（点联想/历史/热词）时不要再触发一轮联想
+    property bool suppressSuggest: false
 
     // 卡片最小宽度分档：宽屏大卡 / 720 宽 3 列 / 手机 2 列
     readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
@@ -29,10 +33,28 @@ Item {
         var kw = (text || "").trim()
         if (kw.length === 0)
             return
+        suggestTimer.stop()
+        Bili.clearSuggestions()   // 收起联想并丢弃在途响应
+        page.suppressSuggest = true
         field.text = kw
+        page.suppressSuggest = false
         keyword = kw
         Settings.pushSearchHistory(kw)
         Bili.search(kw, 1)
+    }
+
+    // 输入停顿后请求 B 站 suggest 接口；空输入清空联想
+    Timer {
+        id: suggestTimer
+        interval: 260
+        repeat: false
+        onTriggered: {
+            var kw = field.text.trim()
+            if (kw.length === 0)
+                Bili.clearSuggestions()
+            else
+                Bili.suggest(kw)
+        }
     }
 
     Column {
@@ -65,6 +87,7 @@ Item {
             }
 
             Rectangle {
+                id: suggestAnchor
                 anchors.fill: parent
                 anchors.leftMargin: (page.wide ? 28 : Theme.margin) + Theme.px(40)
                 anchors.rightMargin: page.wide ? 28 : Theme.margin
@@ -102,6 +125,10 @@ Item {
                         selectByMouse: true
                         verticalAlignment: TextInput.AlignVCenter
                         onAccepted: page.startSearch(text)
+                        onTextChanged: {
+                            if (!page.suppressSuggest)
+                                suggestTimer.restart()
+                        }
                         Component.onCompleted: forceActiveFocus()
                     }
 
@@ -123,6 +150,82 @@ Item {
                             anchors.fill: parent
                             onClicked: page.startSearch(field.text)
                         }
+                    }
+                }
+
+                // 搜索联想下拉（Bili.suggest → Bili.searchSuggestions）
+                Popup {
+                    id: suggestPopup
+                    x: 0
+                    y: suggestAnchor.height + Theme.px(8)
+                    width: suggestAnchor.width
+                    padding: 0
+                    margins: 0
+                    modal: false
+                    focus: false
+                    dim: false
+                    closePolicy: Popup.NoAutoClose
+                    visible: Bili.searchSuggestions.count > 0
+                             && field.text.trim().length > 0
+                             && (field.activeFocus || page.suggestHovered)
+
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: Theme.card
+                        border.width: 1
+                        border.color: Theme.line
+                    }
+
+                    contentItem: ListView {
+                        id: suggestList
+                        width: suggestPopup.width - Theme.px(2)
+                        implicitHeight: Math.min(Bili.searchSuggestions.count * Theme.px(38), Theme.px(38) * 10)
+                        height: implicitHeight
+                        clip: true
+                        model: Bili.searchSuggestions
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        delegate: Item {
+                            width: suggestList.width
+                            height: Theme.px(38)
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: suggestMouse.containsMouse ? Theme.bg : "transparent"
+                            }
+
+                            Glyph {
+                                source: "assets/ic_search.svg"
+                                size: Theme.px(14)
+                                color: Theme.sub
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.px(14)
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Text {
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.px(36)
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.px(12)
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: model.text
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                                elide: Text.ElideRight
+                            }
+
+                            MouseArea {
+                                id: suggestMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: page.startSearch(model.keyword)
+                            }
+                        }
+                    }
+
+                    HoverHandler {
+                        onHoveredChanged: page.suggestHovered = hovered
                     }
                 }
             }

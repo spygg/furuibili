@@ -27,6 +27,9 @@ constexpr const char *kApiHome = "https://api.bilibili.com";
 constexpr const char *kRcmdPath = "/x/web-interface/wbi/index/top/feed/rcmd";
 constexpr const char *kRankPath = "/x/web-interface/ranking/v2";
 constexpr const char *kSearchPath = "/x/web-interface/search/type";
+// 搜索联想接口在独立域名 s.search.bilibili.com 上，不走 kApiHome
+constexpr const char *kSuggestHome = "https://s.search.bilibili.com";
+constexpr const char *kSuggestPath = "/main/suggest";
 constexpr const char *kPopularPath = "/x/web-interface/popular";
 constexpr const char *kViewPath = "/x/web-interface/view";
 constexpr const char *kPlayUrlPath = "/x/player/playurl";
@@ -652,22 +655,58 @@ void BiliClient::toggleVideoLike(const QString &bvid)
     });
 }
 
-void BiliClient::reportProgress(qint64 aid, qint64 cid, int progressSec)
+void BiliClient::reportProgress(qint64 aid, qint64 cid, int progressSec,
+                                int durationSec, qint64 startTs, int playType)
 {
-    if (aid <= 0 || cid <= 0 || progressSec < 5)
+    if (aid <= 0 || cid <= 0)
         return;
     // 未登录：官方历史同步不可用，本地历史照常记，这里静默跳过
     if (cookieValue(QStringLiteral("bili_jct")).isEmpty())
         return;
+
+    // 官方 client 的判定：进度距片尾不足 5 秒（或明确告知播放结束）就上报 -1，
+    // B 站据此把条目标成「已看完」。只报正数的话，历史永远停在片尾前几秒。
+    const bool finished = playType == 4
+            || (durationSec > 0 && progressSec + 5 >= durationSec);
+    if (!finished && progressSec < 5)
+        return;
+
+    const int reported = finished ? -1 : progressSec;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // 官方同款去重：同一 cid 的同一进度状态 1 秒内不重复发请求。
+    // 播完时 onPlaybackEnded 与随后的换片补报可能撞在一起，靠这里挡住。
+    if (m_lastReportCid == cid && m_lastReportProgress == reported
+            && nowMs - m_lastReportAtMs < 1000)
+        return;
+    m_lastReportCid = cid;
+    m_lastReportProgress = reported;
+    m_lastReportAtMs = nowMs;
+
     QUrlQuery body;
     body.addQueryItem(QStringLiteral("aid"), QString::number(aid));
     body.addQueryItem(QStringLiteral("cid"), QString::number(cid));
-    body.addQueryItem(QStringLiteral("progress"), QString::number(progressSec));
+    body.addQueryItem(QStringLiteral("progress"), QString::number(reported));
     body.addQueryItem(QStringLiteral("type"), QStringLiteral("3")); // 3=视频稿件
+    // 官方 App 同款公共字段（Cookie 登录也能用，platform 用来让服务端按 App 来源入库）
+    body.addQueryItem(QStringLiteral("platform"), QStringLiteral("android"));
+    body.addQueryItem(QStringLiteral("source"), QStringLiteral("player-old"));
+    body.addQueryItem(QStringLiteral("scene"), QStringLiteral("front"));
+    if (durationSec > 0)
+        body.addQueryItem(QStringLiteral("duration"), QString::number(durationSec));
+    body.addQueryItem(QStringLiteral("device_ts"), QString::number(nowMs));
+    body.addQueryItem(QStringLiteral("start_ts"),
+                      QString::number(startTs > 0 ? startTs : nowMs / 1000 - progressSec));
+
     const QString referer = QStringLiteral("https://www.bilibili.com/video/");
+    qInfo("[history] 上报 aid=%s cid=%s progress=%d duration=%d start_ts=%s",
+          qUtf8Printable(QString::number(aid)), qUtf8Printable(QString::number(cid)),
+          reported, durationSec,
+          qUtf8Printable(body.queryItemValue(QStringLiteral("start_ts"))));
     postForm(QStringLiteral("%1%2").arg(kApiHome, kHistoryReportPath), body,
-             [this](const QJsonObject &) {
-                 qInfo("[history] 播放进度已同步官方历史");
+             [aid, cid, reported](const QJsonObject &) {
+                 qInfo("[history] 播放进度已同步官方历史：aid=%s cid=%s progress=%d",
+                       qUtf8Printable(QString::number(aid)),
+                       qUtf8Printable(QString::number(cid)), reported);
              },
              [](const QString &message) {
                  // 后台动作失败不打扰播放，只留一行日志
@@ -1902,6 +1941,86 @@ void BiliClient::search(const QString &keyword, int page)
         });
 }
 
+void BiliClient::suggest(const QString &keyword)
+{
+    const QString term = keyword.trimmed();
+    const int seq = ++m_suggestSeq;
+
+    if (term.isEmpty()) {
+        m_searchSuggestions.clear();
+        return;
+    }
+
+    QUrlQuery params;
+    params.addQueryItem(QStringLiteral("term"), term);
+    params.addQueryItem(QStringLiteral("main_ver"), QStringLiteral("v1"));
+    params.addQueryItem(QStringLiteral("func"), QStringLiteral("suggest"));
+    params.addQueryItem(QStringLiteral("suggest_type"), QStringLiteral("accurate"));
+    params.addQueryItem(QStringLiteral("sub_type"), QStringLiteral("tag"));
+    params.addQueryItem(QStringLiteral("tag_num"), QStringLiteral("10"));
+    // 不要求服务端返回 <em> 高亮；即便返回也在本地 stripTags
+    params.addQueryItem(QStringLiteral("highlight"), QString());
+
+    const QString url = QStringLiteral("%1%2?%3")
+                            .arg(kSuggestHome, kSuggestPath, params.toString(QUrl::FullyEncoded));
+
+    getJson(
+        url,
+        [this, seq](const QJsonObject &doc) {
+            if (seq != m_suggestSeq)
+                return; // 输入已变化，丢弃过期联想
+
+            const QJsonArray tags = doc.value(QStringLiteral("result")).toObject()
+                                        .value(QStringLiteral("tag")).toArray();
+            QVariantList items;
+            QSet<QString> seen;
+            items.reserve(tags.size());
+            for (const QJsonValue &value : tags) {
+                const QJsonObject obj = value.toObject();
+
+                QString kw = obj.value(QStringLiteral("value")).toString().trimmed();
+                if (kw.isEmpty())
+                    kw = obj.value(QStringLiteral("term")).toString().trimmed();
+
+                // name 带 <em class="suggest_high_light"> 高亮标记，展示前去掉
+                QString text = stripTags(obj.value(QStringLiteral("name")).toString()).trimmed();
+                if (kw.isEmpty())
+                    kw = text;
+                if (text.isEmpty())
+                    text = kw;
+                if (kw.isEmpty() || seen.contains(kw))
+                    continue;
+                seen.insert(kw);
+
+                QVariantMap item;
+                item.insert(QStringLiteral("text"), text);       // 展示文案（纯文本）
+                item.insert(QStringLiteral("keyword"), kw);      // 点击后用来搜索的词
+                item.insert(QStringLiteral("value"), kw);
+                item.insert(QStringLiteral("term"), obj.value(QStringLiteral("term")).toString());
+                item.insert(QStringLiteral("name"), obj.value(QStringLiteral("name")).toString());
+                item.insert(QStringLiteral("type"), obj.value(QStringLiteral("type")).toString());
+                item.insert(QStringLiteral("spid"), obj.value(QStringLiteral("spid")).toInt());
+                item.insert(QStringLiteral("ref"), obj.value(QStringLiteral("ref")).toInt());
+                items.append(item);
+                if (items.size() >= 10)
+                    break;
+            }
+            m_searchSuggestions.setItems(items);
+        },
+        [this, seq](const QString &) {
+            if (seq != m_suggestSeq)
+                return;
+            // 联想失败静默：不打扰输入，也不弹全局错误
+            m_searchSuggestions.clear();
+        });
+}
+
+void BiliClient::clearSuggestions()
+{
+    ++m_suggestSeq; // 丢弃在途的联想响应
+    m_searchSuggestions.clear();
+}
+
 void BiliClient::loadVideo(const QString &bvid)
 {
     if (bvid.isEmpty())
@@ -2336,6 +2455,8 @@ QVariantList BiliClient::snapshot(const QString &name, int limit) const
         model = &m_ranking;
     else if (name == QLatin1String("search"))
         model = &m_searchResults;
+    else if (name == QLatin1String("search-suggestions"))
+        model = &m_searchSuggestions;
     else if (name == QLatin1String("related"))
         model = &m_related;
     else if (name == QLatin1String("comments"))
