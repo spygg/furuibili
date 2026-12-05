@@ -162,6 +162,38 @@ ApplicationWindow {
             item.togglePlayback()
     }
 
+    // 系统媒体命令（灵动岛/通知栏/耳机/车机的播放按钮）经 MediaSession 回传。
+    // 只有当前栈顶是视频页才响应——避免主界面上点通知播放键时报错。
+    Connections {
+        target: (typeof MediaSession !== "undefined") ? MediaSession : null
+        function onCommand(action, position) {
+            const item = overlay.currentItem
+            const usable = item && typeof item.pausePlayback === "function"
+            switch (action) {
+            case 1: // 播放（确保播放，不是切换）
+                if (usable && typeof item.playIfPaused === "function")
+                    item.playIfPaused()
+                break
+            case 2: // 暂停
+                if (usable)
+                    item.pausePlayback()
+                break
+            case 3: // 下一集
+                if (usable && typeof item.nextPlayback === "function") item.nextPlayback()
+                break
+            case 4: // 上一集
+                if (usable && typeof item.prevPlayback === "function") item.prevPlayback()
+                break
+            case 5: // 跳转（毫秒）
+                if (usable && typeof item.seekTo === "function") item.seekTo(position)
+                break
+            case 6: // 停止
+                if (usable) item.pausePlayback()
+                break
+            }
+        }
+    }
+
     function openVideo(bvid) {
         if (!bvid || bvid.length === 0)
             return

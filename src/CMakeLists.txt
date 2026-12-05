@@ -116,6 +116,8 @@ qt_add_executable(FuruiBilibili
     core/platformadapter.cpp
     core/audiogate.h
     core/audiogate.cpp
+    core/mediasession.h
+    core/mediasession.cpp
     core/wbisigner.h
     core/wbisigner.cpp
     core/biliclient.h

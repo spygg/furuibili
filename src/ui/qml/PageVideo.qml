@@ -86,6 +86,7 @@ Item {
             if (typeof Audio !== "undefined")
                 Audio.setPlaying(playbackState === MediaPlayer.PlayingState)
             page.syncTray()
+            page.syncMediaSession()
         }
 
         // 自动播放（onPlayResolved / autoPlay）不走 togglePlay()，不会调用
@@ -194,6 +195,7 @@ Item {
             Bili.loadInteraction(data.bvid, data.ownerMid || 0)
             page.playPage(0)
             page.syncTray()
+            page.syncMediaSession()
         }
 
         function onPlayResolved(result) {
@@ -389,6 +391,7 @@ Item {
         posMs = Math.max(0, ms)
         if (dashAudio)
             audioPlayer.setPosition(Math.max(0, ms))
+        page.syncMediaSession()
         pokeControls()
     }
 
@@ -436,6 +439,23 @@ Item {
         syncTray()
     }
 
+    // 系统媒体命令（灵动岛/通知/耳机）用的入口：确保是「播放」而不是切换
+    function isPlaying() { return player.playbackState === MediaPlayer.PlayingState }
+    function playIfPaused() {
+        if (!isPlaying()) {
+            togglePlay()
+            syncTray()
+        }
+    }
+    function nextPlayback() {
+        if (pages && pages.length > 1)
+            playPage((pageIndex + 1) % pages.length)
+    }
+    function prevPlayback() {
+        if (pages && pages.length > 1)
+            playPage((pageIndex - 1 + pages.length) % pages.length)
+    }
+
     // 把「在放什么 / 放没放」推给系统托盘：窗口藏进托盘后这是唯一的状态提示
     function syncTray() {
         if (typeof Tray === "undefined")
@@ -443,9 +463,34 @@ Item {
         Tray.setNowPlaying(page.info.title || "", player.playbackState === MediaPlayer.PlayingState)
     }
 
+    // 灵动岛：把播放状态推给系统 MediaSession，ROM 会把媒体通知渲染成顶部挖孔区胶囊。
+    // 副标题用 UP 主名（info.ownerName），与 B 站官方 App 的媒体卡片一致。
+    function syncMediaSession() {
+        if (typeof MediaSession === "undefined")
+            return
+        const playing = player.playbackState === MediaPlayer.PlayingState
+        MediaSession.update(page.info.title || qsTr("正在播放"),
+                            page.info.ownerName || "",
+                            page.info.cover || "",
+                            page.durMs, page.posMs, playing,
+                            page.bvid)
+    }
+
+    // 播放中每秒刷进度（Java 侧通知只更新，不重建，代价可控）
+    Timer {
+        id: mediaSessionTimer
+        interval: 1000
+        repeat: true
+        running: (typeof MediaSession !== "undefined")
+                 && (player.playbackState === MediaPlayer.PlayingState)
+        onTriggered: page.syncMediaSession()
+    }
+
     Component.onDestruction: {
         if (typeof Tray !== "undefined")
             Tray.setNowPlaying("", false)
+        if (typeof MediaSession !== "undefined")
+            MediaSession.hide()
     }
 
     function pokeControls() {

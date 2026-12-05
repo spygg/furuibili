@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 后台播放前台服务 + MediaSession：系统据此在状态栏挖孔区渲染媒体胶囊
+         （各 ROM 的「灵动岛」），并把播放状态同步到锁屏/车机/蓝牙耳机。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <!-- 在线升级：Android 8.0 起，应用要拉起系统安装器装 APK 必须声明这条权限，
          否则 PackageInstaller 会直接拒绝（表现为点「安装更新」后安装器闪一下就没了，
@@ -107,6 +111,23 @@
             android:name="cn.furui.bilibili.UpdateService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 后台播放前台服务 + 系统 MediaSession：发 MediaStyle 通知，ROM 会在顶部
+             挖孔区渲染成灵动岛胶囊；蓝牙/车机按键也经它路由回播放器。 -->
+        <service
+            android:name="cn.furui.bilibili.MediaSessionService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
+        <receiver android:name="cn.furui.bilibili.MediaButtonReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

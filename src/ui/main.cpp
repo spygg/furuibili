@@ -21,6 +21,7 @@
 #include "core/ffmpegmuxer.h"
 #include "core/imageprovider.h"
 #include "core/logger.h"
+#include "core/mediasession.h"
 #include "core/mediaproxy.h"
 #include "core/openapiserver.h"
 #include "core/platformadapter.h"
@@ -229,6 +230,7 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Updater"), updater);
     // 音频焦点 / 耳机断开：PageVideo 播放时申请焦点，系统收回时发 interrupted 信号
     context->setContextProperty(QStringLiteral("Audio"), AudioGate::instance());
+    context->setContextProperty(QStringLiteral("MediaSession"), MediaSession::instance());
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
     context->setContextProperty(QStringLiteral("Tray"), TrayController::instance());
     context->setContextProperty(QStringLiteral("AppVersion"),
