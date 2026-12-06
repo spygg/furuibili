@@ -22,8 +22,6 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
-    // 蓝牙切换时重建 DASH 音频轨后，等媒体加载完再对齐到的位置
-    property real pendingAudioSeek: -1
     property real playbackRate: 1.0
     // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
     property bool dashAudio: false
@@ -58,6 +56,35 @@ Item {
     onBvidChanged: if (bvid !== "") Bili.loadVideo(bvid)
 
     // ---------------- 播放器 ----------------
+    // 系统输出设备：Qt 的 AudioOutput 只在创建时取一次默认设备，之后蓝牙 /
+    // 有线耳机接入或断开都不会自动跟随，必须显式重设 device（FFmpeg 后端会
+    // 释放旧 sink 并按新设备重建）。设备列表由 Qt 自己的 AudioDeviceCallback
+    // 更新，这里多试几拍，避开系统路由尚未切完的窗口。
+    MediaDevices { id: mediaDevices }
+
+    Timer {
+        id: audioRouteTimer
+        interval: 300
+        repeat: true
+        property int ticks: 0
+        onTriggered: {
+            ticks++
+            page.applyAudioRoute()
+            if (ticks >= 4) {
+                stop()
+                ticks = 0
+            }
+        }
+    }
+
+    Connections {
+        target: mediaDevices
+        function onAudioOutputsChanged() {
+            audioRouteTimer.ticks = 0
+            audioRouteTimer.restart()
+        }
+    }
+
     // 主播放器：单文件模式播完整 mp4（有声音）；DASH 模式播视频轨（无音轨，静音）
     MediaPlayer {
         id: player
@@ -115,18 +142,8 @@ Item {
     // 位置靠 syncAudio() 漂移校正对齐
     MediaPlayer {
         id: audioPlayer
-        audioOutput: AudioOutput { volume: 1.0 }
+        audioOutput: AudioOutput { id: auxAudio; volume: 1.0 }
         playbackRate: page.playbackRate
-
-        // 蓝牙切换后重建音频轨：等新流加载完再跳到原进度，避免从 0 重播
-        onMediaStatusChanged: {
-            if (mediaStatus === MediaPlayer.LoadedMedia && page.pendingAudioSeek >= 0) {
-                setPosition(page.pendingAudioSeek)
-                page.pendingAudioSeek = -1
-                if (player.playbackState === MediaPlayer.PlayingState)
-                    play()
-            }
-        }
 
         onErrorOccurred: (error, errorString) => console.log("[audio]", errorString)
     }
@@ -147,8 +164,7 @@ Item {
             page.showToast(reason)
         }
 
-        // 蓝牙音频设备接入/断开：Android 不会把已建立的音频输出重路由到新设备，
-        // 必须重建播放流才能让声音切过去。只在播放中处理，起播时系统自然选设备。
+        // 蓝牙音频设备接入/断开：重设 AudioOutput.device，让声音跟随新设备
         function onBtAudioChanged() {
             page.onAudioRouteChanged()
         }
@@ -404,29 +420,30 @@ Item {
             audioPlayer.setPosition(Math.max(0, player.position))
     }
 
-    // 蓝牙音频输出变化：Android 不会把已建立的输出重路由到新设备，重建流才能
-    // 让声音跟随蓝牙 / 切回外放。DASH 只重建音频轨，视频画面不受影响；
-    // 单文件 mp4 只能整条流重载，用 pendingSeek 回到原进度。
+    // 蓝牙音频输出变化：Android 不会把已建立的输出重路由到新设备。
+    // 等系统默认设备稳定后重设 AudioOutput.device，Qt 会释放旧 sink 并按新
+    // 设备重建，播放继续，不需要重开播放流（DASH 的独立音频轨同样适用）。
     function onAudioRouteChanged() {
-        var on = (typeof Audio !== "undefined") && Audio.btAudioOn
-        if (player.playbackState !== MediaPlayer.PlayingState)
+        audioRouteTimer.ticks = 0
+        audioRouteTimer.restart()
+    }
+
+    function applyAudioRoute() {
+        var dev = mediaDevices.defaultAudioOutput
+        if (!dev)
             return
-        var pos = Math.max(0, player.position)
-        if (dashAudio && audioPlayer.source.toString() !== "") {
-            page.pendingAudioSeek = pos
-            var asrc = audioPlayer.source.toString()
-            audioPlayer.stop()
-            audioPlayer.source = ""
-            audioPlayer.source = asrc
-            audioPlayer.play()
-        } else if (player.source.toString() !== "") {
-            page.pendingSeek = pos > 0 ? pos : -1
-            var vsrc = player.source.toString()
-            player.stop()
-            player.source = ""
-            player.source = vsrc
-            player.play()
+        var changed = false
+        if (mainAudio.device.id !== dev.id) {
+            mainAudio.device = dev
+            changed = true
         }
+        if (auxAudio.device.id !== dev.id) {
+            auxAudio.device = dev
+            changed = true
+        }
+        if (!changed || player.playbackState !== MediaPlayer.PlayingState)
+            return
+        var on = (typeof Audio !== "undefined") && Audio.btAudioOn
         showToast(on ? qsTr("已切换到蓝牙耳机播放")
                      : qsTr("蓝牙已断开，已切回手机外放"))
     }
