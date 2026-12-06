@@ -32,6 +32,13 @@ void JNICALL onBecomingNoisy(JNIEnv *, jclass)
         Qt::QueuedConnection);
 }
 
+void JNICALL onBtAudioChanged(JNIEnv *, jclass, jboolean on)
+{
+    QMetaObject::invokeMethod(
+        AudioGate::instance(), [on] { AudioGate::instance()->handleBtAudioChanged(on); },
+        Qt::QueuedConnection);
+}
+
 } // namespace
 #endif
 
@@ -60,8 +67,10 @@ AudioGate::AudioGate(QObject *parent)
          reinterpret_cast<void *>(&onFocusChange)},
         {const_cast<char *>("nativeOnBecomingNoisy"), const_cast<char *>("()V"),
          reinterpret_cast<void *>(&onBecomingNoisy)},
+        {const_cast<char *>("nativeOnBtAudioChanged"), const_cast<char *>("(Z)V"),
+         reinterpret_cast<void *>(&onBtAudioChanged)},
     };
-    if (env->RegisterNatives(clazz, methods, 2) != JNI_OK) {
+    if (env->RegisterNatives(clazz, methods, 3) != JNI_OK) {
         env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose);
         Logger::write(QStringLiteral("W"), QStringLiteral("[audio] RegisterNatives 失败"));
     }
@@ -120,4 +129,36 @@ void AudioGate::handleBecomingNoisy()
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[audio] 耳机断开（ACTION_AUDIO_BECOMING_NOISY），通知界面暂停"));
     emit interrupted(tr("耳机已断开，已暂停播放"));
+}
+
+void AudioGate::init()
+{
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid())
+        return;
+    QJniObject::callStaticMethod<void>("cn/furui/bilibili/AudioFocusHelper", "init",
+                                       "(Landroid/content/Context;)V", context.object());
+    QJniEnvironment env;
+    env.checkAndClearExceptions();
+    const jboolean on = QJniObject::callStaticMethod<jboolean>(
+        "cn/furui/bilibili/AudioFocusHelper", "isBluetoothAudioOn", "()Z");
+    env.checkAndClearExceptions();
+    if (m_btAudioOn != on) {
+        m_btAudioOn = on;
+        emit btAudioChanged();
+    }
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[audio] 启动时蓝牙音频输出 = %1").arg(on ? "是" : "否"));
+#endif
+}
+
+void AudioGate::handleBtAudioChanged(bool on)
+{
+    if (m_btAudioOn == on)
+        return;
+    m_btAudioOn = on;
+    Logger::write(QStringLiteral("I"),
+                  QStringLiteral("[audio] 蓝牙音频设备%1").arg(on ? "接入" : "断开"));
+    emit btAudioChanged();
 }

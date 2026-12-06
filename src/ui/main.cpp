@@ -230,6 +230,8 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Updater"), updater);
     // 音频焦点 / 耳机断开：PageVideo 播放时申请焦点，系统收回时发 interrupted 信号
     context->setContextProperty(QStringLiteral("Audio"), AudioGate::instance());
+    // 蓝牙音频设备监听：启动即注册，覆盖「先连蓝牙再点播放」与「播放中途连上蓝牙」。
+    AudioGate::instance()->init();
     context->setContextProperty(QStringLiteral("MediaSession"), MediaSession::instance());
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
     context->setContextProperty(QStringLiteral("Tray"), TrayController::instance());

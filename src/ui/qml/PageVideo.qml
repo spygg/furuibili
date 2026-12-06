@@ -22,6 +22,8 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
+    // 蓝牙切换时重建 DASH 音频轨后，等媒体加载完再对齐到的位置
+    property real pendingAudioSeek: -1
     property real playbackRate: 1.0
     // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
     property bool dashAudio: false
@@ -116,6 +118,16 @@ Item {
         audioOutput: AudioOutput { volume: 1.0 }
         playbackRate: page.playbackRate
 
+        // 蓝牙切换后重建音频轨：等新流加载完再跳到原进度，避免从 0 重播
+        onMediaStatusChanged: {
+            if (mediaStatus === MediaPlayer.LoadedMedia && page.pendingAudioSeek >= 0) {
+                setPosition(page.pendingAudioSeek)
+                page.pendingAudioSeek = -1
+                if (player.playbackState === MediaPlayer.PlayingState)
+                    play()
+            }
+        }
+
         onErrorOccurred: (error, errorString) => console.log("[audio]", errorString)
     }
 
@@ -133,6 +145,12 @@ Item {
                 page.controlsVisible = true
             }
             page.showToast(reason)
+        }
+
+        // 蓝牙音频设备接入/断开：Android 不会把已建立的音频输出重路由到新设备，
+        // 必须重建播放流才能让声音切过去。只在播放中处理，起播时系统自然选设备。
+        function onBtAudioChanged() {
+            page.onAudioRouteChanged()
         }
     }
 
@@ -384,6 +402,33 @@ Item {
         }
         if (Math.abs(audioPlayer.position - player.position) > 300)
             audioPlayer.setPosition(Math.max(0, player.position))
+    }
+
+    // 蓝牙音频输出变化：Android 不会把已建立的输出重路由到新设备，重建流才能
+    // 让声音跟随蓝牙 / 切回外放。DASH 只重建音频轨，视频画面不受影响；
+    // 单文件 mp4 只能整条流重载，用 pendingSeek 回到原进度。
+    function onAudioRouteChanged() {
+        var on = (typeof Audio !== "undefined") && Audio.btAudioOn
+        if (player.playbackState !== MediaPlayer.PlayingState)
+            return
+        var pos = Math.max(0, player.position)
+        if (dashAudio && audioPlayer.source.toString() !== "") {
+            page.pendingAudioSeek = pos
+            var asrc = audioPlayer.source.toString()
+            audioPlayer.stop()
+            audioPlayer.source = ""
+            audioPlayer.source = asrc
+            audioPlayer.play()
+        } else if (player.source.toString() !== "") {
+            page.pendingSeek = pos > 0 ? pos : -1
+            var vsrc = player.source.toString()
+            player.stop()
+            player.source = ""
+            player.source = vsrc
+            player.play()
+        }
+        showToast(on ? qsTr("已切换到蓝牙耳机播放")
+                     : qsTr("蓝牙已断开，已切回手机外放"))
     }
 
     function seekTo(ms) {
