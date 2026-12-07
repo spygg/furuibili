@@ -13,6 +13,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QHash>
 #include <QSet>
 #include <QSettings>
 #include <QTimer>
@@ -40,6 +41,8 @@ constexpr const char *kFavFolderListPath = "/x/v3/fav/folder/created/list-all";
 constexpr const char *kFavFolderPagedPath = "/x/v3/fav/folder/created/list";
 constexpr const char *kFavResourceListPath = "/x/v3/fav/resource/list";
 constexpr const char *kFollowingPath = "/x/relation/followings";
+// 关注页「最近更新」排序数据源：动态 feed（按动态时间倒序），需 WBI 签名。
+constexpr const char *kDynamicFeedPath = "/x/polymer/web-dynamic/v1/feed/all";
 // 关注页第二层：某位 UP 主的最新投稿。该接口不要求 WBI，只要求正常浏览器 UA/Referer。
 constexpr const char *kUserVideosPath = "/x/series/recArchivesByKeywords";
 // 关注列表每页 50 条（接口上限），投稿每页 30 条（接口常用值）
@@ -1300,6 +1303,10 @@ void BiliClient::requestFollowingPage(int page, bool append)
     const QString selfMid = cookieValue(QStringLiteral("DedeUserID"));
     if (session.isEmpty() || selfMid.isEmpty()) {
         m_following.clear();
+        m_followingRest.clear();
+        m_recentUps.clear();
+        m_recentUpMids.clear();
+        m_followingSeen.clear();
         m_followingPage = 0;
         setFollowingHasMore(false);
         setFollowingTotal(0);
@@ -1310,6 +1317,98 @@ void BiliClient::requestFollowingPage(int page, bool append)
     const int seq = ++m_followingSeq;
     setFollowingError(QString());
     setFollowingLoading(true);
+
+    // 首次加载先从动态 feed 提取最近更新的 UP（feed 按动态时间倒序），失败时降级为原顺序
+    if (!append) {
+        m_recentUps.clear();
+        m_recentUpMids.clear();
+        m_followingSeen.clear();
+        fetchRecentFollowUps(seq, [this, selfMid, page, append, seq] {
+            continueFollowingPage(selfMid, page, append, seq);
+        });
+    } else {
+        continueFollowingPage(selfMid, page, append, seq);
+    }
+}
+
+void BiliClient::fetchRecentFollowUps(int seq, const std::function<void()> &next)
+{
+    // feed/all 需要 WBI 签名；无论成败都调 next()，不阻塞关注列表加载。
+    ensureWbi([this, seq, next] { fetchRecentFeedPage(seq, QString(), 0, next); });
+}
+
+void BiliClient::fetchRecentFeedPage(int seq, const QString &offset, int page,
+                                     const std::function<void()> &next)
+{
+    QUrlQuery params;
+    params.addQueryItem(QStringLiteral("timezone_offset"), QStringLiteral("-480"));
+    if (!offset.isEmpty())
+        params.addQueryItem(QStringLiteral("offset"), offset);
+    // 不带 type = 全部动态（视频/图文/转发），与官方关注页「最近更新」口径一致：
+    // 只统计视频投稿会漏掉最近只发了图文/转发的 UP（如码农高天）。
+    const QString url = QStringLiteral("%1%2?%3")
+                            .arg(kApiHome, kDynamicFeedPath,
+                                 WbiSigner::sign(params, m_mixinKey));
+
+    getJson(
+        url,
+        [this, seq, page, next](const QJsonObject &doc) {
+            if (seq != m_followingSeq)
+                return; // 期间用户刷新过页面，本次结果整体作废
+
+            QString nextOffset;
+            if (doc.value(QStringLiteral("code")).toInt(-1) == 0) {
+                const QJsonObject data =
+                    doc.value(QStringLiteral("data")).toObject();
+                const QJsonArray items = data.value(QStringLiteral("items")).toArray();
+                for (const QJsonValue &value : items) {
+                    // 转发动态的「更新者」是外层 author（被关注的 UP 自己）
+                    const QJsonObject author = value.toObject()
+                                                   .value(QStringLiteral("modules"))
+                                                   .toObject()
+                                                   .value(QStringLiteral("module_author"))
+                                                   .toObject();
+                    const qint64 mid = author.value(QStringLiteral("mid"))
+                                           .toVariant()
+                                           .toLongLong();
+                    if (mid <= 0 || m_recentUpMids.contains(mid))
+                        continue;
+                    QVariantMap user;
+                    user.insert(QStringLiteral("mid"), mid);
+                    user.insert(QStringLiteral("name"),
+                                author.value(QStringLiteral("name")).toString());
+                    user.insert(QStringLiteral("face"),
+                                normalizeUrl(author.value(QStringLiteral("face")).toString()));
+                    user.insert(QStringLiteral("sign"), QString());
+                    m_recentUps.append(user);
+                    m_recentUpMids.insert(mid);
+                }
+                nextOffset = data.value(QStringLiteral("offset")).toString();
+            }
+
+            // 翻页上限：3 页约 60 条动态 / 30 位 UP，足够覆盖「最近更新」，
+            // 又不至于让首屏等待太久；offset 缺失或不再变化时自然停。
+            if (nextOffset.isEmpty() || page >= 2 || m_recentUps.size() >= 30) {
+                QStringList names;
+                for (const QVariant &item : m_recentUps)
+                    names << item.toMap().value(QStringLiteral("name")).toString();
+                qInfo("[follow] 最近更新 UP 共 %d 位：%s", int(m_recentUps.size()),
+                      qPrintable(names.join(QStringLiteral("、"))));
+                next();
+                return;
+            }
+            fetchRecentFeedPage(seq, nextOffset, page + 1, next);
+        },
+        [this, seq, next](const QString &) {
+            // feed 拉不动时降级为原顺序，不影响关注列表本身
+            if (seq != m_followingSeq)
+                return;
+            next();
+        });
+}
+
+void BiliClient::continueFollowingPage(const QString &selfMid, int page, bool append, int seq)
+{
 
     // 关系接口偶发 -352，先把 buvid 补齐再请求，成功率和首页推荐保持一致。
     ensureBuvid([this, selfMid, page, append, seq] {
@@ -1361,13 +1460,25 @@ void BiliClient::requestFollowingPage(int page, bool append)
                     users.append(user);
                 }
 
-                if (append)
-                    m_following.appendItems(users);
-                else
-                    m_following.setItems(users);
+                if (append) {
+                    // 分页结果可能与 feed 提取的 UP / 之前的页重复，统一按 mid 去重
+                    QVariantList fresh;
+                    for (const QVariant &item : users) {
+                        const QVariantMap user = item.toMap();
+                        const qint64 mid = user.value(QStringLiteral("mid")).toLongLong();
+                        if (m_followingSeen.contains(mid))
+                            continue;
+                        fresh.append(user);
+                    }
+                    m_followingRest.append(fresh);
+                } else {
+                    m_followingRest = users;
+                }
+                applyFollowingSort();
 
                 m_followingPage = page;
-                const int total = data.value(QStringLiteral("total")).toInt(m_following.count());
+                const int total = qMax(data.value(QStringLiteral("total")).toInt(m_following.count()),
+                                       m_following.count());
                 setFollowingTotal(total);
                 if (total > 0)
                     setFollowingHasMore(m_following.count() < total);
@@ -1376,8 +1487,8 @@ void BiliClient::requestFollowingPage(int page, bool append)
                     setFollowingHasMore(users.size() >= kFollowingPageSize);
                 setFollowingLoading(false);
                 setFollowingError(QString());
-                qInfo("[follow] 关注列表第 %d 页就绪：%d 位（已加载 %d）",
-                      page, int(users.size()), m_following.count());
+                qInfo("[follow] 关注列表第 %d 页就绪：%d 位（已加载 %d，最近更新置顶 %d）",
+                      page, int(users.size()), m_following.count(), int(m_recentUps.size()));
             },
             [this, seq](const QString &message) {
                 if (seq != m_followingSeq)
@@ -1386,6 +1497,119 @@ void BiliClient::requestFollowingPage(int page, bool append)
                 setFollowingError(QStringLiteral("关注列表加载失败：%1").arg(message));
             });
     });
+}
+
+void BiliClient::applyFollowingSort()
+{
+    // 关注序数据(rest)做字段补齐源;feed 提取的 UP 只有 mid/name/face
+    QHash<qint64, QVariantMap> restMap;
+    for (const QVariant &item : m_followingRest) {
+        const QVariantMap user = item.toMap();
+        restMap.insert(user.value(QStringLiteral("mid")).toLongLong(), user);
+    }
+
+    // 推荐排序(基准序)：最近更新的 UP 在前，其余按关注序补后
+    QVariantList recommend;
+    m_followingSeen.clear();
+    for (const QVariant &item : m_recentUps) {
+        QVariantMap user = item.toMap();
+        const qint64 mid = user.value(QStringLiteral("mid")).toLongLong();
+        if (m_followingSeen.contains(mid))
+            continue;
+        m_followingSeen.insert(mid);
+        if (restMap.contains(mid))
+            user = restMap.value(mid);
+        // 标记「最近更新」来源，签名缺失时 QML 显示更新提示而非"暂无签名"
+        user.insert(QStringLiteral("recentlyUpdated"), true);
+        recommend.append(user);
+    }
+    for (const QVariant &item : m_followingRest) {
+        const QVariantMap user = item.toMap();
+        const qint64 mid = user.value(QStringLiteral("mid")).toLongLong();
+        if (m_followingSeen.contains(mid))
+            continue;
+        m_followingSeen.insert(mid);
+        recommend.append(user);
+    }
+
+    QVariantList sorted;
+    if (m_followingSortMode == 2) {
+        // 最近关注：纯 followings 原序在前，feed 提取但尚未出现在已加载页的补后
+        QSet<qint64> seen;
+        for (const QVariant &item : m_followingRest) {
+            const QVariantMap user = item.toMap();
+            seen.insert(user.value(QStringLiteral("mid")).toLongLong());
+            sorted.append(user);
+        }
+        for (const QVariant &item : m_recentUps) {
+            const QVariantMap user = item.toMap();
+            const qint64 mid = user.value(QStringLiteral("mid")).toLongLong();
+            if (seen.contains(mid))
+                continue;
+            seen.insert(mid);
+            QVariantMap u = user;
+            u.insert(QStringLiteral("recentlyUpdated"), true);
+            sorted.append(u);
+        }
+    } else {
+        sorted = recommend;
+    }
+
+    if (m_followingSortMode == 1) {
+        // 最常访问：按本地累计访问次数降序（stable，次数相同的保持基准序）
+        const QJsonObject visits =
+            QSettings().value(QStringLiteral("following/visits")).toJsonObject();
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [&visits](const QVariant &a, const QVariant &b) {
+                             const qint64 ma = a.toMap()
+                                                   .value(QStringLiteral("mid"))
+                                                   .toLongLong();
+                             const qint64 mb = b.toMap()
+                                                   .value(QStringLiteral("mid"))
+                                                   .toLongLong();
+                             return visits.value(QString::number(ma)).toInt(0)
+                                    > visits.value(QString::number(mb)).toInt(0);
+                         });
+    }
+
+    m_following.setItems(sorted);
+}
+
+void BiliClient::setFollowingSortMode(int mode)
+{
+    mode = qBound(0, mode, 2);
+    if (m_followingSortMode == mode)
+        return;
+    m_followingSortMode = mode;
+    applyFollowingSort();
+    emit followingSortModeChanged();
+}
+
+void BiliClient::recordUserVisit(qint64 mid)
+{
+    if (mid <= 0)
+        return;
+    QSettings s;
+    QJsonObject visits = s.value(QStringLiteral("following/visits")).toJsonObject();
+    const QString key = QString::number(mid);
+    visits.insert(key, visits.value(key).toInt(0) + 1);
+    s.setValue(QStringLiteral("following/visits"), visits);
+    // 当前正在按「最常访问」排序时立即重排
+    if (m_followingSortMode == 1)
+        applyFollowingSort();
+}
+
+void BiliClient::resetFollowing()
+{
+    m_following.clear();
+    m_followingRest.clear();
+    m_recentUps.clear();
+    m_recentUpMids.clear();
+    m_followingSeen.clear();
+    m_followingPage = 0;
+    setFollowingHasMore(false);
+    setFollowingTotal(0);
+    setFollowingError(QString());
 }
 
 void BiliClient::loadUserVideos(qint64 mid, const QString &name)
@@ -2238,6 +2462,61 @@ void BiliClient::loadVideo(const QString &bvid)
             pages.append(page);
         }
 
+        // UGC 合集（ugc_season）：view 接口直接随详情返回，无需额外请求。
+        // 一个合集里是多个独立 bvid 的剧集，跟「分P」是完全不同的两层；
+        // 这里把 sections[].episodes[] 摊平成一份剧集列表交给视频页做「缓存合集」。
+        const QJsonObject seasonObj = data.value(QStringLiteral("ugc_season")).toObject();
+        QVariantMap season;
+        QVariantList seasonEpisodes;
+        if (!seasonObj.isEmpty()) {
+            const QJsonArray sections = seasonObj.value(QStringLiteral("sections")).toArray();
+            for (const QJsonValue &sectionVal : sections) {
+                const QJsonArray episodes = sectionVal.toObject()
+                                                    .value(QStringLiteral("episodes")).toArray();
+                for (const QJsonValue &epVal : episodes) {
+                    const QJsonObject ep = epVal.toObject();
+                    const QJsonObject arc = ep.value(QStringLiteral("arc")).toObject();
+                    const QJsonObject epPage = ep.value(QStringLiteral("page")).toObject();
+                    const QString epBvid = ep.value(QStringLiteral("bvid")).toString();
+                    if (epBvid.isEmpty())
+                        continue;
+                    QVariantMap item;
+                    item.insert(QStringLiteral("bvid"), epBvid);
+                    item.insert(QStringLiteral("aid"),
+                                qint64(ep.value(QStringLiteral("aid")).toDouble()));
+                    item.insert(QStringLiteral("cid"),
+                                qint64(ep.value(QStringLiteral("cid")).toDouble()));
+                    // 标题：优先 episode.title，缺则退回 arc.title / page.part
+                    QString epTitle = ep.value(QStringLiteral("title")).toString();
+                    if (epTitle.isEmpty())
+                        epTitle = arc.value(QStringLiteral("title")).toString();
+                    if (epTitle.isEmpty())
+                        epTitle = epPage.value(QStringLiteral("part")).toString();
+                    item.insert(QStringLiteral("title"), epTitle);
+                    // 封面：arc.pic（合集剧集的封面在这里），没有则用合集封面兜底
+                    QString epCover = arc.value(QStringLiteral("pic")).toString();
+                    if (epCover.isEmpty())
+                        epCover = seasonObj.value(QStringLiteral("cover")).toString();
+                    item.insert(QStringLiteral("cover"), normalizeUrl(epCover));
+                    const QJsonObject author = arc.value(QStringLiteral("author")).toObject();
+                    item.insert(QStringLiteral("up"), author.value(QStringLiteral("name")).toString());
+                    item.insert(QStringLiteral("part"), epPage.value(QStringLiteral("part")).toString());
+                    item.insert(QStringLiteral("duration"),
+                                formatDuration(epPage.value(QStringLiteral("duration")).toInt()));
+                    seasonEpisodes.append(item);
+                }
+            }
+            season.insert(QStringLiteral("id"),
+                          qint64(seasonObj.value(QStringLiteral("id")).toDouble()));
+            season.insert(QStringLiteral("title"),
+                          seasonObj.value(QStringLiteral("title")).toString());
+            season.insert(QStringLiteral("cover"),
+                          normalizeUrl(seasonObj.value(QStringLiteral("cover")).toString()));
+            season.insert(QStringLiteral("epCount"),
+                          seasonObj.value(QStringLiteral("ep_count")).toInt());
+            season.insert(QStringLiteral("episodes"), seasonEpisodes);
+        }
+
         QVariantMap info;
         info.insert(QStringLiteral("bvid"), data.value(QStringLiteral("bvid")).toString());
         info.insert(QStringLiteral("aid"), qint64(data.value(QStringLiteral("aid")).toDouble()));
@@ -2266,6 +2545,8 @@ void BiliClient::loadVideo(const QString &bvid)
         info.insert(QStringLiteral("share"),
                     formatCount(stat.value(QStringLiteral("share")).toVariant().toLongLong()));
         info.insert(QStringLiteral("pages"), pages);
+        // 没有 ugc_season 的普通视频给空 map，QML 用 Object.keys().length 判定
+        info.insert(QStringLiteral("season"), season);
         emit videoReady(info);
 
         const QString relatedUrl = QStringLiteral("%1%2?bvid=%3").arg(kApiHome, kRelatedPath, bvid);

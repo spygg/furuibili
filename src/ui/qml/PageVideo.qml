@@ -27,6 +27,10 @@ Item {
     property bool dashAudio: false
     // 批量缓存弹窗里每个分P的勾选状态（整体重新赋值才能触发绑定更新）
     property var cacheChecks: []
+    // 合集缓存弹窗里每集剧集的勾选状态
+    property var seasonChecks: []
+    // 当前视频是否属于 UGC 合集（ugc_season），且合集里有多集可缓存
+    readonly property bool inSeason: !!(page.info && page.info.season && page.info.season.episodes && page.info.season.episodes.length > 1)
     // 本地缓存播放：非空时直接播文件，不走 resolvePlay 网络解析
     property string localFile: ""
     // 进全屏前窗口是不是最大化：退出全屏要还原成最大化，否则窗口会莫名变小
@@ -1037,6 +1041,67 @@ Item {
                 }
             }
 
+            // 合集入口：当前视频属于 UGC 合集时显示，官方同款「缓存合集」。
+            // 独立成一行不挤占上面五格操作栏，点进去是选集缓存弹窗。
+            Rectangle {
+                width: parent.width
+                height: Theme.px(48)
+                radius: Theme.radius
+                color: Theme.pinkSoft
+                border.width: 1
+                border.color: Theme.pink
+                visible: page.inSeason
+
+                Glyph {
+                    id: seasonIcon
+                    source: "assets/ic_download.svg"
+                    size: Theme.px(17)
+                    color: Theme.pink
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(12)
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Column {
+                    anchors.left: seasonIcon.right
+                    anchors.leftMargin: Theme.px(9)
+                    anchors.right: seasonMore.left
+                    anchors.rightMargin: Theme.px(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(1)
+
+                    Text {
+                        text: qsTr("缓存合集")
+                        color: Theme.pink
+                        font.pixelSize: Theme.px(13)
+                        font.bold: true
+                    }
+                    Text {
+                        width: parent.width
+                        text: (page.info.season ? page.info.season.title : "")
+                              + "  ·  " + qsTr("%1 集").arg(page.info.season ? page.info.season.epCount : 0)
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Text {
+                    id: seasonMore
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(12)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("选集 ›")
+                    color: Theme.pink
+                    font.pixelSize: Theme.px(12)
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: seasonPopup.openWith()
+                }
+            }
+
             // UP 主
             Rectangle {
                 width: parent.width
@@ -1545,6 +1610,209 @@ Item {
                             }
                             page.showToast(added > 0 ? qsTr("已加入缓存队列 %1 个")
                                                        .arg(added) : qsTr("所选分P均已缓存"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 缓存合集选集弹窗：列出 ugc_season 里的全部剧集（每个是独立 bvid），
+    // 支持全选/勾选，确认后逐集 enqueue 到下载队列。官方同款交互。
+    Popup {
+        id: seasonPopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(40), page.height - height - Theme.px(60))
+        width: Theme.px(360)
+        height: Theme.px(48) + seasonList.height + Theme.px(58)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        readonly property var episodes: (page.info && page.info.season && page.info.season.episodes)
+                                        ? page.info.season.episodes : []
+        readonly property int checkedCount: page.seasonChecks.filter(function(c) { return c }).length
+
+        function openWith() {
+            // 默认全选；已在队列/已缓存的剧集在列表里标注，enqueue 时再跳过
+            page.seasonChecks = episodes.map(function() { return true })
+            open()
+        }
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            width: parent.width
+            spacing: 0
+
+            // 标题 + 全选
+            Item {
+                width: parent.width
+                height: Theme.px(48)
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(1)
+                    Text {
+                        text: qsTr("缓存合集")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(13)
+                        font.bold: true
+                    }
+                    Text {
+                        width: Theme.px(240)
+                        text: page.info && page.info.season ? page.info.season.title : ""
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: seasonPopup.checkedCount === seasonPopup.episodes.length
+                          ? qsTr("取消全选") : qsTr("全选")
+                    color: Theme.pink
+                    font.pixelSize: Theme.px(12)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.px(6)
+                        onClicked: {
+                            var all = seasonPopup.checkedCount === seasonPopup.episodes.length
+                            page.seasonChecks = seasonPopup.episodes.map(function() { return !all })
+                        }
+                    }
+                }
+            }
+
+            // 剧集列表（超过 7 条滚动）
+            ListView {
+                id: seasonList
+                width: parent.width
+                height: Math.min(seasonPopup.episodes.length * Theme.px(38), Theme.px(266))
+                clip: true
+                model: seasonPopup.episodes
+
+                delegate: Rectangle {
+                    id: epDelegate
+                    width: epDelegate.ListView.view.width
+                    height: Theme.px(38)
+                    color: epMouse.containsMouse ? Theme.bg : "transparent"
+
+                    Rectangle {
+                        id: epCheckbox
+                        x: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Theme.px(15)
+                        height: Theme.px(15)
+                        radius: 3
+                        color: page.seasonChecks[index] ? Theme.pink : "transparent"
+                        border.width: 1
+                        border.color: page.seasonChecks[index] ? Theme.pink : Theme.line
+
+                        Text {
+                            anchors.centerIn: parent
+                            visible: page.seasonChecks[index]
+                            text: "✓"
+                            color: "white"
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    Text {
+                        anchors.left: epCheckbox.right
+                        anchors.leftMargin: Theme.px(10)
+                        anchors.right: epCachedTag.visible ? epCachedTag.left : parent.right
+                        anchors.rightMargin: Theme.px(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (index + 1) + ". " + (modelData.title || "")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(11)
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        id: epCachedTag
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: Download.hasTask(modelData.bvid, String(modelData.cid))
+                        text: qsTr("已缓存")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                    }
+
+                    MouseArea {
+                        id: epMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            var c = page.seasonChecks.slice()
+                            c[index] = !c[index]
+                            page.seasonChecks = c
+                        }
+                    }
+                }
+            }
+
+            // 底部确认按钮
+            Item {
+                width: parent.width
+                height: Theme.px(58)
+
+                Rectangle {
+                    width: parent.width - Theme.px(32)
+                    height: Theme.px(36)
+                    anchors.centerIn: parent
+                    radius: height / 2
+                    color: seasonPopup.checkedCount > 0 ? Theme.pink : Theme.bg
+                    border.width: 1
+                    border.color: seasonPopup.checkedCount > 0 ? Theme.pink : Theme.line
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("缓存所选（%1）").arg(seasonPopup.checkedCount)
+                        color: seasonPopup.checkedCount > 0 ? "white" : Theme.sub
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (seasonPopup.checkedCount <= 0)
+                                return
+                            var qn = page.currentQn > 0 ? page.currentQn : Settings.quality
+                            var eps = seasonPopup.episodes
+                            var added = 0
+                            for (var i = 0; i < eps.length; i++) {
+                                if (!page.seasonChecks[i])
+                                    continue
+                                var ep = eps[i]
+                                var cid = String(ep.cid)
+                                if (Download.hasTask(ep.bvid, cid))
+                                    continue  // 已在队列/已完成的不重复入队
+                                Download.enqueue({
+                                    bvid: ep.bvid,
+                                    cid: cid,
+                                    title: ep.title || "",
+                                    cover: ep.cover || "",
+                                    up: ep.up || "",
+                                    pageTitle: ""
+                                }, qn)
+                                added++
+                            }
+                            seasonPopup.close()
+                            page.showToast(added > 0 ? qsTr("已加入缓存队列 %1 集")
+                                                       .arg(added) : qsTr("所选剧集均已缓存"))
                         }
                     }
                 }

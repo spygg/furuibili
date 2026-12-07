@@ -45,6 +45,7 @@ Item {
         selectedFace = String(user.face || "")
         selectedSign = String(user.sign || "")
         showUserVideos = true
+        Bili.recordUserVisit(mid)
         Bili.loadUserVideos(mid, selectedName)
     }
 
@@ -88,7 +89,7 @@ Item {
             if (!Account.loggedIn) {
                 initialized = false
                 resetUserView()
-                Bili.following.clear()
+                Bili.resetFollowing()
                 Bili.userVideos.clear()
             } else if (visible && !initialized) {
                 initialized = true
@@ -171,6 +172,41 @@ Item {
                 wrapMode: Text.Wrap
             }
 
+            // 排序切换：0 推荐排序（最近更新） / 1 最常访问 / 2 最近关注
+            Row {
+                width: parent.width
+                spacing: Theme.px(8)
+                visible: Account.loggedIn
+
+                Repeater {
+                    model: [qsTr("推荐排序"), qsTr("最常访问"), qsTr("最近关注")]
+
+                    Rectangle {
+                        required property int index
+                        required property string modelData
+                        width: chipText.width + Theme.px(18)
+                        height: Theme.px(26)
+                        radius: height / 2
+                        color: Bili.followingSortMode === index ? Theme.pink : Theme.card
+                        border.width: 1
+                        border.color: Bili.followingSortMode === index ? Theme.pink : Theme.line
+
+                        Text {
+                            id: chipText
+                            anchors.centerIn: parent
+                            text: parent.modelData
+                            color: Bili.followingSortMode === parent.index ? "white" : Theme.sub
+                            font.pixelSize: Theme.px(11)
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: Bili.setFollowingSortMode(parent.index)
+                        }
+                    }
+                }
+            }
+
             // 列表已经加载出来但刷新失败时，保留旧内容，只在上面提示一行
             Text {
                 width: parent.width
@@ -223,7 +259,8 @@ Item {
                         Text {
                             width: parent.width
                             text: model.sign && model.sign.length > 0
-                                  ? model.sign : qsTr("暂无签名")
+                                  ? model.sign
+                                  : (model.recentlyUpdated ? qsTr("最近有投稿更新") : qsTr("暂无签名"))
                             color: Theme.sub
                             font.pixelSize: Theme.px(11)
                             elide: Text.ElideRight

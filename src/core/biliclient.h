@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QSet>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -62,6 +63,9 @@ class BiliClient : public QObject
     Q_PROPERTY(bool followingLoading READ followingLoading NOTIFY followingLoadingChanged)
     Q_PROPERTY(QString followingError READ followingError NOTIFY followingErrorChanged)
     Q_PROPERTY(bool followingHasMore READ followingHasMore NOTIFY followingHasMoreChanged)
+    // 关注列表排序：0=推荐排序(最近更新) 1=最常访问(本地统计) 2=最近关注
+    Q_PROPERTY(int followingSortMode READ followingSortMode WRITE setFollowingSortMode
+                   NOTIFY followingSortModeChanged)
     Q_PROPERTY(int followingTotal READ followingTotal NOTIFY followingTotalChanged)
     Q_PROPERTY(bool userVideosLoading READ userVideosLoading NOTIFY userVideosLoadingChanged)
     Q_PROPERTY(QString userVideosError READ userVideosError NOTIFY userVideosErrorChanged)
@@ -120,6 +124,7 @@ public:
     bool followingLoading() const { return m_followingLoading; }
     QString followingError() const { return m_followingError; }
     bool followingHasMore() const { return m_followingHasMore; }
+    int followingSortMode() const { return m_followingSortMode; }
     int followingTotal() const { return m_followingTotal; }
     bool userVideosLoading() const { return m_userVideosLoading; }
     QString userVideosError() const { return m_userVideosError; }
@@ -156,6 +161,13 @@ public:
     Q_INVOKABLE void loadFollowing();
     Q_INVOKABLE void loadMoreFollowing();
     Q_INVOKABLE void loadUserVideos(qint64 mid, const QString &name = QString());
+    // 关注列表：记录一次 UP 主访问（「最常访问」排序的统计源）
+    Q_INVOKABLE void recordUserVisit(qint64 mid);
+    // QML 切换关注排序（0 推荐/最近更新、1 最常访问、2 最近关注）。
+    // 注意必须放 public：QML 引擎不调用 private 区的 Q_INVOKABLE（实测 6.11 报 not a function）。
+    Q_INVOKABLE void setFollowingSortMode(int mode);
+    // 退出登录时彻底清空关注列表（含排序基础数据）
+    Q_INVOKABLE void resetFollowing();
     Q_INVOKABLE void loadMoreUserVideos();
 
     // 消息中心：reply（回复我的）/ at（@我的）/ like（收到的赞）
@@ -221,6 +233,7 @@ signals:
     void followingLoadingChanged();
     void followingErrorChanged();
     void followingHasMoreChanged();
+    void followingSortModeChanged();
     void followingTotalChanged();
     void userVideosLoadingChanged();
     void userVideosErrorChanged();
@@ -281,6 +294,16 @@ private:
     void setFollowingHasMore(bool on);
     void setFollowingTotal(int total);
     void requestFollowingPage(int page, bool append);
+    // 关注页「最近更新」排序：从动态 feed 提取最近更新的 UP（按序去重），完成后继续原流程。
+    // feed/all 一页只有约 20 条动态，需要用 offset 翻页多收集几批，否则会漏掉
+    // 最近只发过图文/转发的 UP（如码农高天）。
+    void fetchRecentFollowUps(int seq, const std::function<void()> &next);
+    void fetchRecentFeedPage(int seq, const QString &offset, int page,
+                             const std::function<void()> &next);
+    // requestFollowingPage 的后半段：拉 followings 一页并与最近更新 UP 合并。
+    void continueFollowingPage(const QString &selfMid, int page, bool append, int seq);
+    // 按当前排序模式重排关注列表（0 推荐/最近更新、1 最常访问、2 最近关注）
+    void applyFollowingSort();
     void requestUserVideos(int page, bool append);
     void setUserVideosLoading(bool on);
     void setUserVideosError(const QString &message);
@@ -349,6 +372,13 @@ private:
     bool m_followingHasMore = false;
     int m_followingTotal = 0;
     int m_followingSeq = 0;
+    // 「最近更新」排序：feed 提取的 UP 列表（在前）与已展示 mid 集合（append 分页去重用）
+    QVariantList m_recentUps;
+    QSet<qint64> m_recentUpMids;
+    QSet<qint64> m_followingSeen;
+    // followings 已加载的全部数据（原关注序），三种排序共用这份基础数据
+    QVariantList m_followingRest;
+    int m_followingSortMode = 0;
 
     bool m_userVideosLoading = false;
     QString m_userVideosError;
