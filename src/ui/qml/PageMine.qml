@@ -187,7 +187,7 @@ Item {
                         anchors.fill: parent
                         onClicked: {
                             if (Account.loggedIn)
-                                Account.logout()
+                                logoutDialog.open()
                             else
                                 page.loginRequested()
                         }
@@ -548,7 +548,7 @@ Item {
                             anchors.fill: parent
                             onClicked: {
                                 if (modelData.action === "logout")
-                                    Account.logout()
+                                    logoutDialog.open()
                                 else
                                     page.settingsRequested()
                             }
@@ -557,5 +557,14 @@ Item {
                 }
             }
         }
+    }
+
+    // 退出登录确认：登录态与关注/收藏/消息都依赖 Cookie，误触退出要重新登录
+    CompConfirmDialog {
+        id: logoutDialog
+        title: qsTr("退出登录")
+        message: qsTr("退出后需要重新登录才能查看关注、收藏与消息，确定继续吗？")
+        confirmText: qsTr("退出")
+        onConfirmed: Account.logout()
     }
 }

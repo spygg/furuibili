@@ -189,6 +189,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/CompCommentList.qml
         ui/qml/CompSwitch.qml
         ui/qml/CompSlider.qml
+        ui/qml/CompConfirmDialog.qml
         ui/qml/PageHome.qml
         ui/qml/PageRank.qml
         ui/qml/PageSearch.qml

@@ -238,7 +238,7 @@ Item {
 
                         MouseArea {
                             anchors.fill: parent
-                            onClicked: Account.logout()
+                            onClicked: logoutDialog.open()
                         }
                     }
                 }
@@ -619,5 +619,14 @@ Item {
             onFinished: webLoginLoader.active = false
             onClosed: webLoginLoader.active = false
         }
+    }
+
+    // 退出登录确认：已登录状态下误触退出会丢掉登录态，先问一句
+    CompConfirmDialog {
+        id: logoutDialog
+        title: qsTr("退出登录")
+        message: qsTr("退出后需要重新登录才能查看关注、收藏与消息，确定继续吗？")
+        confirmText: qsTr("退出")
+        onConfirmed: Account.logout()
     }
 }
