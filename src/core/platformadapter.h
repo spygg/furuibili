@@ -39,6 +39,13 @@ class PlatformAdapter : public QObject
     Q_PROPERTY(qreal cutoutRight READ cutoutRight NOTIFY insetsChanged)
     Q_PROPERTY(qreal cutoutBottom READ cutoutBottom NOTIFY insetsChanged)
     Q_PROPERTY(bool hasCutout READ hasCutout NOTIFY insetsChanged)
+    // 系统状态栏的原始高度（dp），**不参与差额折抵**。车机常把状态栏画在自己那层，
+    // statusBars / 挖孔 / Qt safeArea 三类值全报 0，QML 只能靠这个值判断「系统其实
+    // 有顶部栏但没上报」，进而补一块兜底留白（见 Main.qml 的 carNoTopInset）。
+    Q_PROPERTY(qreal statusBarTop READ statusBarTop NOTIFY insetsChanged)
+    // 是否已经成功读到过一次 WindowInsets。启动瞬间所有值都是 0，不能把「还没读到」
+    // 当成「车机没上报」，否则手机/平板启动时会先闪一下 48dp 兜底再回落。
+    Q_PROPERTY(bool insetsReady READ insetsReady NOTIFY insetsChanged)
     // 要交给 QML 补的安全区（dp）= 按边取 max(系统栏, 挖孔)，窗口没铺满屏幕时归 0。
     // QML 把 ApplicationWindow 的 topPadding/leftPadding/... **显式赋值**成这里的值：
     // 显式赋值会覆盖 Qt 6.9+ 自己那条 safeAreaMargins 绑定，所以内容只让开一次。
@@ -68,6 +75,8 @@ public:
     qreal cutoutTop() const { return m_cutoutTop; }
     qreal cutoutRight() const { return m_cutoutRight; }
     qreal cutoutBottom() const { return m_cutoutBottom; }
+    qreal statusBarTop() const { return m_statusBarTop; }
+    bool insetsReady() const { return m_insetsReady; }
     qreal osSafeTop() const { return m_osSafeTop; }
     qreal osSafeBottom() const { return m_osSafeBottom; }
     qreal osSafeLeft() const { return m_osSafeLeft; }
@@ -80,6 +89,11 @@ public:
     // 重新读一次 WindowInsets 并广播。旋转、进出分屏、切全屏（沉浸）、软键盘显隐之后
     // 都要调一次 —— 系统不会主动通知 Qt 这些变化。
     Q_INVOKABLE void refreshInsets(QQuickWindow *window = nullptr);
+
+    // 前台播放时让屏幕保持常亮（Android: FLAG_KEEP_SCREEN_ON；Windows:
+    // SetThreadExecutionState）。QML 只表达「播放器在播」，应用切到后台时 C++ 会
+    // 自动撤掉常亮，避免后台听歌白耗电。
+    Q_INVOKABLE void setKeepScreenOn(bool on);
 
     // 返回 false 表示当前窗口系统不支持（Wayland 等），调用方需自行退化处理
     Q_INVOKABLE bool startSystemMove(QQuickWindow *window);
@@ -108,6 +122,10 @@ private:
     qreal m_cutoutTop = 0;
     qreal m_cutoutRight = 0;
     qreal m_cutoutBottom = 0;
+    // JNI 读到的状态栏原始高度（含挖孔并集），差额算法折抵之前的值
+    qreal m_statusBarTop = 0;
+    // 至少成功读到过一次 WindowInsets（启动瞬间全 0 不算「系统没上报」）
+    bool m_insetsReady = false;
     // Qt 已让出的安全区（safeAreaMargins）。IME 可见期间冻结，避免把键盘高度当成
     // 状态栏高度写进 padding（参考 free_music_hunyuan 的 IME 污染结论）。
     qreal m_osSafeTop = 0;
@@ -118,11 +136,18 @@ private:
     qreal m_surfaceOffsetLeft = 0;
     int m_insetRetries = 0;
     QRect m_lastGeom;
+    // QML 请求的常亮状态（视频在播），最终生效值还要与「应用是否在前台」相与
+    bool m_keepScreenOn = false;
     qreal m_emittedSafeTop = 0;
     qreal m_emittedSafeLeft = 0;
     qreal m_emittedSafeRight = 0;
+    qreal m_emittedStatusBarTop = 0;
+    bool m_emittedInsetsReady = false;
     QPointer<QQuickWindow> m_safeAreaWindow;
 
     // 照 free_music_hunyuan：量 android.R.id.content 的实测屏幕原点
     void querySurfaceOffset(QQuickWindow *window);
+
+    // 把「播放中 && 前台」落到平台常亮开关上
+    void applyKeepScreenOn();
 };

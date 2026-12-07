@@ -31,6 +31,19 @@ ApplicationWindow {
     readonly property real safeRight: mobile ? Math.max(Platform.insetRight,
                                                         Platform.cutoutRight) : 0
 
+    // 车机兜底：部分车机（比亚迪等）的状态栏由车机自己那层绘制并盖在应用窗口上，
+    // WindowInsets 的 statusBars / 挖孔 / Qt safeArea 全报 0 —— 应用无从得知顶栏
+    // 被盖住了多少，首页顶部的搜索框与「推荐 / 排行」会被压掉一半。三类顶部值都
+    // 为 0 时补 48dp；手机/平板/模拟器至少会报 statusBarTop 或 osSafeTop，不会误命中。
+    // 注意这里用原始 dp，不跟 uiScale 放大：系统栏不是界面元素。
+    readonly property bool carNoTopInset: mobile && Platform.isAndroid
+        && Platform.insetsReady
+        && Platform.insetTop <= 0 && Platform.osSafeTop <= 0
+        && Platform.cutoutTop <= 0 && Platform.statusBarTop <= 0
+    readonly property real carTopFallback: (carNoTopInset && !playerFullscreen) ? 48 : 0
+    onCarTopFallbackChanged: if (carTopFallback > 0)
+        console.log("[安全区] 车机未上报顶部 inset，补 " + carTopFallback + "dp 兜底")
+
     // 旋转、进出分屏、软键盘显隐都会改安全区，系统不会主动通知 Qt，这里显式补一次。
     // 窗口尺寸变化覆盖了旋转与分屏；visible 变化覆盖「从后台回来」那一趟。
     onVisibleChanged: if (mobile && visible) Platform.refreshInsets(window)
@@ -105,7 +118,10 @@ ApplicationWindow {
         //   · 其余 padding 清零，差额（inset*）由下面的外壳 anchors 让。
         // 全屏播放例外：整页铺满（含挖孔区），由 CompPlayerBar 自己按 cutout* 让开。
         window.topPadding = Qt.binding(function() {
-            return (mobile && !playerFullscreen) ? Platform.osSafeTop : 0
+            // carTopFallback 只在上面的三类顶部 inset 全为 0 时生效，
+            // 与 osSafeTop 不会叠加（两者互斥）。
+            return (mobile && !playerFullscreen)
+                    ? (Platform.osSafeTop + carTopFallback) : 0
         })
         window.leftPadding = 0
         window.rightPadding = 0
@@ -609,15 +625,10 @@ ApplicationWindow {
                 overlay.pop()
             }
             // 全屏状态要通知窗口：隐藏标题栏 / 让 overlay 顶到最上沿。
-            // 页面销毁（返回键弹出）时窗口可能还挂在全屏态，复位一下：
-            // 既要复位隐藏标题栏的标记，也要把系统窗口从全屏拉回普通，否则
-            // 回到首页后窗口仍是全屏、标题栏却没画出来，窗口既拖不动也关不掉。
+            // 页面销毁时 PageVideo 会在 Component.onDestruction 里把系统窗口拉回
+            // 普通态，并 emit fullscreenToggled(false) 让这里复位窗口标记；否则
+            // 回到首页后窗口仍按全屏排版，标题栏却已经画出来了。
             onFullscreenToggled: (on) => { window.playerFullscreen = on }
-            Component.onCompleted: videoPage.destroyed.connect(function() {
-                window.playerFullscreen = false
-                if (window.visibility === Window.FullScreen)
-                    window.showNormal()
-            })
         }
     }
 

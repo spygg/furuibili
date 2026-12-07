@@ -205,6 +205,32 @@ public class SystemUi {
         }
     }
 
+    /**
+     * 前台播放时保持屏幕常亮。
+     *
+     * 用窗口标志 FLAG_KEEP_SCREEN_ON，而不是 PARTIAL_WAKE_LOCK：前者只在窗口可见时
+     * 生效，页面切后台/锁屏后系统自动恢复休眠，不需要额外权限，也不会出现「后台听歌
+     * 屏幕一直亮着」的耗电问题。C++ 侧只在「播放中且应用在前台」时下发 true。
+     */
+    public static void setKeepScreenOn(Context context, boolean on) {
+        final Activity activity = resolveActivity(context);
+        if (activity == null)
+            return;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Window window = activity.getWindow();
+                if (window == null)
+                    return;
+                if (on)
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                else
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                Log.i(TAG, "setKeepScreenOn: " + on);
+            }
+        });
+    }
+
     private static Activity resolveActivity(Context context) {
         Activity fromRef = sActivity.get();
         if (fromRef != null)

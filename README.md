@@ -41,6 +41,7 @@
 | 车机适配 | 横屏（1920×720）/ 分屏（960×720）/ 竖屏（720×1920）三形态断点；侧栏导航 ↔ 底部标签栏自动切换，分屏侧栏收窄、字号回落；屏幕对角线 ≥7 英寸自动按大屏放大字号（横竖屏与分屏都成立），无需手动开关 |
 | 桌面无边框 | `Qt.FramelessWindowHint` + 自绘标题栏（拖动 / 双击最大化 / 最小化-最大化-关闭）+ 八向缩放热区；`startSystemMove/Resize` 不可用时退化为手工移动 |
 | 播放器 UI | 沉浸式播放区、进度条、倍速挡位、弹幕开关、全屏、相关推荐侧栏 |
+| 屏幕常亮 | 视频播放中且应用在前台时保持屏幕常亮（Android `FLAG_KEEP_SCREEN_ON` / Windows `SetThreadExecutionState`）；暂停、退出视频页或切到后台立即恢复系统休眠，后台听歌不会白亮屏 |
 | 外观 | 浅色 / 深色 / 跟随系统三档，全部颜色走 `Theme` 设计令牌（C++ 单例），切换时所有绑定即时重算，不重启；跟随系统用 Qt 6.5+ 的 `QStyleHints::colorScheme`，拿不到时回退注册表（Windows）/ `defaults`（macOS）/ `gsettings`（Linux），并同步 `QPalette` 让选区、右键菜单等原生绘制也跟着变 |
 | 全屏播放 | 双击画面 / 工具条按钮 / `F` 键切换；进全屏前记住窗口是否最大化，退出时原样还原；全屏且控制层淡出时隐藏鼠标指针；页面销毁时自动把窗口从全屏拉回，不会出现「回到首页还卡在全屏、标题栏却没有了」 |
 | 后台播放 | 桌面端系统托盘（`QSystemTrayIcon`，故桌面用 `QApplication`）：关闭窗口只隐藏窗口，进程与播放器继续出声，托盘菜单可「显示主界面 / 播放暂停 / 退出」，首次退到托盘给一次气泡提示；关掉「后台播放」则关窗即退出、最小化即暂停。移动端没有系统托盘，`Tray.available` 恒为 false，行为退化为普通的关窗退出 |
@@ -69,6 +70,12 @@
 系统分屏切成竖的一半，那时若 carMode 变 false，用户看到的就是「一进分屏字全变小了」。
 截图回归可用 `BILI_FORCE_CARMODE=1` 在桌面上强制走车机分支。
 
+车机（比亚迪等）常把状态栏画在自己那层并盖在应用窗口上，`WindowInsets` 的 statusBars、挖孔与
+Qt safeArea 全报 0，应用无从得知顶栏被盖住多少。`Platform.statusBarTop` 保留 JNI 读到的原始
+状态栏高度：Android 上成功读到一次 WindowInsets（`Platform.insetsReady`）后，四类顶部值仍全为 0
+时 QML 才补 48dp（`Main.qml` 的 `carNoTopInset`），首页搜索框与「推荐 / 排行」不会再被车机状态栏
+压掉一半；启动瞬间还没读到 inset 的阶段不补，手机/平板读到值后也不会误命中。
+
 ## 构建
 
 ### 桌面（CMake）
@@ -93,6 +100,7 @@ src\scripts\build_android.bat        # Windows 主机
 ```
 
 - 目标 `FuruiBilibili_make_apk`，产物 `bin_android/FuruiBilibili-android-arm64-v8a.apk`（已 `zipalign` + `apksigner` 签名并 `verify` 复检）。
+- **只有这一个 APK，同时适配手机 / 平板 / 车机**：界面形态按当前窗口尺寸实时判定，车机顶部兜底按 WindowInsets 判定，没有 build flavor、渠道包或「车机专用版」。同一个包可以直接覆盖安装到三类设备。
 - 包名 `cn.furui.bilibili`，`minSdk 24` / `targetSdk 34`，只打 arm64-v8a。
 - **需要自备 Android 版 OpenSSL**：Qt 安装包出于许可证考虑不带 `libssl` / `libcrypto`，只有 `libplugins_tls_qopensslbackend` 这个壳。缺了它的 APK 能装能开，但**所有 https 请求都会失败**，日志里是 `Failed to load libssl/libcrypto` + `No functional TLS backend was found`，表现成「首页空着、二维码不出、更新检查说网络不可达」。把 [KDAB/android_openssl](https://github.com/KDAB/android_openssl) 放到 `$ANDROID_SDK_ROOT/android_openssl`，或用 `-DANDROID_OPENSSL_DIR=<目录>` / 同名环境变量指定；CMake 会把 `ssl_3/<abi>/libssl_3.so`、`libcrypto_3.so` 打进 APK（体积 +5 MB）。文件名必须带 `_3` —— Qt 用 `ANDROID_OPENSSL_SUFFIX` 拼库名。
 - **给 `qt-cmake` 传 `-DCMAKE_TOOLCHAIN_FILE=<ndk>` 会让 configure 挂掉**：`qt-cmake.bat` 自己导出了 `CMAKE_TOOLCHAIN_FILE=qt.toolchain.cmake`，覆盖它之后报的是 `The detected version of Ninja () is less than 1.3` 这种完全不相干的错。默认参数即可。

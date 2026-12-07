@@ -120,6 +120,7 @@ Item {
                 Audio.setPlaying(playbackState === MediaPlayer.PlayingState)
             page.syncTray()
             page.syncMediaSession()
+            page.syncKeepScreenOn()
         }
 
         // 自动播放（onPlayResolved / autoPlay）不走 togglePlay()，不会调用
@@ -542,6 +543,15 @@ Item {
                             page.bvid)
     }
 
+    // 前台播放时保持屏幕常亮。这里只上报「视频页可见且在播」；应用切到后台时
+    // C++ 会根据 applicationState 自动撤掉常亮，后台听歌不会白亮屏。
+    function syncKeepScreenOn() {
+        if (typeof Platform !== "undefined")
+            Platform.setKeepScreenOn(page.visible
+                                     && player.playbackState === MediaPlayer.PlayingState)
+    }
+    onVisibleChanged: syncKeepScreenOn()
+
     // 播放中每秒刷进度（Java 侧通知只更新，不重建，代价可控）
     Timer {
         id: mediaSessionTimer
@@ -553,10 +563,19 @@ Item {
     }
 
     Component.onDestruction: {
+        // 页面退出时如果还停在系统全屏（直接关窗口 / 进程收尾前的兜底），
+        // 把窗口拉回普通态并通知外层复位 playerFullscreen，否则窗口会留在
+        // 全屏、自绘标题栏却不显示，既拖不动也关不掉。
+        var win = page.Window.window
+        if (win && win.visibility === Window.FullScreen)
+            win.showNormal()
+        fullscreenToggled(false)
         if (typeof Tray !== "undefined")
             Tray.setNowPlaying("", false)
         if (typeof MediaSession !== "undefined")
             MediaSession.hide()
+        if (typeof Platform !== "undefined")
+            Platform.setKeepScreenOn(false)
     }
 
     function pokeControls() {
@@ -1519,7 +1538,7 @@ Item {
 
                         Text {
                             anchors.centerIn: parent
-                            visible: page.cacheChecks[index]
+                            visible: page.cacheChecks[index] === true
                             text: "✓"
                             color: "white"
                             font.pixelSize: Theme.px(10)
@@ -1721,7 +1740,7 @@ Item {
 
                         Text {
                             anchors.centerIn: parent
-                            visible: page.seasonChecks[index]
+                            visible: page.seasonChecks[index] === true
                             text: "✓"
                             color: "white"
                             font.pixelSize: Theme.px(10)

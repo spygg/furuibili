@@ -16,6 +16,16 @@
 #include <QtCore/qcoreapplication_platform.h>
 #endif
 
+#if defined(Q_OS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -144,6 +154,44 @@ PlatformAdapter::PlatformAdapter(QObject *parent)
 #else
     m_osName = QStringLiteral("unknown");
 #endif
+
+    // 视频播放中切到后台（锁屏 / 通知栏 / 车机回到桌面）时自动撤掉常亮，
+    // 回到前台且仍在播时再恢复。QML 只负责上报「播放器在播」。
+    if (auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        connect(app, &QGuiApplication::applicationStateChanged, this,
+                [this](Qt::ApplicationState) { applyKeepScreenOn(); });
+    }
+}
+
+void PlatformAdapter::setKeepScreenOn(bool on)
+{
+    if (m_keepScreenOn == on)
+        return;
+    m_keepScreenOn = on;
+    applyKeepScreenOn();
+}
+
+void PlatformAdapter::applyKeepScreenOn()
+{
+    const bool active = QGuiApplication::applicationState() == Qt::ApplicationActive;
+    const bool on = m_keepScreenOn && active;
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid())
+        return;
+    QJniObject::callStaticMethod<void>(
+            "cn/furui/bilibili/SystemUi", "setKeepScreenOn",
+            "(Landroid/content/Context;Z)V",
+            context.object<jobject>(), jboolean(on));
+#elif defined(Q_OS_WIN)
+    // 桌面端同样保持显示器与系统不休眠；全屏看视频时鼠标键盘可能长时间无输入。
+    SetThreadExecutionState(ES_CONTINUOUS
+                            | (on ? (ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) : 0));
+#else
+    Q_UNUSED(on);
+#endif
+    qInfo("[platform] 屏幕常亮 %s（播放中=%d 前台=%d）",
+          on ? "开" : "关", int(m_keepScreenOn), int(active));
 }
 
 QString PlatformAdapter::osName() const
@@ -257,6 +305,10 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
                 QNativeInterface::QAndroidApplication::sdkVersion() < 35;
         const AndroidInsets ai = queryAndroidInsets(window->devicePixelRatio());
         if (ai.valid) {
+            // 原始状态栏高度不受下面的差额折抵影响：车机上报 0 时 QML 用它判断
+            // 「系统确实没报顶部栏」，再补兜底留白；能正常上报的机型保持真实值。
+            m_statusBarTop = ai.top();
+            m_insetsReady = true;
             m_insetRetries = 0;
         } else if (m_insetRetries < 6) {
             // 窗口刚创建、insets 还没就绪：稍后重试（照参考实现）
@@ -407,15 +459,17 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
             && qFuzzyCompare(r, m_insetRight) && qFuzzyCompare(b, m_insetBottom)
             && qFuzzyCompare(m_osSafeTop, m_emittedSafeTop)
             && qFuzzyCompare(m_osSafeLeft, m_emittedSafeLeft)
-            && qFuzzyCompare(m_osSafeRight, m_emittedSafeRight);
+            && qFuzzyCompare(m_osSafeRight, m_emittedSafeRight)
+            && qFuzzyCompare(m_statusBarTop, m_emittedStatusBarTop)
+            && m_insetsReady == m_emittedInsetsReady;
     if (!s_firstInsetsLog && unchanged)
         return;
     s_firstInsetsLog = false;
-    qInfo("[安全区] win=%dx%d@%d,%d osSafe(t=%.1f b=%.1f l=%.1f r=%.1f) ime=%d "
-          "surface(%.1f,%.1f) -> inset(l=%.1f t=%.1f r=%.1f b=%.1f)",
+    qInfo("[安全区] win=%dx%d@%d,%d statusBarTop=%.1f osSafe(t=%.1f b=%.1f l=%.1f r=%.1f) "
+          "ime=%d surface(%.1f,%.1f) -> inset(l=%.1f t=%.1f r=%.1f b=%.1f)",
           window ? int(window->width()) : -1, window ? int(window->height()) : -1,
           window ? window->x() : -1, window ? window->y() : -1,
-          m_osSafeTop, m_osSafeBottom, m_osSafeLeft, m_osSafeRight,
+          m_statusBarTop, m_osSafeTop, m_osSafeBottom, m_osSafeLeft, m_osSafeRight,
           int(imeVisible), m_surfaceOffsetTop, m_surfaceOffsetLeft,
           l, t, r, b);
 
@@ -436,6 +490,8 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     m_emittedSafeTop = m_osSafeTop;
     m_emittedSafeLeft = m_osSafeLeft;
     m_emittedSafeRight = m_osSafeRight;
+    m_emittedStatusBarTop = m_statusBarTop;
+    m_emittedInsetsReady = m_insetsReady;
     emit insetsChanged();
 #else
     Q_UNUSED(window);
