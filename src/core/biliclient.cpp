@@ -39,7 +39,12 @@ constexpr const char *kDanmakuPath = "/x/v1/dm/list.so";
 constexpr const char *kFavFolderListPath = "/x/v3/fav/folder/created/list-all";
 constexpr const char *kFavFolderPagedPath = "/x/v3/fav/folder/created/list";
 constexpr const char *kFavResourceListPath = "/x/v3/fav/resource/list";
-constexpr const char *kFollowingPath = "/x/polymer/web-dynamic/v1/feed/all";
+constexpr const char *kFollowingPath = "/x/relation/followings";
+// 关注页第二层：某位 UP 主的最新投稿。该接口不要求 WBI，只要求正常浏览器 UA/Referer。
+constexpr const char *kUserVideosPath = "/x/series/recArchivesByKeywords";
+// 关注列表每页 50 条（接口上限），投稿每页 30 条（接口常用值）
+constexpr int kFollowingPageSize = 50;
+constexpr int kUserVideosPageSize = 30;
 constexpr const char *kMsgReplyPath = "/x/msgfeed/reply";
 constexpr const char *kMsgAtPath = "/x/msgfeed/at";
 constexpr const char *kMsgLikePath = "/x/msgfeed/like";
@@ -311,6 +316,8 @@ BiliClient::BiliClient(MediaProxy *proxy, QObject *parent)
     m_searchResults.setMaxItems(300);
     m_popular.setMaxItems(200);
     m_favoriteVideos.setMaxItems(300);
+    m_following.setMaxItems(2000);
+    m_userVideos.setMaxItems(300);
     m_messages.setMaxItems(300);
     m_comments.setMaxItems(300);
 
@@ -1231,29 +1238,95 @@ void BiliClient::setFollowingError(const QString &message)
     emit followingErrorChanged();
 }
 
+void BiliClient::setFollowingHasMore(bool on)
+{
+    if (m_followingHasMore == on)
+        return;
+    m_followingHasMore = on;
+    emit followingHasMoreChanged();
+}
+
+void BiliClient::setFollowingTotal(int total)
+{
+    total = qMax(0, total);
+    if (m_followingTotal == total)
+        return;
+    m_followingTotal = total;
+    emit followingTotalChanged();
+}
+
+void BiliClient::setUserVideosLoading(bool on)
+{
+    if (m_userVideosLoading == on)
+        return;
+    m_userVideosLoading = on;
+    emit userVideosLoadingChanged();
+}
+
+void BiliClient::setUserVideosError(const QString &message)
+{
+    if (m_userVideosError == message)
+        return;
+    m_userVideosError = message;
+    emit userVideosErrorChanged();
+}
+
+void BiliClient::setUserVideosHasMore(bool on)
+{
+    if (m_userVideosHasMore == on)
+        return;
+    m_userVideosHasMore = on;
+    emit userVideosHasMoreChanged();
+}
+
 void BiliClient::loadFollowing()
 {
+    requestFollowingPage(1, false);
+}
+
+void BiliClient::loadMoreFollowing()
+{
+    if (m_followingLoading || !m_followingHasMore)
+        return;
+    requestFollowingPage(m_followingPage + 1, true);
+}
+
+// 关注列表：x/relation/followings（Cookie + Referer 鉴权，不需要 WBI）。
+// 官方「关注」页第一层展示的也是 UP 主列表，点进去才是 TA 的投稿；
+// 旧实现直接铺动态 feed 里的视频，和页面标题对不上。
+void BiliClient::requestFollowingPage(int page, bool append)
+{
     const QString session = cookieValue(QStringLiteral("SESSDATA"));
-    if (session.isEmpty()) {
+    const QString selfMid = cookieValue(QStringLiteral("DedeUserID"));
+    if (session.isEmpty() || selfMid.isEmpty()) {
         m_following.clear();
-        setFollowingError(QStringLiteral("请先登录，再查看关注动态"));
+        m_followingPage = 0;
+        setFollowingHasMore(false);
+        setFollowingTotal(0);
+        setFollowingError(QStringLiteral("请先登录，再查看关注列表"));
         return;
     }
 
+    const int seq = ++m_followingSeq;
     setFollowingError(QString());
     setFollowingLoading(true);
-    ensureWbi([this] {
+
+    // 关系接口偶发 -352，先把 buvid 补齐再请求，成功率和首页推荐保持一致。
+    ensureBuvid([this, selfMid, page, append, seq] {
         QUrlQuery params;
-        params.addQueryItem(QStringLiteral("timezone_offset"), QStringLiteral("-480"));
-        params.addQueryItem(QStringLiteral("type"), QStringLiteral("video"));
-        // feed/all 的 page 是无效参数，翻页要用 offset，这里只取第一页。
+        params.addQueryItem(QStringLiteral("vmid"), selfMid);
+        params.addQueryItem(QStringLiteral("pn"), QString::number(page));
+        params.addQueryItem(QStringLiteral("ps"), QString::number(kFollowingPageSize));
         const QString url = QStringLiteral("%1%2?%3")
                                 .arg(kApiHome, kFollowingPath,
-                                     WbiSigner::sign(params, m_mixinKey));
+                                     params.toString(QUrl::FullyEncoded));
 
         getJson(
             url,
-            [this](const QJsonObject &doc) {
+            [this, page, append, seq](const QJsonObject &doc) {
+                if (seq != m_followingSeq)
+                    return;
+
                 const int code = doc.value(QStringLiteral("code")).toInt(-1);
                 if (code == -101) {
                     setFollowingLoading(false);
@@ -1262,68 +1335,176 @@ void BiliClient::loadFollowing()
                 }
                 if (code != 0) {
                     setFollowingLoading(false);
-                    setFollowingError(QStringLiteral("关注动态加载失败：%1")
+                    setFollowingError(QStringLiteral("关注列表加载失败：%1")
                                           .arg(doc.value(QStringLiteral("message"))
                                                    .toString(QStringLiteral("接口返回异常"))));
                     return;
                 }
 
-                const QJsonArray items = doc.value(QStringLiteral("data"))
-                                             .toObject()
-                                             .value(QStringLiteral("items"))
-                                             .toArray();
-                QVariantList videos;
-                videos.reserve(items.size());
-                QSet<QString> seen;
-                for (const QJsonValue &value : items) {
-                    QJsonObject item = value.toObject();
-                    QJsonObject modules = item.value(QStringLiteral("modules")).toObject();
-
-                    // 转发动态的视频在原动态 orig 里，直接读外层会拿到空 major。
-                    if (item.value(QStringLiteral("type")).toString()
-                        == QLatin1String("DYNAMIC_TYPE_FORWARD")) {
-                        const QJsonObject orig = item.value(QStringLiteral("orig")).toObject();
-                        if (!orig.isEmpty()) {
-                            item = orig;
-                            modules = orig.value(QStringLiteral("modules")).toObject();
-                        }
-                    }
-
-                    const QJsonObject major = modules.value(QStringLiteral("module_dynamic"))
-                                                   .toObject()
-                                                   .value(QStringLiteral("major")).toObject();
-                    const QJsonObject archive = major.value(QStringLiteral("archive")).toObject();
-                    const QString bvid = archive.value(QStringLiteral("bvid")).toString();
-                    if (bvid.isEmpty() || seen.contains(bvid))
+                const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+                const QJsonArray list = data.value(QStringLiteral("list")).toArray();
+                QVariantList users;
+                users.reserve(list.size());
+                for (const QJsonValue &value : list) {
+                    const QJsonObject obj = value.toObject();
+                    const qint64 mid = obj.value(QStringLiteral("mid")).toVariant().toLongLong();
+                    if (mid <= 0)
                         continue;
-                    seen.insert(bvid);
+                    QVariantMap user;
+                    user.insert(QStringLiteral("mid"), mid);
+                    user.insert(QStringLiteral("name"),
+                                obj.value(QStringLiteral("uname")).toString());
+                    user.insert(QStringLiteral("face"),
+                                normalizeUrl(obj.value(QStringLiteral("face")).toString()));
+                    user.insert(QStringLiteral("sign"),
+                                obj.value(QStringLiteral("sign")).toString());
+                    users.append(user);
+                }
 
-                    // 动态字段与推荐流不同：UP 主在 module_author，时长是 duration_text，
-                    // 封面叫 cover，播放/弹幕是已格式化字符串（stat.play / stat.danmaku）。
-                    const QJsonObject author = modules.value(QStringLiteral("module_author")).toObject();
-                    const QJsonObject stat = archive.value(QStringLiteral("stat")).toObject();
+                if (append)
+                    m_following.appendItems(users);
+                else
+                    m_following.setItems(users);
+
+                m_followingPage = page;
+                const int total = data.value(QStringLiteral("total")).toInt(m_following.count());
+                setFollowingTotal(total);
+                if (total > 0)
+                    setFollowingHasMore(m_following.count() < total);
+                else
+                    // total 缺失时按「本页是否装满」判断，至少不会把最后一页当成还有下一页
+                    setFollowingHasMore(users.size() >= kFollowingPageSize);
+                setFollowingLoading(false);
+                setFollowingError(QString());
+                qInfo("[follow] 关注列表第 %d 页就绪：%d 位（已加载 %d）",
+                      page, int(users.size()), m_following.count());
+            },
+            [this, seq](const QString &message) {
+                if (seq != m_followingSeq)
+                    return;
+                setFollowingLoading(false);
+                setFollowingError(QStringLiteral("关注列表加载失败：%1").arg(message));
+            });
+    });
+}
+
+void BiliClient::loadUserVideos(qint64 mid, const QString &name)
+{
+    if (mid <= 0)
+        return;
+    const bool changed = (mid != m_userVideosMid);
+    m_userVideosMid = mid;
+    m_userVideosName = name;
+    if (changed) {
+        m_userVideos.clear();
+        m_userVideosPage = 0;
+        setUserVideosHasMore(false);
+        setUserVideosError(QString());
+    }
+    requestUserVideos(1, false);
+}
+
+void BiliClient::loadMoreUserVideos()
+{
+    if (m_userVideosMid <= 0 || m_userVideosLoading || !m_userVideosHasMore)
+        return;
+    requestUserVideos(m_userVideosPage + 1, true);
+}
+
+// 某位 UP 主的最新投稿：x/series/recArchivesByKeywords 是公开接口，
+// 不需要 WBI（x/space/wbi/arc/search 会被 -352 风控），返回结构与合集接口一致。
+void BiliClient::requestUserVideos(int page, bool append)
+{
+    if (m_userVideosMid <= 0)
+        return;
+
+    const int seq = ++m_userVideosSeq;
+    setUserVideosError(QString());
+    setUserVideosLoading(true);
+
+    ensureBuvid([this, page, append, seq] {
+        const qint64 mid = m_userVideosMid;
+        const QString name = m_userVideosName;
+        QUrlQuery params;
+        params.addQueryItem(QStringLiteral("mid"), QString::number(mid));
+        params.addQueryItem(QStringLiteral("keywords"), QString());
+        params.addQueryItem(QStringLiteral("ps"), QString::number(kUserVideosPageSize));
+        params.addQueryItem(QStringLiteral("pn"), QString::number(page));
+        params.addQueryItem(QStringLiteral("orderby"), QStringLiteral("pubdate"));
+        const QString url = QStringLiteral("%1%2?%3")
+                                .arg(kApiHome, kUserVideosPath,
+                                     params.toString(QUrl::FullyEncoded));
+
+        getJson(
+            url,
+            [this, mid, name, page, append, seq](const QJsonObject &doc) {
+                if (seq != m_userVideosSeq || mid != m_userVideosMid)
+                    return;
+
+                const int code = doc.value(QStringLiteral("code")).toInt(-1);
+                if (code != 0) {
+                    setUserVideosLoading(false);
+                    setUserVideosError(QStringLiteral("投稿加载失败：%1")
+                                           .arg(doc.value(QStringLiteral("message"))
+                                                    .toString(QStringLiteral("接口返回异常"))));
+                    return;
+                }
+
+                const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
+                const QJsonArray archives = data.value(QStringLiteral("archives")).toArray();
+                QVariantList videos;
+                videos.reserve(archives.size());
+                for (const QJsonValue &value : archives) {
+                    const QJsonObject obj = value.toObject();
+                    const QString bvid = obj.value(QStringLiteral("bvid")).toString();
+                    if (bvid.isEmpty())
+                        continue;
+                    const QJsonObject stat = obj.value(QStringLiteral("stat")).toObject();
+                    const qint64 duration = obj.value(QStringLiteral("duration"))
+                                                .toVariant().toLongLong();
                     QVariantMap card;
                     card.insert(QStringLiteral("bvid"), bvid);
                     card.insert(QStringLiteral("cid"), qint64(0));
-                    card.insert(QStringLiteral("title"), archive.value(QStringLiteral("title")).toString());
-                    card.insert(QStringLiteral("cover"), normalizeUrl(archive.value(QStringLiteral("cover")).toString()));
-                    card.insert(QStringLiteral("up"), author.value(QStringLiteral("name")).toString());
-                    card.insert(QStringLiteral("upMid"), qint64(author.value(QStringLiteral("mid")).toDouble()));
-                    const QString play = stat.value(QStringLiteral("play")).toString();
-                    const QString danmaku = stat.value(QStringLiteral("danmaku")).toString();
-                    card.insert(QStringLiteral("play"), play.isEmpty() ? QStringLiteral("0") : play);
-                    card.insert(QStringLiteral("danmaku"), danmaku.isEmpty() ? QStringLiteral("0") : danmaku);
-                    const QString dur = archive.value(QStringLiteral("duration_text")).toString();
-                    card.insert(QStringLiteral("duration"), dur.isEmpty() ? QStringLiteral("00:00") : dur);
+                    card.insert(QStringLiteral("title"),
+                                obj.value(QStringLiteral("title")).toString());
+                    card.insert(QStringLiteral("cover"),
+                                normalizeUrl(obj.value(QStringLiteral("pic")).toString()));
+                    card.insert(QStringLiteral("up"), name);
+                    card.insert(QStringLiteral("upMid"), mid);
+                    card.insert(QStringLiteral("play"),
+                                formatCount(stat.value(QStringLiteral("view"))
+                                                .toVariant().toLongLong()));
+                    card.insert(QStringLiteral("danmaku"), QStringLiteral("0"));
+                    card.insert(QStringLiteral("duration"), formatDuration(duration));
+                    card.insert(QStringLiteral("durationSec"), duration);
                     videos.append(card);
                 }
-                m_following.setItems(videos);
-                setFollowingLoading(false);
-                qInfo("[fav] 关注动态就绪：%d 条", int(videos.size()));
+
+                if (append)
+                    m_userVideos.appendItems(videos);
+                else
+                    m_userVideos.setItems(videos);
+
+                m_userVideosPage = page;
+                const int total = data.value(QStringLiteral("page"))
+                                      .toObject()
+                                      .value(QStringLiteral("total"))
+                                      .toInt(m_userVideos.count());
+                if (total > 0)
+                    setUserVideosHasMore(m_userVideos.count() < total);
+                else
+                    setUserVideosHasMore(videos.size() >= kUserVideosPageSize);
+                setUserVideosLoading(false);
+                setUserVideosError(QString());
+                qInfo("[follow] UP %s 的投稿第 %d 页就绪：%d 条（已加载 %d）",
+                      qUtf8Printable(QString::number(mid)), page, int(videos.size()),
+                      m_userVideos.count());
             },
-            [this](const QString &message) {
-                setFollowingLoading(false);
-                setFollowingError(QStringLiteral("关注动态加载失败：%1").arg(message));
+            [this, seq](const QString &message) {
+                if (seq != m_userVideosSeq)
+                    return;
+                setUserVideosLoading(false);
+                setUserVideosError(QStringLiteral("投稿加载失败：%1").arg(message));
             });
     });
 }

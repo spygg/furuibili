@@ -20,7 +20,7 @@
 |---|---|
 | 首页推荐流 | `wbi/index/top/feed/rcmd`，带 WBI 签名（`mixinKey` 重排 + `w_rid`）；首屏轮播复用推荐前 6 条；`fresh_idx` 翻页 + bvid 去重，下滑无限加载 |
 | 排行榜 | 与推荐流合并在首页，用顶部「推荐 / 排行」切换；全站走 `web-interface/popular`，分区走 `ranking/region?rid=X&day=3`（`ranking/v2` 对游客返回 `-352`，已避开） |
-| 我的关注 | `polymer/web-dynamic/v1/feed/all`（`type=video`）：取已关注 UP 主的最新投稿，字段按 `module_author` / `duration_text` / `stat.play` 解析，支持转发动态取 `orig` |
+| 我的关注 | 两层结构：`relation/followings` 取已关注 UP 主列表（头像 / 昵称 / 签名，支持分页）；点进某位 UP 主后用 `series/recArchivesByKeywords`（`orderby=pubdate`）取 TA 的最新投稿。`space/wbi/arc/search` 对游客常回 `-352`，故避开 |
 | 消息中心 | `msgfeed/reply` `msgfeed/at` `msgfeed/like` + `msgfeed/unread`：回复我的 / @我的 / 收到的赞三分类，卡片点开按 `uri` 里的 BV 进视频页；未读在底部导航点红点。国际版 APK 走 IM 长连接（`bplus/im`），与网页接口不通用，这里用 web 接口 |
 | 云端收藏夹 | `fav/folder/created/list`（`list-all` 无签名时返回 `data:null`，故回退分页接口）+ `fav/resource/list`：登录后自动同步，`id`（qint64）才是 `media_id`，卡片字段是 `cover` / `cnt_info.play`。「我的」页只放一个入口，点进去是独立收藏页：**收藏夹**（竖列表，点一行进该夹的视频）/ **视频**（`type=1` 跨全部收藏夹，按收藏时间倒序）两个视图 |
 | 搜索 | `search/type`（视频），支持翻页与「加载更多」，搜索历史本地持久化 |
@@ -197,7 +197,9 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 | `/logs?lines=&download=1` | 最近日志（纯文本，`download=1` 存成文件） |
 | `/history` `/favorites` `/downloads` | 本地历史、收藏、下载任务 |
 | `/recommend` `/ranking` `/search-results` `/related` `/comments` | 当前列表快照（`?limit=`） |
-| `/following` `/favorite-folders` `/favorite-videos` `/messages` | 关注动态、云端收藏夹、消息列表快照 |
+| `/following` `/favorite-folders` `/favorite-videos` `/messages` | 已关注 UP 主列表、云端收藏夹、消息列表快照 |
+| `/load-following` `/load-more-following` | 加载关注列表 / 下一页 |
+| `/load-more-user-videos` | 加载当前 UP 主投稿的下一页（配合 `/following` 两级页面） |
 | `/load-messages?kind=reply\|at\|like` | 切换并拉取消息分类 |
 | `/refresh` | 刷新首页推荐 |
 | `/search?keyword=` | 触发搜索（结果用 `/search-results` 读） |

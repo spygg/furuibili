@@ -32,7 +32,9 @@ class BiliClient : public QObject
     Q_PROPERTY(VariantListModel *favoriteVideos READ favoriteVideos CONSTANT)
     // 「全部收藏夹」时间线（fav/resource/list 的 type=1）：收藏页的「视频」视图用
     Q_PROPERTY(VariantListModel *allFavorites READ allFavorites CONSTANT)
+    // 关注页两层：following 是已关注 UP 主列表，userVideos 是点进去后 TA 的最新投稿
     Q_PROPERTY(VariantListModel *following READ following CONSTANT)
+    Q_PROPERTY(VariantListModel *userVideos READ userVideos CONSTANT)
     Q_PROPERTY(VariantListModel *messages READ messages CONSTANT)
     Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageKindChanged)
     Q_PROPERTY(bool messageLoading READ messageLoading NOTIFY messageLoadingChanged)
@@ -59,6 +61,11 @@ class BiliClient : public QObject
     Q_PROPERTY(bool allFavoritesHasMore READ allFavoritesHasMore NOTIFY allFavoritesHasMoreChanged)
     Q_PROPERTY(bool followingLoading READ followingLoading NOTIFY followingLoadingChanged)
     Q_PROPERTY(QString followingError READ followingError NOTIFY followingErrorChanged)
+    Q_PROPERTY(bool followingHasMore READ followingHasMore NOTIFY followingHasMoreChanged)
+    Q_PROPERTY(int followingTotal READ followingTotal NOTIFY followingTotalChanged)
+    Q_PROPERTY(bool userVideosLoading READ userVideosLoading NOTIFY userVideosLoadingChanged)
+    Q_PROPERTY(QString userVideosError READ userVideosError NOTIFY userVideosErrorChanged)
+    Q_PROPERTY(bool userVideosHasMore READ userVideosHasMore NOTIFY userVideosHasMoreChanged)
     Q_PROPERTY(bool homeHasMore READ homeHasMore NOTIFY homeHasMoreChanged)
 
     // 视频互动态：点赞 / 投币 / 已关注 UP 主（当前打开的那个视频）
@@ -84,6 +91,7 @@ public:
     VariantListModel *favoriteVideos() { return &m_favoriteVideos; }
     VariantListModel *allFavorites() { return &m_allFavorites; }
     VariantListModel *following() { return &m_following; }
+    VariantListModel *userVideos() { return &m_userVideos; }
     VariantListModel *messages() { return &m_messages; }
 
     QString messageKind() const { return m_messageKind; }
@@ -111,6 +119,11 @@ public:
     bool allFavoritesHasMore() const { return m_allFavoritesHasMore; }
     bool followingLoading() const { return m_followingLoading; }
     QString followingError() const { return m_followingError; }
+    bool followingHasMore() const { return m_followingHasMore; }
+    int followingTotal() const { return m_followingTotal; }
+    bool userVideosLoading() const { return m_userVideosLoading; }
+    QString userVideosError() const { return m_userVideosError; }
+    bool userVideosHasMore() const { return m_userVideosHasMore; }
     bool homeHasMore() const { return m_homeHasMore; }
 
     bool videoLiked() const { return m_videoLiked; }
@@ -139,7 +152,11 @@ public:
 
     Q_INVOKABLE void refreshHome();
     Q_INVOKABLE void loadMoreHome();
+    // 关注页：loadFollowing() 拉关注列表；loadUserVideos() 拉某位 UP 主的最新投稿。
     Q_INVOKABLE void loadFollowing();
+    Q_INVOKABLE void loadMoreFollowing();
+    Q_INVOKABLE void loadUserVideos(qint64 mid, const QString &name = QString());
+    Q_INVOKABLE void loadMoreUserVideos();
 
     // 消息中心：reply（回复我的）/ at（@我的）/ like（收到的赞）
     Q_INVOKABLE void loadMessages(const QString &kind = QStringLiteral("reply"));
@@ -203,6 +220,11 @@ signals:
     void allFavoritesHasMoreChanged();
     void followingLoadingChanged();
     void followingErrorChanged();
+    void followingHasMoreChanged();
+    void followingTotalChanged();
+    void userVideosLoadingChanged();
+    void userVideosErrorChanged();
+    void userVideosHasMoreChanged();
     void messageKindChanged();
     void messageLoadingChanged();
     void messageHasMoreChanged();
@@ -256,6 +278,13 @@ private:
     void setAllFavoritesError(const QString &message);
     void setFollowingLoading(bool on);
     void setFollowingError(const QString &message);
+    void setFollowingHasMore(bool on);
+    void setFollowingTotal(int total);
+    void requestFollowingPage(int page, bool append);
+    void requestUserVideos(int page, bool append);
+    void setUserVideosLoading(bool on);
+    void setUserVideosError(const QString &message);
+    void setUserVideosHasMore(bool on);
 
     void requestMessages(const QString &kind, qint64 cursorId, qint64 cursorTime);
     void setMessageLoading(bool on);
@@ -279,6 +308,7 @@ private:
     VariantListModel m_favoriteVideos;
     VariantListModel m_allFavorites;
     VariantListModel m_following;
+    VariantListModel m_userVideos;
     VariantListModel m_messages;
 
     QVariantList m_banners;
@@ -315,6 +345,18 @@ private:
 
     bool m_followingLoading = false;
     QString m_followingError;
+    int m_followingPage = 0;
+    bool m_followingHasMore = false;
+    int m_followingTotal = 0;
+    int m_followingSeq = 0;
+
+    bool m_userVideosLoading = false;
+    QString m_userVideosError;
+    bool m_userVideosHasMore = false;
+    int m_userVideosPage = 0;
+    int m_userVideosSeq = 0;
+    qint64 m_userVideosMid = 0;
+    QString m_userVideosName;
 
     QString m_messageKind = QStringLiteral("reply");
     bool m_messageLoading = false;

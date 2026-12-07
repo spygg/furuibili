@@ -271,8 +271,31 @@ ApplicationWindow {
         Theme.toggleDark()
     }
 
+    // 统一的返回键处理：先关覆盖层，再退出关注页第二层，最后回到首页。
+    // 返回 false 表示已经在首页顶层，交给系统（Android 上就是退出应用）。
+    function handleBackNavigation() {
+        if (overlay.depth > 1) {
+            overlay.pop()
+            return true
+        }
+        if (window.currentTab === 1 && followingPage.handleBackKey())
+            return true
+        if (window.currentTab !== 0) {
+            window.currentTab = 0
+            return true
+        }
+        return false
+    }
+
     ColumnLayout {
         anchors.fill: parent
+        // Keys 事件会从当前焦点项沿父链冒泡到这里。Android 的返回键落在
+        // GridView 之类的子项上时，只有祖先项能稳定收到，所以处理逻辑不能只放在
+        // 与页面平级的 keyRoot 里（那样按返回会直接把 Activity 结束掉）。
+        Keys.onReleased: (event) => {
+            if (event.key === Qt.Key_Back && window.handleBackNavigation())
+                event.accepted = true
+        }
         // 差额安全区（照 free_music_hunyuan 的外壳）：osSafe* 是 Qt 已让出的量
         // （走上面的 padding），inset* 是补齐缺口的部分（差额），两者相加 = 完整
         // 系统栏。横屏挖孔在左右、手势条在底，都由这里让开。
@@ -520,13 +543,8 @@ ApplicationWindow {
         z: -1
 
         Keys.onReleased: (event) => {
-            if (event.key === Qt.Key_Back) {
-                if (overlay.depth > 1)
-                    overlay.pop()
-                else if (window.currentTab !== 0)
-                    window.currentTab = 0
+            if (event.key === Qt.Key_Back && window.handleBackNavigation())
                 event.accepted = true
-            }
         }
     }
 

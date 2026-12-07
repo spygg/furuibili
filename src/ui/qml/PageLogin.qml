@@ -427,7 +427,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: qsTr("登录后可看关注动态与收藏夹、解锁更高清晰度（未登录最高 720P）。")
+                            text: qsTr("登录后可看关注列表与收藏夹、解锁更高清晰度（未登录最高 720P）。")
                             color: Theme.faint
                             font.pixelSize: Theme.px(11)
                             wrapMode: Text.Wrap

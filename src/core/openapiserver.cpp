@@ -109,6 +109,7 @@ bool isControlPath(const QString &path)
         QStringLiteral("/select-tab"), QStringLiteral("/download"),
         QStringLiteral("/search"),    QStringLiteral("/load-more"),
         QStringLiteral("/sync-favorites"), QStringLiteral("/load-following"),
+        QStringLiteral("/load-more-following"), QStringLiteral("/load-more-user-videos"),
         QStringLiteral("/load-messages"), QStringLiteral("/theme"),
         QStringLiteral("/check-update"), QStringLiteral("/download-update")
     };
@@ -538,8 +539,9 @@ a{color:#00aeec}
 <li><code>/recommend</code> / <code>/ranking</code> / <code>/search-results</code> / <code>/related</code> / <code>/comments</code> 当前列表（?limit=）</li>
 <li><code>/downloads</code> 下载任务</li>
 <li><code>/refresh</code> 刷新首页推荐；<code>/load-more</code> 加载下一页推荐</li>
-<li><code>/following</code> / <code>/favorite-folders</code> / <code>/favorite-videos</code> 关注动态与云端收藏夹</li>
-<li><code>/load-following</code> / <code>/sync-favorites</code> 触发同步关注与收藏夹</li>
+<li><code>/following</code> / <code>/favorite-folders</code> / <code>/favorite-videos</code> 已关注 UP 主列表与云端收藏夹</li>
+<li><code>/load-following</code> / <code>/load-more-following</code> 加载关注列表 / 下一页；<code>/load-more-user-videos</code> 加载当前 UP 主投稿的下一页</li>
+<li><code>/sync-favorites</code> 触发同步云端收藏夹</li>
 <li><code>/messages?limit=</code> 当前消息列表；<code>/load-messages?kind=reply|at|like</code> 切换分类</li>
 <li><code>/search?keyword=</code> 触发搜索</li>
 <li><code>/open-video?bvid=BV...</code> 打开视频页</li>
@@ -682,6 +684,14 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         if (m_client)
             m_client->loadFollowing();
         result = QStringLiteral("loading following");
+    } else if (path == QLatin1String("/load-more-following")) {
+        if (m_client)
+            m_client->loadMoreFollowing();
+        result = QStringLiteral("loading more following");
+    } else if (path == QLatin1String("/load-more-user-videos")) {
+        if (m_client)
+            m_client->loadMoreUserVideos();
+        result = QStringLiteral("loading more user videos");
     } else if (path == QLatin1String("/load-messages")) {
         QString kind = query.queryItemValue(QStringLiteral("kind")).trimmed();
         if (kind != QLatin1String("at") && kind != QLatin1String("like"))
