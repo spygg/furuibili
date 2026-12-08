@@ -22,7 +22,7 @@ Item {
     readonly property int cellMinWidth: width >= Theme.px(1000) ? Theme.px(262)
                                              : (width >= 640 ? Theme.px(204) : Theme.px(158))
     readonly property int sideMargin: wide ? 28 : Theme.margin
-    readonly property int switchHeight: Theme.px(46)
+    readonly property int switchHeight: Theme.px(38)
 
     function ensureLoaded() {
         if (!initialized) {
@@ -111,9 +111,7 @@ Item {
                     id: column
                     x: page.sideMargin
                     width: parent.width - x * 2
-                    spacing: Theme.px(12)
-
-                    Item { width: 1; height: Theme.px(6) }
+                    spacing: Theme.px(8)
 
                     CompBanner {
                         width: parent.width
@@ -134,7 +132,7 @@ Item {
                     // 分区快捷入口：点了直接切到排行并定位分区
                     Flickable {
                         width: parent.width
-                        height: Theme.px(40)
+                        height: Theme.px(34)
                         contentWidth: chips.width
                         flickableDirection: Flickable.HorizontalFlick
                         clip: true
@@ -184,7 +182,7 @@ Item {
                     // 热门推荐标题
                     Item {
                         width: parent.width
-                        height: Theme.px(28)
+                        height: Theme.px(24)
 
                         Text {
                             anchors.left: parent.left

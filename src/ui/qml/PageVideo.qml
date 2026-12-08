@@ -633,8 +633,13 @@ Item {
     // ---------------- 播放区 ----------------
     Item {
         id: playerShell
+        // 页面挂在 overlay 层（锚窗口、不吃 Main 外壳的 insetTop），竖屏非全屏时
+        // 整体下移状态栏高度：系统会用 statusBarColor 画一条不透明的状态栏色条，
+        // 视频若从 y=0 起顶上 ~40dp 就被盖住（挖孔机实测：714px 高的播放器只露出
+        // 573px，返回按钮整个埋进条里）。官方竖屏详情页同样是视频从状态栏下方开始。
         x: 0
-        y: page.wide ? Math.round((page.height - page.playerHeight) / 2) : 0
+        y: page.wide ? Math.round((page.height - page.playerHeight) / 2)
+                     : (page.fullscreen ? 0 : Platform.statusBarTop)
         width: page.playerWidth
         height: page.playerHeight
 
@@ -681,7 +686,8 @@ Item {
             id: danmakuToggle
             anchors.top: parent.top
             anchors.right: parent.right
-            // 全屏时让开挖孔（横屏挖孔可能在右上角），非全屏时窗口已让出状态栏
+            // 全屏时让开挖孔（横屏挖孔可能在右上角）；非全屏时播放器壳整体
+            // 已下移状态栏高度（见 playerShell），这里不用再补
             anchors.topMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutTop : 0)
             anchors.rightMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutRight : 0)
             width: Theme.px(34)
@@ -740,7 +746,8 @@ Item {
             controlsVisible: page.controlsVisible
             showQuality: true
             // 全屏是沉浸式（系统栏被隐藏），此时只剩挖孔还在挡视线：
-            // 顶部让开灵动岛、左右让开横屏挖孔、底部让开手势条
+            // 顶部让开灵动岛、左右让开横屏挖孔、底部让开手势条。
+            // 非全屏时播放器壳整体已下移状态栏高度（见 playerShell），不用再补。
             safeTop: page.fullscreen ? Platform.cutoutTop : 0
             safeBottom: page.fullscreen ? Platform.cutoutBottom : 0
             safeLeft: page.fullscreen ? Platform.cutoutLeft : 0
@@ -773,7 +780,10 @@ Item {
         height: Theme.px(40)
         anchors.left: parent.left
         anchors.top: parent.top
-        anchors.margins: Theme.px(12)
+        // 非全屏时页面顶上还有系统状态栏色条（overlay 不吃外壳 insetTop），
+        // 不补就会整颗埋进条里（挖孔机实测只露出底部一丝弧线）
+        anchors.topMargin: Theme.px(12) + (page.fullscreen ? 0 : Platform.statusBarTop)
+        anchors.leftMargin: Theme.px(12)
 
         Rectangle {
             anchors.fill: parent
@@ -802,9 +812,13 @@ Item {
     Flickable {
         id: contentFlick
         x: page.wide ? page.playerWidth : 0
-        y: page.wide ? 0 : page.playerHeight
+        // 非宽屏非全屏：播放器壳下移了状态栏高度，信息区跟着从壳底开始
+        y: page.wide ? 0
+                     : page.playerHeight + (page.fullscreen ? 0 : Platform.statusBarTop)
         width: page.wide ? page.width - page.playerWidth : page.width
-        height: page.wide ? page.height : page.height - page.playerHeight
+        height: page.wide ? page.height
+                          : page.height - page.playerHeight
+                            - (page.fullscreen ? 0 : Platform.statusBarTop)
         visible: !page.fullscreen
         contentWidth: width
         contentHeight: contentColumn.height + Theme.px(30)
