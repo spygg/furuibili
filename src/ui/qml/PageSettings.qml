@@ -518,7 +518,7 @@ Item {
                             }
                             Text {
                                 width: parent.width
-                                text: qsTr("关闭时只在内存里保留最近 500 行（设置页 / 开放 API 可查看）")
+                                text: qsTr("关闭时只在内存里保留最近 500 行；开启后写入 furui.log，单文件上限 100 MB（超限只保留最近一段，不生成副本）")
                                 color: Theme.faint
                                 font.pixelSize: Theme.px(10)
                                 wrapMode: Text.Wrap
@@ -540,6 +540,22 @@ Item {
                         color: Theme.sub
                         font.pixelSize: Theme.px(10)
                         wrapMode: Text.WrapAnywhere
+                    }
+
+                    // 导出：车机 / 手机现场没有 adb，局域网浏览器点一下就存成 furui.log
+                    Text {
+                        width: parent.width
+                        visible: Settings.logToFile && Api.running
+                        text: qsTr("局域网导出（点按复制）：%1/logs?download=1").arg(Api.address)
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.WrapAnywhere
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Settings.copyText(Api.address + "/logs?download=1")
+                        }
                     }
 
                     Row {

@@ -32,7 +32,7 @@
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |
 | 账号密码登录 | 与官网同一套流程：`passport-login/web/key` 取 RSA 公钥 → 本机 `PKCS#1 v1.5` 加密「密码 + hash」→ `passport-login/web/login`。RSA 是自带的 base-2^16 大整数实现（`core/rsa.h`），不依赖 OpenSSL；密码不落盘。服务端返回 `-105`（要求人机校验）时自动切到内置网页登录 |
 | 内置网页登录 | 密码登录遇 `-105`（gaia/geetest 行为式验证，无公开本地实现）时的出路：内嵌 QtWebView 加载 `passport.bilibili.com/login` 官网页，用户在真实页面里完成登录（含验证码）；登录态 SESSDATA 是 HttpOnly，从平台原生 CookieManager 读回（Android 走 JNI，Windows 走自编译 WebView2 后端的 Cookie 桥），写入应用 Cookie 罐后自动刷新。Cookie 读取是「异步取数 + 缓存」，轮询路径零阻塞（同步等待会在页面加载繁忙时与 WebView2 线程竞争，UCRT abort → 进程无提示终止，实测踩过） |
-| 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui-YYYYMMDD.log`（8 MB 轮转）；Android 同步输出到 logcat |
+| 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui.log`（单文件循环写，上限 100 MB）；开放 API 可一键下载该文件；Android 同步输出到 logcat |
 | 开放 API | 本机 HTTP/JSON 服务（默认 `127.0.0.1:23330`）：`/status` `/logs` `/history` `/favorites` `/downloads` `/recommend` 等读接口，`/refresh` `/search` `/open-video` `/download` 等控制接口，自带网页控制台；局域网模式强制令牌鉴权 |
 | 风控兜底 | 请求前先播撒 `buvid3/buvid4`（`finger/spi`），推荐流失败先重取 buvid 重试一次，仍失败自动退到「热门」——新装设备不会再出现「首页空着一直转圈」 |
 | 在线升级 | 设置页检查更新：先问 GitHub API 拿最新 tag，再按 tag 并行拉多镜像的 `version.json` 取最大版本；点分版本比较，不会把旧缓存误报成新版本。下载前 Range 探测各线路选最快的，失败顺着队列回退；Android 经 `FileProvider` 拉起系统安装器，桌面打开下载目录 |
@@ -182,7 +182,8 @@ src\scripts\build_android.bat        # Windows 主机
 ### 日志
 
 - 默认只在内存里留最近 500 行，设置页「日志」卡片可以**复制最近日志 / 清空**。
-- 打开「写入日志文件」后落到 `QStandardPaths::AppDataLocation/logs/furui-YYYYMMDD.log`（桌面：`%APPDATA%\Furui\FuruiBilibili\logs`；Android：应用私有目录），超过 8 MB 轮转一代。
+- 打开「写入日志文件」后落到 `QStandardPaths::AppDataLocation/logs/furui.log`（桌面：`%APPDATA%\Furui\FuruiBilibili\logs`；Android：应用私有目录）。**只有一个文件**，不按天分、不生成 `.1` 副本：单文件上限 100 MB，超限时只保留最近 20 MB 再续写，长期开启也只占 100 MB。升级后首次开启会把最近的一份旧 `furui-YYYYMMDD.log` 改名接续过来。
+- **局域网导出**（车机 / 手机现场没有 adb 时最省事）：浏览器打开 `http://<设备IP>:23330/logs?download=1` 直接下载 `furui.log`；`?full=1` 取整份，`?bytes=<n>` 指定字节数（默认最近 8 MB）。
 - 记录的内容刻意偏诊断：启动版本/平台、UA、Cookie 数量与 `buvid3` 是否就绪、每个接口的 path + HTTP 状态 + `code`、取流 qn/体积、登录每一步、下载任务成败。**不带**完整 query（`w_rid` 之类没有诊断价值还很长）。
 
 ### 开放 API
@@ -191,7 +192,8 @@ src\scripts\build_android.bat        # Windows 主机
 
 ```bash
 curl http://127.0.0.1:23330/status
-curl -o logs.txt "http://127.0.0.1:23330/logs?lines=500&download=1"
+curl -o furui.log "http://127.0.0.1:23330/logs?download=1"
+curl -o furui-full.log "http://127.0.0.1:23330/logs?download=1&full=1"
 curl "http://127.0.0.1:23330/open-video?bvid=BV1GJ411x7h7"
 curl "http://127.0.0.1:23330/download?bvid=BV1GJ411x7h7&qn=64"
 # 局域网模式（需令牌）
@@ -202,7 +204,8 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 |---|---|
 | `/status` | 版本、登录态、列表条数、下载统计、日志路径 |
 | `/help` | 端点清单 |
-| `/logs?lines=&download=1` | 最近日志（纯文本，`download=1` 存成文件） |
+| `/logs?lines=` | 最近日志（内存环形缓冲，纯文本） |
+| `/logs?download=1` | 下载 `furui.log`（文件日志；`&full=1` 整份，`&bytes=<n>` 指定字节数） |
 | `/history` `/favorites` `/downloads` | 本地历史、收藏、下载任务 |
 | `/recommend` `/ranking` `/search-results` `/related` `/comments` | 当前列表快照（`?limit=`） |
 | `/following` `/favorite-folders` `/favorite-videos` `/messages` | 已关注 UP 主列表、云端收藏夹、消息列表快照 |

@@ -384,6 +384,8 @@ QByteArray OpenApiServer::statusJson() const
         o.insert(QStringLiteral("logToFile"), m_settings->logToFile());
     }
     o.insert(QStringLiteral("logFilePath"), Logger::instance()->filePath());
+    o.insert(QStringLiteral("logFileSize"), Logger::instance()->fileSize());
+    o.insert(QStringLiteral("logDownload"), QStringLiteral("/logs?download=1"));
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
@@ -397,7 +399,8 @@ QByteArray OpenApiServer::helpJson() const
     h.insert(QStringLiteral("endpoints"), QJsonArray::fromStringList({
         QStringLiteral("/status"),
         QStringLiteral("/help"),
-        QStringLiteral("/logs?lines=<n>&download=1"),
+        QStringLiteral("/logs?lines=<n>"),
+        QStringLiteral("/logs?download=1[&bytes=<n>|&full=1]"),
         QStringLiteral("/history"), QStringLiteral("/favorites"),
         QStringLiteral("/downloads"),
         QStringLiteral("/recommend?limit=<n>"), QStringLiteral("/ranking?limit=<n>"),
@@ -520,7 +523,7 @@ a{color:#00aeec}
 <h2>状态</h2><div class="card"><table>%ROWS%</table></div>
 <h2>接口</h2><div class="card"><ul>
 <li><code>/status</code> 运行状态、账号、下载统计</li>
-<li><code>/logs?lines=200&amp;download=1</code> 最近日志（download=1 直接存文件）</li>
+<li><code>/logs?lines=200</code> 最近日志（内存环）· <a href="/logs?download=1">下载 furui.log</a>（?full=1 取整份，默认最近 8&nbsp;MB）</li>
 <li><code>/history</code> / <code>/favorites</code> 本地历史与收藏</li>
 <li><code>/recommend</code> / <code>/ranking</code> / <code>/search-results</code> / <code>/related</code> / <code>/comments</code> 当前列表（?limit=）</li>
 <li><code>/downloads</code> 下载任务</li>
@@ -537,7 +540,7 @@ a{color:#00aeec}
 <li><code>/update</code> 在线升级状态（本地/远端版本、进度、更新说明）</li>
 <li><code>/check-update</code> 触发检查更新；<code>/download-update</code> 开始下载</li>
 </ul></div>
-<h2>最近日志</h2><pre>%LOGS%</pre>
+<h2>最近日志 <a href="/logs?download=1" style="font-size:12px;font-weight:400">下载 furui.log</a></h2><pre>%LOGS%</pre>
 <div style="color:#9499a0;margin-top:18px;font-size:12px">页面每 15 秒自动刷新</div>
 </body></html>)HTML");
     html.replace(QStringLiteral("%ADDR%"), address());
@@ -600,6 +603,28 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         return;
     }
     if (path == QLatin1String("/logs")) {
+        // 两种来源：
+        //  - 默认：内存环形缓冲的最近 N 行（不受「写入日志文件」开关影响，随取随看）
+        //  - download=1 / file=1：直接下发 furui.log 文件内容，浏览器/curl -O 存成
+        //    furui.log 导出（车机、手机现场没有 adb，这是最省事的一条路）
+        // 文件默认只读最近 8 MB（够覆盖一次复现），?bytes= 可调到最大 100 MB，
+        // 整份要 ?full=1。整份一次性读进内存再写 socket，100 MB 在车机上太冒险。
+        const bool download = query.queryItemValue(QStringLiteral("download")) == QLatin1String("1")
+                              || query.queryItemValue(QStringLiteral("file")) == QLatin1String("1");
+        if (download) {
+            const bool full = query.queryItemValue(QStringLiteral("full")) == QLatin1String("1");
+            qint64 bytes = query.queryItemValue(QStringLiteral("bytes")).toLongLong();
+            if (bytes <= 0)
+                bytes = full ? 0 : 8LL * 1024 * 1024;
+            bytes = qBound(qint64(0), bytes, 100LL * 1024 * 1024);
+            QByteArray body = Logger::instance()->fileTail(bytes);
+            if (!body.isEmpty()) {
+                respond(socket, 200, QStringLiteral("text/plain; charset=utf-8"), body,
+                        QByteArray("Content-Disposition: attachment; filename=\"furui.log\"\r\n"));
+                return;
+            }
+            // 没开「写入日志文件」或文件还没建立：退回环形缓冲，至少能拿到本次会话
+        }
         int lines = query.queryItemValue(QStringLiteral("lines")).toInt();
         if (lines <= 0)
             lines = 300;
@@ -608,8 +633,6 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         QByteArray body = Logger::instance()->recentText(lines).toUtf8();
         if (body.isEmpty())
             body = QStringLiteral("（暂无日志）").toUtf8();
-        const bool download =
-            query.queryItemValue(QStringLiteral("download")) == QLatin1String("1");
         respond(socket, 200, QStringLiteral("text/plain; charset=utf-8"), body,
                 download ? QByteArray("Content-Disposition: attachment; filename=\"furui-logs.txt\"\r\n")
                          : QByteArray());
