@@ -13,6 +13,9 @@ Item {
     property int pageIndex: 0
     property int commentPage: 0
     property bool fullscreen: false
+    // 沉浸页：Main 据此把窗口 topPadding 归零（普通页让出状态栏），配合
+    // SystemUi 手机路径的透明状态栏，视频从 y=0 铺满窗口（与官方一致）
+    property bool immersive: true
     property bool controlsVisible: true
     property var danmakuItems: []
     property real posMs: 0
@@ -633,10 +636,9 @@ Item {
     // ---------------- 播放区 ----------------
     Item {
         id: playerShell
-        // 页面挂在 overlay 层（锚窗口、不吃 Main 外壳的 insetTop），竖屏非全屏时
-        // 整体下移状态栏高度：系统会用 statusBarColor 画一条不透明的状态栏色条，
-        // 视频若从 y=0 起顶上 ~40dp 就被盖住（挖孔机实测：714px 高的播放器只露出
-        // 573px，返回按钮整个埋进条里）。官方竖屏详情页同样是视频从状态栏下方开始。
+        // 非全屏：视频从顶部信息栏（状态栏）下方开始，顶部留出干净的信息栏；
+        // 全屏：铺到窗口最顶沉浸播放。页面 immersive 已让 topPadding=0，
+        // 这里只让一层，不会出现 v1.3.15「双重下移整页太靠下」的问题。
         x: 0
         y: page.wide ? Math.round((page.height - page.playerHeight) / 2)
                      : (page.fullscreen ? 0 : Platform.statusBarTop)
@@ -686,8 +688,7 @@ Item {
             id: danmakuToggle
             anchors.top: parent.top
             anchors.right: parent.right
-            // 全屏时让开挖孔（横屏挖孔可能在右上角）；非全屏时播放器壳整体
-            // 已下移状态栏高度（见 playerShell），这里不用再补
+            // 全屏时让开挖孔（横屏挖孔可能在右上角）；非全屏时壳已下移状态栏高度
             anchors.topMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutTop : 0)
             anchors.rightMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutRight : 0)
             width: Theme.px(34)
@@ -725,6 +726,37 @@ Item {
             }
         }
 
+        // 全屏右上角系统时钟：画面盖住状态栏后就看不到时间了，常驻补一个
+        // （弹幕开关左侧；非全屏时状态栏本来就有时钟，不显示）。不随控制层淡出。
+        Text {
+            id: fullscreenClock
+            visible: page.fullscreen
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutTop : 0)
+            anchors.rightMargin: Theme.px(12) + (page.fullscreen ? Platform.cutoutRight : 0)
+                + Theme.px(42)
+            height: Theme.px(34)
+            verticalAlignment: Text.AlignVCenter
+            text: Qt.formatDateTime(clockNow, "hh:mm")
+            color: "#E6FFFFFF"
+            // 白字在任何亮度的画面上都可见：黑色描边（与弹幕文字同款处理）
+            style: Text.Outline
+            styleColor: "#99000000"
+            font.pixelSize: Theme.px(12)
+
+            property date clockNow: new Date()
+            Timer {
+                interval: 15000
+                repeat: true
+                // running 随全屏翻转：进入全屏立即刷新一次（否则显示的是
+                // 页面创建时刻的旧时间），之后每 15s 跟进
+                running: page.fullscreen
+                triggeredOnStart: true
+                onTriggered: fullscreenClock.clockNow = new Date()
+            }
+        }
+
         // 未开始播放时的提示
         CompLoading {
             anchors.centerIn: parent
@@ -747,7 +779,7 @@ Item {
             showQuality: true
             // 全屏是沉浸式（系统栏被隐藏），此时只剩挖孔还在挡视线：
             // 顶部让开灵动岛、左右让开横屏挖孔、底部让开手势条。
-            // 非全屏时播放器壳整体已下移状态栏高度（见 playerShell），不用再补。
+            // 非全屏时壳已从状态栏下方开始（见 playerShell），不用再补。
             safeTop: page.fullscreen ? Platform.cutoutTop : 0
             safeBottom: page.fullscreen ? Platform.cutoutBottom : 0
             safeLeft: page.fullscreen ? Platform.cutoutLeft : 0
@@ -812,7 +844,7 @@ Item {
     Flickable {
         id: contentFlick
         x: page.wide ? page.playerWidth : 0
-        // 非宽屏非全屏：播放器壳下移了状态栏高度，信息区跟着从壳底开始
+        // 非全屏：播放器壳从状态栏下方开始（见 playerShell），信息区跟着从壳底开始
         y: page.wide ? 0
                      : page.playerHeight + (page.fullscreen ? 0 : Platform.statusBarTop)
         width: page.wide ? page.width - page.playerWidth : page.width

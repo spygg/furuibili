@@ -117,10 +117,13 @@ ApplicationWindow {
         //     自己让的相同，不会双倍。
         //   · 其余 padding 清零，差额（inset*）由下面的外壳 anchors 让。
         // 全屏播放例外：整页铺满（含挖孔区），由 CompPlayerBar 自己按 cutout* 让开。
+        // 沉浸页例外：视频页（PageVideo.immersive）铺满窗口做沉浸式 —— 状态栏透明
+        // （SystemUi 手机路径），视频从 y=0 起与官方一致；topPadding 若照常让出
+        // 状态栏高度，播放器/信息区整体下移一截，看起来就是「太靠下」。
         window.topPadding = Qt.binding(function() {
             // carTopFallback 只在上面的三类顶部 inset 全为 0 时生效，
             // 与 osSafeTop 不会叠加（两者互斥）。
-            return (mobile && !playerFullscreen)
+            return (mobile && !playerFullscreen && !overlayImmersive)
                     ? (Platform.osSafeTop + carTopFallback) : 0
         })
         window.leftPadding = 0
@@ -142,6 +145,12 @@ ApplicationWindow {
     // 视频页全屏：隐藏自绘标题栏（含 overlay 的顶部让位），否则横屏时顶上
     // 还留着一条窗口标题栏，看起来就是「全屏了还有信息栏」
     property bool playerFullscreen: false
+    // 覆盖层栈顶是否是沉浸页（PageVideo 声明 immersive: true）：沉浸页要铺满
+    // 窗口（含状态栏区域），bindSafeAreaPadding 据此把 topPadding 归零
+    readonly property bool overlayImmersive: {
+        const item = overlay.currentItem
+        return overlay.visible && !!item && item.immersive === true
+    }
 
     // ---------------- 后台播放 ----------------
     // 关闭窗口：开着「后台播放」且系统托盘可用时，只隐藏窗口 —— 进程和播放器都还在，

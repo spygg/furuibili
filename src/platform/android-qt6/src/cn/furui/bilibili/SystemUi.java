@@ -230,7 +230,13 @@ public class SystemUi {
     private static void applyBarColors(Window window) {
         if (window == null)
             return;
-        window.setStatusBarColor(sLastBg);
+        // 手机：状态栏透明沉浸 —— 窗口已有 LAYOUT_FULLSCREEN，QML 内容直接铺到
+        // 状态栏后面，视频页播放器从 y=0 起与官方一致（若刷不透明底色，铺进
+        // 状态栏区域的画面就被一条白/灰条盖住，播放器只能整体下移，整页看起来
+        // 「太靠下」）。挖孔区域由 QML 页面背景填充，decor 背景色兜底防露黑。
+        // 车机：窗口被系统 fit，QML 画不到状态栏区域，仍用主题底色填状态栏。
+        window.setStatusBarColor(Boolean.TRUE.equals(sUseSystemFit)
+                ? sLastBg : android.graphics.Color.TRANSPARENT);
         window.getDecorView().setBackgroundColor(sLastBg);
     }
 
