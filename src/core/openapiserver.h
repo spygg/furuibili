@@ -4,9 +4,9 @@
 // 本机 HTTP/JSON 服务，供第三方脚本 / 工具 / 网页读取状态、日志与列表，
 // 也能触发导航（打开视频、切标签、加入下载）。
 //
-// 安全策略与福瑞音乐一致：
-//   - 默认只监听 127.0.0.1，本机工具（curl / 脚本）无需鉴权
-//   - 打开「局域网可访问」必须同时设置访问令牌，否则拒绝启动
+// 安全策略（v1.3.14 起简化）：
+//   - 默认监听所有网卡（QHostAddress::Any），局域网设备可直接访问
+//   - 访问令牌可选：设了令牌时非本机来源必须携带，未设则不鉴权（局域网工具场景）
 //   - 控制类端点拒绝跨站 Origin/Referer；CORS 只回显本机来源
 #include <QHash>
 #include <QObject>
@@ -27,7 +27,6 @@ class OpenApiServer : public QObject
     Q_PROPERTY(QString address READ address NOTIFY stateChanged)
     Q_PROPERTY(QString localAddress READ localAddress NOTIFY stateChanged)
     Q_PROPERTY(int port READ port NOTIFY stateChanged)
-    Q_PROPERTY(bool lan READ lan NOTIFY stateChanged)
 
 public:
     static OpenApiServer *instance();
@@ -38,12 +37,11 @@ public:
     // QML 根对象：/open-video 之类的导航端点要 invoke 它的方法
     void setUiRoot(QObject *root) { m_uiRoot = root; }
 
-    Q_INVOKABLE void start(int port = 23330, bool lan = false);
+    Q_INVOKABLE void start(int port = 23330);
     Q_INVOKABLE void stop();
     Q_INVOKABLE void applyConfig();   // 按 AppSettings 里的开关重启/停止
 
     bool running() const;
-    bool lan() const { return m_lan; }
     QString address() const;
     QString localAddress() const;
     int port() const { return m_port; }
@@ -79,5 +77,4 @@ private:
     QObject *m_uiRoot = nullptr;
 
     int m_port = 23330;
-    bool m_lan = false;
 };

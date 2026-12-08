@@ -624,7 +624,7 @@ Item {
                             spacing: Theme.px(3)
 
                             Text {
-                                text: qsTr("本机 HTTP/JSON 服务")
+                                text: qsTr("局域网 HTTP/JSON 服务")
                                 color: Theme.text
                                 font.pixelSize: Theme.px(13)
                             }
@@ -710,44 +710,10 @@ Item {
                         }
                     }
 
-                    Item {
-                        width: parent.width
-                        height: Math.max(lanLabels.height, lanSwitch.height)
-
-                        Column {
-                            id: lanLabels
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - Theme.px(70)
-                            spacing: Theme.px(3)
-
-                            Text {
-                                text: qsTr("局域网可访问")
-                                color: Theme.text
-                                font.pixelSize: Theme.px(13)
-                            }
-                            Text {
-                                width: parent.width
-                                text: qsTr("同网段设备可直接打开控制台；出于安全必须同时设置访问令牌")
-                                color: Theme.faint
-                                font.pixelSize: Theme.px(10)
-                                wrapMode: Text.Wrap
-                            }
-                        }
-
-                        CompSwitch {
-                            id: lanSwitch
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            checked: Settings.apiLan
-                            onToggled: Settings.apiLan = checked
-                        }
-                    }
-
                     Rectangle {
                         width: parent.width
                         height: Theme.px(38)
-                        visible: Settings.apiLan
+                        visible: Settings.apiEnabled
                         radius: Theme.radiusSmall
                         color: Theme.bg
                         border.width: 1
@@ -762,13 +728,22 @@ Item {
                             font.pixelSize: Theme.px(12)
                             background: null
                             padding: 0
-                            placeholderText: qsTr("访问令牌（X-Furui-Token）")
+                            placeholderText: qsTr("访问令牌（可选，X-Furui-Token）")
                             placeholderTextColor: Theme.sub
                             verticalAlignment: TextInput.AlignVCenter
                             selectByMouse: true
                             text: Settings.apiToken
                             onEditingFinished: Settings.apiToken = text
                         }
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: Settings.apiEnabled
+                        text: qsTr("局域网设备可直接访问；令牌留空则不鉴权，设置后非本机访问需携带")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
                     }
                 }
             }

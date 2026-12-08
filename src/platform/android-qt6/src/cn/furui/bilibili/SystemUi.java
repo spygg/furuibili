@@ -47,15 +47,50 @@ public class SystemUi {
      * legacy flags（LAYOUT_FULLSCREEN|LAYOUT_STABLE）+ SHORT_EDGES + 主题底色。
      * 幂等，重复调用无副作用。
      */
+    /**
+     * 是否启用系统 fit（setDecorFitsSystemWindows(true)）：仅「车机」为 true。
+     * 车机特征：状态栏可见时 WindowInsets 不上报顶部高度（自绘状态栏），也没有
+     * 导航条 inset。判定在第一次 applyEdgeToEdge 时做一次并缓存（null=还没读到
+     * 可靠的 insets，延到下一轮再判）；一旦判定不再翻转，避免全屏播放等状态栏
+     * 隐藏的瞬间被误判成车机。
+     */
+    private static volatile Boolean sUseSystemFit = null;
+
+    /** 返回 null 表示 insets 还没就绪，无法判定。 */
+    private static Boolean detectCarLike(Window window) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+            return Boolean.FALSE; // API 30 以下没有 fit 开关，走 legacy 差额算法
+        try {
+            final View decor = window.getDecorView();
+            final android.view.WindowInsets root = decor.getRootWindowInsets();
+            if (root == null)
+                return null;
+            final int top = root.getInsets(android.view.WindowInsets.Type.statusBars()).top;
+            final int bottom = root.getInsets(android.view.WindowInsets.Type.systemBars()).bottom;
+            Log.i(TAG, "detectCarLike: statusBarsTop=" + top + " systemBarsBottom=" + bottom);
+            return (top == 0 && bottom == 0) ? Boolean.TRUE : Boolean.FALSE;
+        } catch (Exception e) {
+            Log.w(TAG, "detectCarLike failed", e);
+            return Boolean.FALSE; // 读不到按手机路径走，保守
+        }
+    }
+
     private static void applyEdgeToEdge(Activity activity) {
         final Window window = activity.getWindow();
         if (window == null)
             return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sUseSystemFit == null)
+            sUseSystemFit = detectCarLike(window);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Boolean.TRUE.equals(sUseSystemFit)) {
             // 照福瑞音乐（FuruiActivity.setupTransparentStatusBar）：R+ 的官方开关让
             // 系统自动把窗口 fit 到系统栏之下。车机的自绘状态栏不通过 WindowInsets
             // 上报高度（v1.3.12 的 48dp 兜底判不出），唯一可靠的让出路径就是系统 fit；
             // 真机上系统 fit 后 Qt 差额算法会把已让出量折抵掉，QML 不会双倍补边。
+            //
+            // 只在车机上启用：手机上 fit 与下面的 legacy LAYOUT_FULLSCREEN 并存，
+            // 窗口仍锚定 y=0（顶部不让出）却被裁掉导航条高度，insets 又被消费成 0，
+            // C++ 差额算法判成「已让出」不补边 → 内容顶到状态栏底下（v1.3.13
+            // YY001094 挖孔机真机回归：首页顶栏/视频页播放器被状态栏盖住一半）。
             window.setDecorFitsSystemWindows(true);
         }
         final View decor = window.getDecorView();

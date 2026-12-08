@@ -30,7 +30,6 @@ class AppSettings : public QObject
     // 开放 API（本机 HTTP/JSON 服务）
     Q_PROPERTY(bool apiEnabled READ apiEnabled WRITE setApiEnabled NOTIFY apiChanged)
     Q_PROPERTY(int apiPort READ apiPort WRITE setApiPort NOTIFY apiChanged)
-    Q_PROPERTY(bool apiLan READ apiLan WRITE setApiLan NOTIFY apiChanged)
     Q_PROPERTY(QString apiToken READ apiToken WRITE setApiToken NOTIFY apiChanged)
 
     // 在线升级：启动时检查一次（只读 GitHub 上的版本清单，不上报任何信息）
@@ -84,8 +83,6 @@ public:
     void setApiEnabled(bool on);
     int apiPort() const { return m_apiPort; }
     void setApiPort(int port);
-    bool apiLan() const { return m_apiLan; }
-    void setApiLan(bool on);
     QString apiToken() const { return m_apiToken; }
     void setApiToken(const QString &token);
 
@@ -128,7 +125,6 @@ private:
     bool m_logToFile = false;
     bool m_apiEnabled = true;
     int m_apiPort = 23330;
-    bool m_apiLan = false;
     QString m_apiToken;
     bool m_autoCheckUpdate = true;
     QString m_lastCheckAt;

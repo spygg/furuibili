@@ -159,9 +159,7 @@ QString OpenApiServer::address() const
 {
     if (!running())
         return QString();
-    if (!m_lan)
-        return localAddress();
-
+    // 展示局域网地址（http://192.168.1.x:23330），找不到再退回本机回环。
     // 与福瑞音乐一致：枚举网卡时按「像不像真实局域网」打分，避开 VMware / WSL /
     // Docker 之类的虚拟网卡（它们的 192.168.x.1 在局域网里根本连不上）。
     struct Candidate {
@@ -221,20 +219,11 @@ QString OpenApiServer::address() const
     return QStringLiteral("http://%1:%2").arg(candidates.first().ip).arg(m_port);
 }
 
-void OpenApiServer::start(int port, bool lan)
+void OpenApiServer::start(int port)
 {
     if (port <= 0)
         port = 23330;
-    const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
-    if (lan && token.isEmpty()) {
-        const QString message = QStringLiteral("局域网模式需要先设置访问令牌，已取消启动");
-        qWarning("[api] %s", qUtf8Printable(message));
-        emit logMessage(message);
-        if (running() && m_lan)
-            stop();
-        return;
-    }
-    if (running() && m_port == port && m_lan == lan)
+    if (running() && m_port == port)
         return;
     stop();
 
@@ -243,16 +232,14 @@ void OpenApiServer::start(int port, bool lan)
         connect(m_server, &QTcpServer::newConnection, this, &OpenApiServer::onNewConnection);
     }
     m_port = port;
-    m_lan = lan;
-    const QHostAddress addr = lan ? QHostAddress::Any : QHostAddress::LocalHost;
-    if (!m_server->listen(addr, quint16(port))) {
+    // 默认监听所有网卡：局域网设备可直接访问（令牌可选，见handleRequest的鉴权段）
+    if (!m_server->listen(QHostAddress::Any, quint16(port))) {
         const QString message = QStringLiteral("开放 API 启动失败：%1").arg(m_server->errorString());
         qWarning("[api] %s", qUtf8Printable(message));
         emit logMessage(message);
         return;
     }
-    qInfo("[api] 已启动：%s（%s）", qUtf8Printable(address()),
-          lan ? "局域网可访问" : "仅本机");
+    qInfo("[api] 已启动：%s（局域网可访问）", qUtf8Printable(address()));
     emit stateChanged();
 }
 
@@ -275,16 +262,15 @@ void OpenApiServer::applyConfig()
         return;
     const bool enabled = m_settings->apiEnabled();
     const int port = m_settings->apiPort();
-    const bool lan = m_settings->apiLan();
     if (!enabled) {
         if (running())
             qInfo("[api] 已按设置关闭");
         stop();
         return;
     }
-    if (running() && m_port == port && m_lan == lan)
+    if (running() && m_port == port)
         return;
-    start(port, lan);
+    start(port);
 }
 
 void OpenApiServer::onNewConnection()
@@ -369,7 +355,7 @@ QByteArray OpenApiServer::statusJson() const
     o.insert(QStringLiteral("openApi"), running());
     o.insert(QStringLiteral("address"), address());
     o.insert(QStringLiteral("port"), m_port);
-    o.insert(QStringLiteral("lan"), m_lan);
+    o.insert(QStringLiteral("lan"), true);
 
     if (m_account) {
         o.insert(QStringLiteral("loggedIn"), m_account->loggedIn());
@@ -407,7 +393,7 @@ QByteArray OpenApiServer::helpJson() const
     h.insert(QStringLiteral("app"), QString::fromUtf8(FURUI_APP_NAME));
     h.insert(QStringLiteral("version"), QString::fromUtf8(FURUI_APP_VERSION));
     h.insert(QStringLiteral("auth"),
-             QStringLiteral("局域网模式需带 X-Furui-Token 头或 ?token=；本机访问无需令牌"));
+             QStringLiteral("设置访问令牌后，非本机访问需带 X-Furui-Token 头或 ?token=；未设令牌则无需鉴权"));
     h.insert(QStringLiteral("endpoints"), QJsonArray::fromStringList({
         QStringLiteral("/status"),
         QStringLiteral("/help"),
@@ -578,19 +564,17 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         return;
     }
 
-    // 访问令牌：设了令牌或跑在局域网模式时，非本机来源必须带正确 token
+    // 访问令牌可选：设了令牌时非本机来源必须携带；未设则不鉴权（局域网工具场景）
     const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
-    if (!token.isEmpty() || m_lan) {
-        if (!isLoopbackPeer(socket)) {
-            const QByteArray supplied = headerValue(request, "X-Furui-Token");
-            const QString suppliedStr = supplied.isEmpty()
-                                            ? query.queryItemValue(QStringLiteral("token"))
-                                            : QString::fromUtf8(supplied);
-            if (token.isEmpty() || suppliedStr != token) {
-                respond(socket, 401, QStringLiteral("application/json; charset=utf-8"),
-                        "{\"error\":\"unauthorized\"}");
-                return;
-            }
+    if (!token.isEmpty() && !isLoopbackPeer(socket)) {
+        const QByteArray supplied = headerValue(request, "X-Furui-Token");
+        const QString suppliedStr = supplied.isEmpty()
+                                        ? query.queryItemValue(QStringLiteral("token"))
+                                        : QString::fromUtf8(supplied);
+        if (suppliedStr != token) {
+            respond(socket, 401, QStringLiteral("application/json; charset=utf-8"),
+                    "{\"error\":\"unauthorized\"}");
+            return;
         }
     }
     if (isControlPath(path) && untrustedBrowserRequest(request)) {

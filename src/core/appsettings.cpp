@@ -29,7 +29,6 @@ AppSettings::AppSettings(QObject *parent)
     m_logToFile = s.value(QStringLiteral("log/toFile"), false).toBool();
     m_apiEnabled = s.value(QStringLiteral("api/enabled"), true).toBool();
     m_apiPort = s.value(QStringLiteral("api/port"), 23330).toInt();
-    m_apiLan = s.value(QStringLiteral("api/lan"), false).toBool();
     m_apiToken = s.value(QStringLiteral("api/token")).toString();
 
     m_autoCheckUpdate = s.value(QStringLiteral("update/autoCheck"), true).toBool();
@@ -80,15 +79,6 @@ void AppSettings::setApiPort(int port)
         return;
     m_apiPort = port;
     QSettings().setValue(QStringLiteral("api/port"), port);
-    emit apiChanged();
-}
-
-void AppSettings::setApiLan(bool on)
-{
-    if (m_apiLan == on)
-        return;
-    m_apiLan = on;
-    QSettings().setValue(QStringLiteral("api/lan"), on);
     emit apiChanged();
 }
 

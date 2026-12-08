@@ -110,7 +110,6 @@ int main(int argc, char *argv[])
     QCommandLineOption apiPortOption(QStringLiteral("api-port"),
                                      QStringLiteral("开放 API 端口（0 = 不启动）"),
                                      QStringLiteral("port"), QStringLiteral("23330"));
-    QCommandLineOption apiLanOption(QStringLiteral("api-lan"), QStringLiteral("开放 API 监听局域网"));
     QCommandLineOption apiTokenOption(QStringLiteral("api-token"),
                                       QStringLiteral("开放 API 访问令牌"), QStringLiteral("token"));
     QCommandLineOption pwdOption(QStringLiteral("password"),
@@ -129,7 +128,7 @@ int main(int argc, char *argv[])
                                        QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
                        loginOption, webLoginOption, fsOption, maxOption, themeOption,
-                       favoritesOption, downloadOption, delayOption, logOption, apiPortOption, apiLanOption,
+                       favoritesOption, downloadOption, delayOption, logOption, apiPortOption,
                        apiTokenOption, pwdOption, resetOption, updateCheckOption,
                        updateManifestOption, mergeTestOption});
     parser.process(app);
@@ -187,13 +186,11 @@ int main(int argc, char *argv[])
     engine.addImageProvider(QStringLiteral("bili"), new ThumbProvider());
     engine.addImageProvider(QStringLiteral("qr"), new QrProvider());
 
-    // 开放 API：默认只监听本机，端口 / 局域网开关跟随设置
+    // 开放 API：默认监听局域网（QHostAddress::Any），端口跟随设置，令牌可选
     OpenApiServer *api = OpenApiServer::instance();
     api->init(&client, &account, &settings, &download);
     if (parser.isSet(apiTokenOption))
         settings.setApiToken(parser.value(apiTokenOption));
-    if (parser.isSet(apiLanOption))
-        settings.setApiLan(true);
     const int cliPort = parser.value(apiPortOption).toInt();
     if (parser.isSet(apiPortOption))
         settings.setApiPort(cliPort);
