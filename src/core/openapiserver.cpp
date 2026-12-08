@@ -517,13 +517,18 @@ font:12px/1.5 ui-monospace,Consolas,monospace;max-height:340px}
 code{background:#eef1f5;border-radius:4px;padding:1px 5px}
 ul{padding-left:20px;margin:6px 0}
 a{color:#00aeec}
+.btn{display:inline-block;padding:8px 16px;border-radius:999px;background:#00aeec;color:#fff;
+font-size:13px;font-weight:500;text-decoration:none;border:0}
+.btn.ghost{background:transparent;color:#00aeec;border:1px solid #00aeec}
+.btnrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+.hint{color:#9499a0;font-size:12px}
 </style></head><body>
 <h1>福瑞哔哩 · 开放 API</h1>
 <div style="color:#61666d">本机 HTTP/JSON 服务。脚本用 <code>curl %ADDR%/status</code> 即可接入。</div>
 <h2>状态</h2><div class="card"><table>%ROWS%</table></div>
 <h2>接口</h2><div class="card"><ul>
 <li><code>/status</code> 运行状态、账号、下载统计</li>
-<li><code>/logs?lines=200</code> 最近日志（内存环）· <a href="/logs?download=1">下载 furui.log</a>（?full=1 取整份，默认最近 8&nbsp;MB）</li>
+<li><code>/logs?lines=200</code> 最近日志（内存环）；<code>/logs?download=1</code> 下载 furui.log（<code>&amp;full=1</code> 整份、<code>&amp;bytes=</code> 指定字节数）</li>
 <li><code>/history</code> / <code>/favorites</code> 本地历史与收藏</li>
 <li><code>/recommend</code> / <code>/ranking</code> / <code>/search-results</code> / <code>/related</code> / <code>/comments</code> 当前列表（?limit=）</li>
 <li><code>/downloads</code> 下载任务</li>
@@ -540,12 +545,33 @@ a{color:#00aeec}
 <li><code>/update</code> 在线升级状态（本地/远端版本、进度、更新说明）</li>
 <li><code>/check-update</code> 触发检查更新；<code>/download-update</code> 开始下载</li>
 </ul></div>
-<h2>最近日志 <a href="/logs?download=1" style="font-size:12px;font-weight:400">下载 furui.log</a></h2><pre>%LOGS%</pre>
+<h2>最近日志</h2>
+<div class="btnrow">
+<a class="btn" href="/logs?download=1">下载 furui.log</a>
+<a class="btn ghost" href="/logs?download=1&amp;full=1">下载整份</a>
+<span class="hint">%LOGHINT%</span>
+</div>
+<pre>%LOGS%</pre>
 <div style="color:#9499a0;margin-top:18px;font-size:12px">页面每 15 秒自动刷新</div>
 </body></html>)HTML");
     html.replace(QStringLiteral("%ADDR%"), address());
     html.replace(QStringLiteral("%ROWS%"), rows);
     html.replace(QStringLiteral("%LOGS%"), QString::fromUtf8(logs));
+    // 下载按钮旁的一行说明：有没有文件、多大。没有文件时点下载会退回内存日志，
+    // 这里直接说出来，免得用户以为「点了没反应」。
+    const qint64 logBytes = Logger::instance()->fileSize();
+    QString hint;
+    if (logBytes > 0) {
+        const double kb = double(logBytes) / 1024.0;
+        const QString sizeText = kb >= 1024.0 ? QStringLiteral("%1 MB").arg(kb / 1024.0, 0, 'f', 1)
+                                              : QStringLiteral("%1 KB").arg(kb, 0, 'f', 0);
+        hint = QStringLiteral("furui.log · %1（默认下载最近 8 MB，整份用右侧按钮）").arg(sizeText);
+    } else {
+        hint = Logger::instance()->fileEnabled()
+                   ? QStringLiteral("日志文件还没写入，下载会退回内存日志")
+                   : QStringLiteral("未开启「写入日志文件」，下载会退回内存日志");
+    }
+    html.replace(QStringLiteral("%LOGHINT%"), hint.toHtmlEscaped());
     return html.toUtf8();
 }
 
