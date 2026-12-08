@@ -51,6 +51,13 @@ public class SystemUi {
         final Window window = activity.getWindow();
         if (window == null)
             return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 照福瑞音乐（FuruiActivity.setupTransparentStatusBar）：R+ 的官方开关让
+            // 系统自动把窗口 fit 到系统栏之下。车机的自绘状态栏不通过 WindowInsets
+            // 上报高度（v1.3.12 的 48dp 兜底判不出），唯一可靠的让出路径就是系统 fit；
+            // 真机上系统 fit 后 Qt 差额算法会把已让出量折抵掉，QML 不会双倍补边。
+            window.setDecorFitsSystemWindows(true);
+        }
         final View decor = window.getDecorView();
         decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);

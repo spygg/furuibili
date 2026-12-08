@@ -343,6 +343,78 @@ bool canInstallPackages(const QJniObject &context)
     return can;
 }
 
+// 拉起安装器之前先判断这个 APK 到底装不装得上（照福瑞音乐）。国产 ROM 对
+// INSTALL_FAILED_ALREADY_EXISTS / UPDATE_INCOMPATIBLE 的提示都是一句含糊的
+// 「应用已安装」，用户看不出真正原因；这里把两种根因提前拦下并给出可操作提示。
+// 签名取 PackageInfo.signatures[0]（V1/V2/V3 都体现在这里）。
+//   返回 0 可安装；1 与已装应用签名不同；2 versionCode 不高于已装版本；
+//   -1 判断不了（放行，交给系统安装器）。
+int androidApkInstallability(const QString &path)
+{
+    QJniEnvironment env;
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid())
+        return -1;
+    QJniObject pm = context.callObjectMethod("getPackageManager",
+                                             "()Landroid/content/pm/PackageManager;");
+    if (!pm.isValid())
+        return -1;
+    const QJniObject jPath = QJniObject::fromString(path);
+    // 包名必须运行时取，写死会在改 applicationId 后查不到当前包
+    const QJniObject jPkg = context.callObjectMethod("getPackageName",
+                                                     "()Ljava/lang/String;");
+    const jint flags = 64; // PackageManager.GET_SIGNATURES
+    QJniObject archive = pm.callObjectMethod(
+        "getPackageArchiveInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+        jPath.object<jstring>(), flags);
+    QJniObject current = pm.callObjectMethod(
+        "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+        jPkg.object<jstring>(), flags);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    if (!archive.isValid() || !current.isValid())
+        return -1;
+
+    const jint apkCode = archive.getField<jint>("versionCode");
+    const jint curCode = current.getField<jint>("versionCode");
+    // 相同 versionCode 装上去只会得到「应用已安装」；旧版本会被系统直接拒绝
+    if (apkCode > 0 && apkCode <= curCode)
+        return 2;
+
+    const QJniObject apkSigs =
+        archive.getObjectField("signatures", "[Landroid/content/pm/Signature;");
+    const QJniObject curSigs =
+        current.getObjectField("signatures", "[Landroid/content/pm/Signature;");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    if (!apkSigs.isValid() || !curSigs.isValid())
+        return -1;
+    jobjectArray a = static_cast<jobjectArray>(apkSigs.object<jobject>());
+    jobjectArray c = static_cast<jobjectArray>(curSigs.object<jobject>());
+    if (!a || !c || env->GetArrayLength(a) == 0 || env->GetArrayLength(c) == 0)
+        return -1;
+    jobject sa = env->GetObjectArrayElement(a, 0);
+    jobject sc = env->GetObjectArrayElement(c, 0);
+    QJniObject sigA(sa), sigC(sc);
+    const QString hexA =
+        sigA.callObjectMethod("toCharsString", "()Ljava/lang/String;").toString();
+    const QString hexC =
+        sigC.callObjectMethod("toCharsString", "()Ljava/lang/String;").toString();
+    env->DeleteLocalRef(sa);
+    env->DeleteLocalRef(sc);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    if (hexA.isEmpty() || hexC.isEmpty())
+        return -1;
+    return hexA.compare(hexC, Qt::CaseInsensitive) == 0 ? 0 : 1;
+}
+
 // 「安装失败」，没有日志就只能靠猜。
 InstallResult installApk(const QString &path, QString *error)
 {
@@ -1251,9 +1323,11 @@ void UpdateChecker::finishVerify(QString path, bool ok, const QString &why)
     m_lastResult = QStringLiteral("更新包已通过 SHA-256 校验");
     Logger::write(QStringLiteral("I"), QStringLiteral("[update] 校验通过：%1").arg(path));
     emit stateChanged();
-    // 自动拉起安装交给 QML 的 onDownloadFinished（与福瑞音乐一致）：
-    // 下载中关掉弹层转入后台时，完成信号也能触发安装。
+    // 自动拉起安装（照福瑞音乐）：以前交给 QML 的 onDownloadFinished 触发，但
+    // 用户下载中退出设置页后 Connections 随页面销毁，完成信号无人接收——看起来
+    // 就是「下载完了却不安装」。挪到 C++ 统一触发，设置页在不在都会装。
     emit downloadFinished(path);
+    installUpdate();
 }
 
 QString UpdateChecker::copyToDownloads()
@@ -1360,6 +1434,26 @@ void UpdateChecker::installUpdate()
         return;
     }
 #ifdef Q_OS_ANDROID
+    // 先自己把 versionCode 与签名核对清楚（照福瑞音乐）：系统安装器对「同签名
+    // 已安装 / 应用已安装」只给一句含糊提示，能装的才拉起安装器。
+    const int verdict = androidApkInstallability(m_downloadedPath);
+    if (verdict == 2) {
+        emit notice(QStringLiteral("更新包与当前版本相同（v%1），无需重复安装")
+                        .arg(QString::fromUtf8(FURUI_APP_VERSION)));
+        return;
+    }
+    if (verdict == 1) {
+        emit notice(QStringLiteral(
+            "更新包与当前应用签名不一致，已阻止安装；请重新检查更新后重试"));
+        return;
+    }
+
+    // 车机兜底（照福瑞音乐车机版）：比亚迪 DiLink 等 ROM 禁止应用内拉起安装器，
+    // startActivity 常「假成功」——不弹安装界面却返回 true，我们无从识别。所以
+    // 在拉起之前就异步复制一份到公共「下载」目录（同版本覆盖，幂等），保证系统
+    // 文件管理器一定能找到 APK；随后仍尝试拉起安装器（手机等大多数 ROM 允许）。
+    scheduleCopyToDownloads();
+
     QString reason;
     const InstallResult r = installApk(m_downloadedPath, &reason);
     if (r == InstallResult::Started)
@@ -1369,8 +1463,11 @@ void UpdateChecker::installUpdate()
         emit notice(QStringLiteral("请允许「福瑞哔哩」安装应用，然后再次点「安装更新」"));
         return;
     }
-    // 其它情况（ROM 没有安装器 / provider 异常等）：原因本身已经写清楚了
-    emit notice(QStringLiteral("无法拉起安装器：%1").arg(reason));
+    // 其它情况（ROM 没有安装器 / provider 异常等）：原因已经写清楚了；
+    // 后台复制通常已完成，把兜底路径一起告诉用户
+    emit notice(QStringLiteral("无法拉起安装器：%1。已同步到系统「下载」目录，"
+                               "可用文件管理器手动安装")
+                    .arg(reason));
 #else
     // 桌面发布物是压缩包：解压覆盖由用户自己做，这里只把所在目录打开
     const QFileInfo fi(m_downloadedPath);
@@ -1378,6 +1475,35 @@ void UpdateChecker::installUpdate()
     emit notice(QStringLiteral("更新包已下载到：%1").arg(fi.absolutePath()));
 #endif
 }
+
+#ifdef Q_OS_ANDROID
+// 后台复制更新包到公共「下载」目录（车机兜底，见 installUpdate 注释）。
+// 整包 Binder 写入耗时，放线程池做，不卡 GUI；完成后回投本对象发提示。
+void UpdateChecker::scheduleCopyToDownloads()
+{
+    const QString path = m_downloadedPath;
+    const QString name = packageName();
+    QPointer<UpdateChecker> guard(this);
+    QThreadPool::globalInstance()->start([guard, path, name] {
+        const QString copied = androidCopyToDownloads(path, name);
+        if (!guard || copied.isEmpty())
+            return;
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, copied] {
+                if (!guard)
+                    return;
+                guard->m_copiedName = copied;
+                emit guard->stateChanged();
+                emit guard->notice(QStringLiteral(
+                    "已同步到系统「下载」目录：%1（车机上拉不起安装器时，"
+                    "可用文件管理器点此文件安装）")
+                                       .arg(copied));
+            },
+            Qt::QueuedConnection);
+    });
+}
+#endif
 
 void UpdateChecker::openDownloadFolder()
 {

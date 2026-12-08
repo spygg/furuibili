@@ -28,11 +28,8 @@ Item {
         function onDownloadFailed(error) {
             page.updateNotice = error
         }
-        // 与福瑞音乐一致：校验通过即自动拉起安装（桌面打开所在目录）。
-        // 下载中关掉设置页转入后台时，完成信号同样会触发，不必守着页面。
-        function onDownloadFinished(path) {
-            Updater.installUpdate()
-        }
+        // 自动拉起安装已挪到 C++（finishVerify 校验通过后直接 installUpdate），
+        // 不再依赖本页存活——下载中退出设置页回来也能装上。
         function onCheckFinished(hasUpdate, message) {
             // 有更新时下面会展开说明，这里不用再重复一句
             page.updateNotice = ""

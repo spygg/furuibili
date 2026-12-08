@@ -139,6 +139,11 @@ private:
     void updateKeepAliveProgress();
     void stopKeepAlive();
 
+#ifdef Q_OS_ANDROID
+    // 车机兜底：安装前异步把更新包复制到公共「下载」目录（installUpdate 内调用）
+    void scheduleCopyToDownloads();
+#endif
+
     // 校验落盘文件（SHA-256 对照官方 digest，或退化为结构与大小校验）。
     // 与福瑞音乐一致：校验阶段只翻 verifying 标志，不再单列一段进度条。
     void beginVerify(const QString &path, quint64 gen);
