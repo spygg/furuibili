@@ -41,6 +41,10 @@ namespace {
 struct AndroidInsets {
     qreal l = 0, t = 0, r = 0, b = 0;        // 系统栏（状态栏 / 导航栏）
     qreal cl = 0, ct = 0, cr = 0, cb = 0;    // 挖孔 / 灵动岛
+    // 诊断用原始分量：日志里按类型分开打，一眼能看出「这条边是谁报的」。
+    // 车机排障全靠日志（现场没有 adb），合并后的 t/b 分不清是状态栏还是导航栏就无从下手。
+    qreal sbT = 0, sbB = 0, sbL = 0, sbR = 0;    // Type.statusBars()
+    qreal navT = 0, navB = 0, navL = 0, navR = 0; // Type.navigationBars()
     bool valid = false;
     // 每边取「系统栏与挖孔的并集（较大值）」：ai.top 已是该边的合理高度，
     // 差额算法直接拿它钳制上限（照 free_music_hunyuan 的口径）
@@ -70,6 +74,8 @@ AndroidInsets queryAndroidInsets(qreal dpr)
 
     QJniEnvironment env;
     jint l = 0, t = 0, r = 0, b = 0, cl = 0, ct = 0, cr = 0, cb = 0;
+    // 诊断分量：statusBars / navigationBars 各自原样留一份，日志里分类型打印
+    jint sbl = 0, sbt = 0, sbr = 0, sbb = 0, navl = 0, navt = 0, navr = 0, navb = 0;
     const jint sdk = QNativeInterface::QAndroidApplication::sdkVersion();
 
     // 挖孔先取：SDK<30 的旧接口把挖孔算进 top，要用它把那一截剥掉，保持口径一致
@@ -94,6 +100,7 @@ AndroidInsets queryAndroidInsets(qreal dpr)
             t = sb.getField<jint>("top");
             r = sb.getField<jint>("right");
             b = sb.getField<jint>("bottom");
+            sbt = l; sbb = b; sbl = l; sbr = r;   // 诊断分量（下面统一除 dpr）
         }
         // Type.navigationBars() = 2：edge-to-edge 下 statusBars().bottom 恒为 0，
         // 而 targetSdk 35 起系统强制 edge-to-edge、Qt 不再让出导航栏高度，
@@ -101,9 +108,13 @@ AndroidInsets queryAndroidInsets(qreal dpr)
         QJniObject nav = insets.callObjectMethod("getInsets", "(I)Landroid/graphics/Insets;",
                                                  jint(2));
         if (nav.isValid()) {
-            b = qMax(b, nav.getField<jint>("bottom"));
-            l = qMax(l, nav.getField<jint>("left"));
-            r = qMax(r, nav.getField<jint>("right"));
+            navl = nav.getField<jint>("left");
+            navt = nav.getField<jint>("top");
+            navr = nav.getField<jint>("right");
+            navb = nav.getField<jint>("bottom");
+            b = qMax(b, navb);
+            l = qMax(l, navl);
+            r = qMax(r, navr);
         }
     } else {
         // Android 10 及更早只有这组（已废弃但仍在）的逐边接口
@@ -114,6 +125,8 @@ AndroidInsets queryAndroidInsets(qreal dpr)
         // 这组接口把挖孔安全区也算进 top，剥掉才是「纯状态栏高度」
         if (ct > 0 && ct < t)
             t -= ct;
+        // 旧接口没有单独的导航栏类型，这组四个值就是系统栏（状态栏 + 导航栏）并集
+        sbl = l; sbt = t; sbr = r; sbb = b;
     }
     env.checkAndClearExceptions();
 
@@ -129,6 +142,14 @@ AndroidInsets queryAndroidInsets(qreal dpr)
     out.ct = ct / d;
     out.cr = cr / d;
     out.cb = cb / d;
+    out.sbT = sbt / d;
+    out.sbB = sbb / d;
+    out.sbL = sbl / d;
+    out.sbR = sbr / d;
+    out.navT = navt / d;
+    out.navB = navb / d;
+    out.navL = navl / d;
+    out.navR = navr / d;
     out.valid = true;
     return out;
 }
@@ -294,6 +315,14 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     // 不能用 safeAreaMargins().top() 直接当边距：实测机型上它返回 0、但 JNI 能读到
     // 系统状态栏高度，会让 edge-to-edge 机型的内容贴住状态栏。
     qreal l = 0, t = 0, r = 0, b = 0;
+    // ---- 诊断量（只进日志，不进 QML）----
+    // 车机现场没有 adb，能拿到手的只有这个日志文件。所以每条边的
+    // 「系统报了多少 → 已经让出多少 → 缺口多少 → 最终补多少」必须全部落盘，
+    // 否则「顶部少补 32dp」这种事只能靠猜（v1.3.16 就是这么猜错两轮的）。
+    AndroidInsets dbgAi;                                  // 原始 insets（状态栏/导航栏/挖孔）
+    qreal dbgSafeTop = 0, dbgSafeBottom = 0, dbgSafeLeft = 0, dbgSafeRight = 0;  // Qt safeArea
+    qreal dbgQtTop = 0, dbgQtBottom = 0, dbgQtSide = 0;   // 已让出（窗口/safeArea/表面偏移）
+    qreal dbgMissingTop = 0, dbgMissingBottom = 0;        // 差额（负数=已让出比系统报的还多）
     if (window) {
         querySurfaceOffset(window);
         // API 35 起系统对 targetSdk 35 强制 edge-to-edge，窗口从 (0,0) 铺满整屏；
@@ -304,6 +333,7 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
         const bool surfacePreOffset =
                 QNativeInterface::QAndroidApplication::sdkVersion() < 35;
         const AndroidInsets ai = queryAndroidInsets(window->devicePixelRatio());
+        dbgAi = ai;
         if (ai.valid) {
             // 原始状态栏高度不受下面的差额折抵影响：车机上报 0 时 QML 用它判断
             // 「系统确实没报顶部栏」，再补兜底留白；能正常上报的机型保持真实值。
@@ -328,7 +358,15 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
             //  2) Qt 6.9+ 的 ApplicationWindow 把 contentItem 按 safeAreaMargins 内缩，
             //     窗口仍铺满整屏，单看高度差算出 0 就补满 ai.top，与 Qt 的内缩叠加
             //     → 状态栏下方多出一条与状态栏等高的空白（挖孔机实测 80dp = 40+40）。
-            qreal qtInsetTop = qMax(0.0, static_cast<qreal>(screenH - window->height()));
+            //
+            // 【v1.3.17 修正】「顶部已让出」只能用**窗口上沿离屏幕顶端的距离**衡量，
+            // 不能用 screenH − height。后者把「底部让出的导航条」也算成顶部让出：
+            // 车机实测 屏幕 1280x720 / 窗口 1280x660@0,0（底部让出 60 导航条，顶部
+            // 状态栏却靠 LAYOUT_FULLSCREEN 盖在应用上）→ screenH − height = 60，
+            // 比 statusBars 的 32dp 还大，差额 ≤0 于是顶部一个像素都不补，首页的
+            // 搜索框与「推荐 / 排行」整条被车机信息栏压住。窗口 y=0 就说明顶部确实
+            // 没让位，必须按 statusBars 补满。
+            qreal qtInsetTop = qMax(0.0, static_cast<qreal>(window->y()));
             m_osSafeLeft = ai.left();
             m_osSafeRight = ai.right();
             // 横向「已让出」= 窗口没铺满屏宽（系统把窗口摆在挖孔右侧）
@@ -347,6 +385,12 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
                 m_osSafeTop = safeTop;
                 m_osSafeBottom = static_cast<qreal>(safeArea.bottom());
             }
+            dbgSafeTop = static_cast<qreal>(safeArea.top());
+            dbgSafeBottom = static_cast<qreal>(safeArea.bottom());
+            dbgSafeLeft = static_cast<qreal>(safeArea.left());
+            dbgSafeRight = static_cast<qreal>(safeArea.right());
+            // 注：dbgSafe* 是 Qt 的原始上报值（未被 IME 冻结影响），m_osSafeTop 才是生效值。
+            // 键盘弹出时两者会不一样，日志里正好能看出冻结有没有生效。
             qtInsetTop = qMax(qtInsetTop, m_osSafeTop);
             m_osSafeLeft = qMax(m_osSafeLeft, static_cast<qreal>(safeArea.left()));
             m_osSafeRight = qMax(m_osSafeRight, static_cast<qreal>(safeArea.right()));
@@ -367,6 +411,8 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
             const qreal missingTop = ai.top() - qtInsetTop;
             if (missingTop > 1.0)
                 t = qMin(missingTop, ai.top());   // 钳制，防挖孔并集偏高补过头
+            dbgQtTop = qtInsetTop;
+            dbgMissingTop = missingTop;
 
             const qreal missingLeft = m_osSafeLeft - qtInsetSide;
             if (missingLeft > 1.0)
@@ -385,6 +431,9 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
             const qreal missingBottom = ai.bottom() - qtInsetBottom;
             if (missingBottom > 1.0)
                 b = qMin(missingBottom, ai.bottom());
+            dbgQtBottom = qtInsetBottom;
+            dbgMissingBottom = missingBottom;
+            dbgQtSide = qtInsetSide;
             // 表面被 ROM 下移后 Qt 窗口高度不变，内容的底部那一截溢出到屏幕外——
             // 底部控件被裁就是它。补同等 inset，让外壳收回来。
             if (m_surfaceOffsetTop > 1.0)
@@ -427,15 +476,21 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
 
     // 窗口几何变化（旋转、分屏、键盘）单独留一行；旋转后系统栏状态有过渡期
     // （刚转过去的一瞬间 statusBars 可能报 0），延迟重查三次拿稳定值。
+    // 这一行是「系统到底给了多少位置」的起点，带 sdk 与 contentItem 实测几何：
+    // 车机上「窗口 660 高、屏幕 720」到底是底部让了 60 还是顶部让了 60，看 y 就知道。
     if (window && window->geometry() != m_lastGeom) {
         m_lastGeom = window->geometry();
         const QRect scr = window->screen() ? window->screen()->geometry() : QRect();
-        QQuickItem *c = window->contentItem();
-        qDebug("[安全区] geom: win=%d,%d %dx%d screen=%dx%d dpr=%.2f content=%d,%d %dx%d",
-               window->x(), window->y(), window->width(), window->height(),
-               scr.width(), scr.height(), window->devicePixelRatio(),
-               c ? int(c->x()) : -1, c ? int(c->y()) : -1,
-               c ? int(c->width()) : -1, c ? int(c->height()) : -1);
+        const QQuickItem *c = window->contentItem();
+        qInfo("[安全区] 窗口: %dx%d@%d,%d 屏幕=%dx%d dpr=%.2f "
+              "content=%.0fx%.0f@%.0f,%.0f sdk=%d",
+              window->width(), window->height(), window->x(), window->y(),
+              scr.width(), scr.height(), window->devicePixelRatio(),
+              c ? static_cast<double>(c->width()) : -1.0,
+              c ? static_cast<double>(c->height()) : -1.0,
+              c ? static_cast<double>(c->x()) : -1.0,
+              c ? static_cast<double>(c->y()) : -1.0,
+              int(QNativeInterface::QAndroidApplication::sdkVersion()));
         QPointer<QQuickWindow> guard(window);
         QTimer::singleShot(350, this, [this, guard] {
             if (guard)
@@ -465,13 +520,37 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     if (!s_firstInsetsLog && unchanged)
         return;
     s_firstInsetsLog = false;
-    qInfo("[安全区] win=%dx%d@%d,%d statusBarTop=%.1f osSafe(t=%.1f b=%.1f l=%.1f r=%.1f) "
-          "ime=%d surface(%.1f,%.1f) -> inset(l=%.1f t=%.1f r=%.1f b=%.1f)",
-          window ? int(window->width()) : -1, window ? int(window->height()) : -1,
-          window ? window->x() : -1, window ? window->y() : -1,
-          m_statusBarTop, m_osSafeTop, m_osSafeBottom, m_osSafeLeft, m_osSafeRight,
-          int(imeVisible), m_surfaceOffsetTop, m_surfaceOffsetLeft,
-          l, t, r, b);
+
+    // 顶部到底为什么补/不补，直接给结论：日志是车机现场唯一能拿到的证据，
+    // 让人（和下一次的我们）不用再反推公式。
+    QString topVerdict;
+    if (!dbgAi.valid) {
+        topVerdict = QStringLiteral("读不到 WindowInsets（窗口还没 attach 或被 ROM 拒绝）");
+    } else if (dbgAi.top() <= 0.5) {
+        topVerdict = QStringLiteral("系统没报顶部栏（车机自绘栏，交给 QML 兜底）");
+    } else if (t > 0.5) {
+        topVerdict = QStringLiteral("补 %.0fdp（系统报 %.0f，已让出 %.0f）")
+                             .arg(t).arg(dbgAi.top()).arg(dbgQtTop);
+    } else {
+        topVerdict = QStringLiteral("不补（系统报 %.0f，已让出 %.0f 已够）")
+                             .arg(dbgAi.top()).arg(dbgQtTop);
+    }
+
+    // ① 系统按类型上报了什么：状态栏 / 导航栏 / 挖孔分开打，
+    //    合并后的一个「32」看不出是哪条边，车机上恰好就是靠这个区分导航条与状态栏。
+    qInfo("[安全区] 上报: 状态栏(t=%.1f b=%.1f l=%.1f r=%.1f) 导航栏(t=%.1f b=%.1f l=%.1f r=%.1f) "
+          "挖孔(t=%.1f b=%.1f l=%.1f r=%.1f) Qt安全区(t=%.1f b=%.1f l=%.1f r=%.1f) "
+          "表面偏移(%.1f,%.1f) ime=%d",
+          dbgAi.sbT, dbgAi.sbB, dbgAi.sbL, dbgAi.sbR,
+          dbgAi.navT, dbgAi.navB, dbgAi.navL, dbgAi.navR,
+          dbgAi.ct, dbgAi.cb, dbgAi.cl, dbgAi.cr,
+          dbgSafeTop, dbgSafeBottom, dbgSafeLeft, dbgSafeRight,
+          m_surfaceOffsetTop, m_surfaceOffsetLeft, int(imeVisible));
+    // ② 差额与结论：缺口为负数 = 「已让出」比系统报的还多，这正是顶部一个像素都不补的特征。
+    qInfo("[安全区] 判定: 已让出(顶=%.1f 底=%.1f 侧=%.1f) 缺口(顶=%.1f 底=%.1f) "
+          "→ inset(l=%.1f t=%.1f r=%.1f b=%.1f) 顶部=%s",
+          dbgQtTop, dbgQtBottom, dbgQtSide, dbgMissingTop, dbgMissingBottom,
+          l, t, r, b, qUtf8Printable(topVerdict));
 
     m_insetLeft = l;
     m_insetTop = t;
@@ -516,6 +595,45 @@ bool PlatformAdapter::isAndroid() const
 #endif
 }
 
+QString PlatformAdapter::deviceSummary() const
+{
+    // 一行说清「什么机器、多大屏、什么系统、什么 Qt」。
+    // 车机现场拿不到 adb，日志是唯一证据；同一份安全区/布局代码在不同车上表现不同时，
+    // 第一件事就是确认屏幕 dp 尺寸、密度与物理英寸（后者决定车机模式）。
+    QString model = QStringLiteral("-"), brand = QStringLiteral("-");
+    QString manuf = QStringLiteral("-"), androidVer = QStringLiteral("-"), hw = QStringLiteral("-");
+    int sdk = -1;
+#if defined(Q_OS_ANDROID)
+    sdk = QNativeInterface::QAndroidApplication::sdkVersion();
+    const auto field = [](const char *cls, const char *name) {
+        QJniObject v = QJniObject::getStaticObjectField(cls, name, "Ljava/lang/String;");
+        return v.isValid() ? v.toString() : QStringLiteral("-");
+    };
+    model = field("android/os/Build", "MODEL");
+    brand = field("android/os/Build", "BRAND");
+    manuf = field("android/os/Build", "MANUFACTURER");
+    hw = field("android/os/Build", "HARDWARE");
+    androidVer = field("android/os/Build$VERSION", "RELEASE");
+#endif
+    QString screen = QStringLiteral("-");
+    qreal inches = 0;
+    if (const QScreen *s = QGuiApplication::primaryScreen()) {
+        const QRect g = s->geometry();
+        const QSizeF mm = s->physicalSize();
+        inches = std::hypot(mm.width(), mm.height()) / 25.4;
+        screen = QStringLiteral("%1x%2dp dpr=%3")
+                         .arg(g.width()).arg(g.height())
+                         .arg(s->devicePixelRatio(), 0, 'f', 2);
+    }
+    return QStringLiteral("[设备] %1 %2(%3) 硬件=%4 Android=%5(API %6) 架构=%7 Qt=%8 "
+                          "屏幕=%9 物理=%10in 车机模式=%11")
+            .arg(manuf, model, brand, hw, androidVer)
+            .arg(sdk)
+            .arg(QSysInfo::currentCpuArchitecture(), QString::fromLatin1(qVersion()), screen)
+            .arg(inches, 0, 'f', 1)
+            .arg(carMode() ? QStringLiteral("开") : QStringLiteral("关"));
+}
+
 bool PlatformAdapter::carMode() const
 {
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
@@ -537,7 +655,13 @@ bool PlatformAdapter::carMode() const
         return on;
     }
     const bool car = diagonalInches >= 7.0;
-    qInfo("[platform] 屏幕 %.1f 英寸 → 车机模式 %s", diagonalInches, car ? "开" : "关");
+    // 只打一次：carMode 是 CONSTANT 属性，QML 与启动流程会各读一次，
+    // 每次都打会让日志里出现两条一模一样、却看似不同的判定（排查时容易误读）。
+    static bool s_logged = false;
+    if (!s_logged) {
+        s_logged = true;
+        qInfo("[platform] 屏幕 %.1f 英寸 → 车机模式 %s", diagonalInches, car ? "开" : "关");
+    }
     return car;
 #else
     // 桌面交给窗口宽度判断（Main.qml 里的形态判定），不强制放大字号

@@ -33,16 +33,47 @@ ApplicationWindow {
 
     // 车机兜底：部分车机（比亚迪等）的状态栏由车机自己那层绘制并盖在应用窗口上，
     // WindowInsets 的 statusBars / 挖孔 / Qt safeArea 全报 0 —— 应用无从得知顶栏
-    // 被盖住了多少，首页顶部的搜索框与「推荐 / 排行」会被压掉一半。三类顶部值都
-    // 为 0 时补 48dp；手机/平板/模拟器至少会报 statusBarTop 或 osSafeTop，不会误命中。
+    // 被盖住了多少，首页顶部的搜索框与「推荐 / 排行」会被压掉一半，此时补 48dp。
+    // 手机/平板/模拟器至少会报 statusBarTop 或 osSafeTop，不会误命中。
+    //
+    // 只要系统报过状态栏高度（statusBarTop > 0），顶部让位就交给 C++ 的差额算法：
+    // 它按「窗口上沿 y」量实际让出了多少，报 32dp 就补 32dp（车机 1280x660@0,0 那台）；
+    // 已由 Qt safeArea 或 ROM 表面下移让出的，差额算作 0 不再补。这里再叠一层会把
+    // 后两种情形补成双份空白，所以一律返回 0。
+    //
     // 注意这里用原始 dp，不跟 uiScale 放大：系统栏不是界面元素。
-    readonly property bool carNoTopInset: mobile && Platform.isAndroid
-        && Platform.insetsReady
-        && Platform.insetTop <= 0 && Platform.osSafeTop <= 0
-        && Platform.cutoutTop <= 0 && Platform.statusBarTop <= 0
-    readonly property real carTopFallback: (carNoTopInset && !playerFullscreen) ? 48 : 0
+    readonly property real carTopFallback: {
+        if (!mobile || !Platform.isAndroid || playerFullscreen)
+            return 0
+        if (Platform.insetTop > 0 || Platform.osSafeTop > 0 || Platform.cutoutTop > 0)
+            return 0
+        if (Platform.statusBarTop > 0)
+            return 0
+        return Platform.insetsReady ? 48 : 0
+    }
     onCarTopFallbackChanged: if (carTopFallback > 0)
-        console.log("[安全区] 车机未上报顶部 inset，补 " + carTopFallback + "dp 兜底")
+        console.log("[安全区] 车机未上报任何顶部 inset，补 " + carTopFallback + "dp 兜底")
+
+    // 外壳实际让出的边距。抽成具名属性有两个用处：
+    //   1) ColumnLayout 的 anchors 与日志读同一份值，不会「绑的是一套、打的是另一套」；
+    //   2) 排障时能把「C++ 算出的 inset」「QML 落地值」两行对起来看 —— 车机现场
+    //      没有 adb，只能靠日志分清是「系统没报」「报了 C++ 没补」还是「补了 QML 没用上」。
+    readonly property real shellTop: (mobile && !playerFullscreen) ? Platform.insetTop : 0
+    readonly property real shellBottom: mobile && !playerFullscreen ? Platform.insetBottom : 0
+    readonly property real shellLeft: mobile ? Platform.insetLeft : 0
+    readonly property real shellRight: mobile ? Platform.insetRight : 0
+    // 内容区顶端到屏幕顶端的实际距离（= 顶部 padding + 外壳上边距）：被系统栏盖住时，
+    // 这个数会明显小于系统上报的状态栏高度。
+    readonly property real contentTop: (typeof window.topPadding === "undefined" ? 0
+                                                                               : window.topPadding)
+                                       + shellTop
+    onContentTopChanged: if (mobile)
+        console.log("[安全区] QML 落地: 内容顶端=" + Math.round(contentTop)
+                    + "dp（topPadding=" + Math.round(typeof window.topPadding === "undefined"
+                                                     ? 0 : window.topPadding)
+                    + " 外壳上边距=" + Math.round(shellTop)
+                    + " 车机兜底=" + Math.round(carTopFallback)
+                    + "）")
 
     // 旋转、进出分屏、软键盘显隐都会改安全区，系统不会主动通知 Qt，这里显式补一次。
     // 窗口尺寸变化覆盖了旋转与分屏；visible 变化覆盖「从后台回来」那一趟。
@@ -121,8 +152,8 @@ ApplicationWindow {
         // （SystemUi 手机路径），视频从 y=0 起与官方一致；topPadding 若照常让出
         // 状态栏高度，播放器/信息区整体下移一截，看起来就是「太靠下」。
         window.topPadding = Qt.binding(function() {
-            // carTopFallback 只在上面的三类顶部 inset 全为 0 时生效，
-            // 与 osSafeTop 不会叠加（两者互斥）。
+            // carTopFallback 只在顶部三类 inset 全为 0（顶部压根没让位）时才非 0，
+            // 与 osSafeTop 互斥，不会叠加出双倍空白。
             return (mobile && !playerFullscreen && !overlayImmersive)
                     ? (Platform.osSafeTop + carTopFallback) : 0
         })
@@ -324,10 +355,10 @@ ApplicationWindow {
         // 差额安全区（照 free_music_hunyuan 的外壳）：osSafe* 是 Qt 已让出的量
         // （走上面的 padding），inset* 是补齐缺口的部分（差额），两者相加 = 完整
         // 系统栏。横屏挖孔在左右、手势条在底，都由这里让开。
-        anchors.topMargin: (mobile && !playerFullscreen) ? Platform.insetTop : 0
-        anchors.bottomMargin: mobile && !playerFullscreen ? Platform.insetBottom : 0
-        anchors.leftMargin: mobile ? Platform.insetLeft : 0
-        anchors.rightMargin: mobile ? Platform.insetRight : 0
+        anchors.topMargin: window.shellTop
+        anchors.bottomMargin: window.shellBottom
+        anchors.leftMargin: window.shellLeft
+        anchors.rightMargin: window.shellRight
         spacing: 0
 
         TitleBar {

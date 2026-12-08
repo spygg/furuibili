@@ -39,9 +39,10 @@ class PlatformAdapter : public QObject
     Q_PROPERTY(qreal cutoutRight READ cutoutRight NOTIFY insetsChanged)
     Q_PROPERTY(qreal cutoutBottom READ cutoutBottom NOTIFY insetsChanged)
     Q_PROPERTY(bool hasCutout READ hasCutout NOTIFY insetsChanged)
-    // 系统状态栏的原始高度（dp），**不参与差额折抵**。车机常把状态栏画在自己那层，
-    // statusBars / 挖孔 / Qt safeArea 三类值全报 0，QML 只能靠这个值判断「系统其实
-    // 有顶部栏但没上报」，进而补一块兜底留白（见 Main.qml 的 carNoTopInset）。
+    // 系统状态栏的原始高度（dp），**不参与差额折抵**。用途有二：车机常把状态栏画在
+    // 自己那层、WindowInsets 全报 0 时，QML 靠它判断「系统其实有顶部栏但没上报」；
+    // 以及系统报了高度却没人让位（差额算法算出 0）时，QML 直接按它补（见 Main.qml
+    // 的 carTopFallback）。
     Q_PROPERTY(qreal statusBarTop READ statusBarTop NOTIFY insetsChanged)
     // 是否已经成功读到过一次 WindowInsets。启动瞬间所有值都是 0，不能把「还没读到」
     // 当成「车机没上报」，否则手机/平板启动时会先闪一下 48dp 兜底再回落。
@@ -66,6 +67,10 @@ public:
     QString osName() const;
     bool isAndroid() const;
     bool carMode() const;
+    // 设备指纹（型号 / 厂商 / Android 版本 / ABI / 屏幕 dp 尺寸 / 密度 / 物理英寸 / Qt 版本），
+    // 一行打进日志。车机现场没有 adb，日志第一行必须能说明「这是什么机器、多大屏」，
+    // 否则同一段安全区/布局代码在不同车上表现不同时无从判断。
+    QString deviceSummary() const;
 
     qreal insetLeft() const { return m_insetLeft; }
     qreal insetTop() const { return m_insetTop; }

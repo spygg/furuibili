@@ -175,10 +175,14 @@ int main(int argc, char *argv[])
     }
 
     // 车机模式按屏幕物理尺寸自动判定，设置页不再有手动开关
-    const bool autoCarMode = PlatformAdapter().carMode();
+    const PlatformAdapter platform;
+    const bool autoCarMode = platform.carMode();
     Theme::setInitialScale(autoCarMode ? 1.15 : 1.0);
     if (parser.isSet(themeOption))
         Theme::setInitialMode(parser.value(themeOption));
+    // 设备指纹放在日志最前面：车机现场没有 adb，拿到日志的第一件事是确认
+    // 「这是什么机器、多大屏、什么系统」，否则安全区/布局问题只能靠猜。
+    Logger::write(QStringLiteral("I"), platform.deviceSummary());
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[ui] 车机模式自动判定：%1").arg(autoCarMode ? QStringLiteral("开") : QStringLiteral("关")));
 
