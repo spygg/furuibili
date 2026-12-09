@@ -182,6 +182,12 @@ ApplicationWindow {
         const item = overlay.currentItem
         return overlay.visible && !!item && item.immersive === true
     }
+    // 覆盖层要不要跟外壳吃同一套安全区。
+    // 设置 / 登录 / 搜索这些页自己不做状态栏让位，覆盖层又不吃 ColumnLayout 的
+    // anchors（它是平级、直接铺满窗口），于是车机上 32dp 的自绘信息栏会压住设置页
+    // 顶栏 —— 首页已经让开了，设置页却还钻在信息栏下面。沉浸页（视频）例外：
+    // 那时 topPadding 已归零，由 PageVideo 自己按 statusBarTop 让开。
+    readonly property bool overlayNeedsInset: !playerFullscreen && !overlayImmersive
 
     // ---------------- 后台播放 ----------------
     // 关闭窗口：开着「后台播放」且系统托盘可用时，只隐藏窗口 —— 进程和播放器都还在，
@@ -611,8 +617,13 @@ ApplicationWindow {
         // 桌面无边框窗口：覆盖层要从标题栏下面开始，否则登录/设置页会把
         // 自绘标题栏一起盖住，窗口既不能拖也没有关闭按钮。
         // 视频全屏时标题栏已隐藏，覆盖层也跟着顶到窗口最上沿。
+        // 移动端再叠一层外壳安全区：覆盖层是窗口的平级项，拿不到 ColumnLayout
+        // 的 anchors.topMargin，不自己让就会钻到系统栏/车机信息栏下面（v1.3.20
+        // 首页修好、设置页仍被压住就是这个原因）。
         anchors.topMargin: (window.framed && !window.playerFullscreen)
-                           ? Theme.px(Theme.titleBarHeight) : 0
+                           ? Theme.px(Theme.titleBarHeight)
+                           : (window.overlayNeedsInset ? window.shellTop : 0)
+        anchors.bottomMargin: window.overlayNeedsInset ? window.shellBottom : 0
         // 必须有一个「基底」item：Qt 的 StackView 不会 pop 掉栈里最后一个元素，
         // 早期写成 initialItem: null 时 depth 只有 1，于是 pop() 静默失效 ——
         // 表现就是「所有页面的返回按钮都点不动」。基底是个空 Item，看不见也吃不到点击。
