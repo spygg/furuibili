@@ -404,8 +404,16 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
             // Qt 表面下移一个状态栏高度，Qt 自己不知道，差额算法若再补满就是双重让出。
             qtInsetTop = qMax(qtInsetTop, m_surfaceOffsetTop);
             qtInsetSide = qMax(qtInsetSide, m_surfaceOffsetLeft);
-            // 旧平台（API < 35）：表面已被系统下移 ai.top，全额折抵。
-            if (surfacePreOffset)
+            // 旧平台（API < 35）：一类 ROM 会替我们把整个 Qt 表面下移到状态栏下沿，
+            // 此时表面上已经让出了 ai.top，再补就是双份空白。
+            //
+            // 【v1.3.20 修正】折抵必须有实测证据：窗口 y / Qt safeArea / content view
+            // 实测原点 三者任一非 0。三者全 0 说明窗口确实从屏幕顶端 (0,0) 铺开 ——
+            // 我们自己（FuruiActivity）设了 LAYOUT_FULLSCREEN，系统栏是画在应用上面的
+            // 一层浮层。比亚迪 DiLink3.0（SDK 29、窗口 1280x660@0,0、状态栏报 32dp、
+            // 表面偏移 0）正是这种：之前无条件折抵 ai.top()，缺口算成 0，顶部一个像素
+            // 都不补，车机自绘信息栏直接压住首页顶栏与左侧导航第一颗图标。
+            if (surfacePreOffset && qtInsetTop > 1.0)
                 qtInsetTop = qMax(qtInsetTop, ai.top());
 
             const qreal missingTop = ai.top() - qtInsetTop;
@@ -529,11 +537,14 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     } else if (dbgAi.top() <= 0.5) {
         topVerdict = QStringLiteral("系统没报顶部栏（车机自绘栏，交给 QML 兜底）");
     } else if (t > 0.5) {
-        topVerdict = QStringLiteral("补 %.0fdp（系统报 %.0f，已让出 %.0f）")
-                             .arg(t).arg(dbgAi.top()).arg(dbgQtTop);
+        // QString::arg 不认 printf 的 %.0f，必须用 %1/%2 占位（否则日志里原样打出
+        // 「系统报 %.0f」，车机现场等于没有证据）。
+        topVerdict = QStringLiteral("补 %1dp（系统报 %2，已让出 %3）")
+                             .arg(t, 0, 'f', 0).arg(dbgAi.top(), 0, 'f', 0)
+                             .arg(dbgQtTop, 0, 'f', 0);
     } else {
-        topVerdict = QStringLiteral("不补（系统报 %.0f，已让出 %.0f 已够）")
-                             .arg(dbgAi.top()).arg(dbgQtTop);
+        topVerdict = QStringLiteral("不补（系统报 %1，已让出 %2 已够）")
+                             .arg(dbgAi.top(), 0, 'f', 0).arg(dbgQtTop, 0, 'f', 0);
     }
 
     // ① 系统按类型上报了什么：状态栏 / 导航栏 / 挖孔分开打，
