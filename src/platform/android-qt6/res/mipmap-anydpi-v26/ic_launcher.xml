@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标：底色与前景分开，启动器按自己的形状（圆/方/水滴）遮罩，
+     粉色铺满整个图标，不会再被垫一层白圆底把图案缩到 2/3。
+     前景是「白色电视 + 粉色镂空播放键」，占可见区（中心 72dp）的约 69%，
+     天线留有余量，任何遮罩形状都不会切到。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
