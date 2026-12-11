@@ -6,6 +6,7 @@ Item {
     property bool wide: false
     signal videoRequested(string bvid)
     signal settingsRequested()
+    signal supportRequested()
     signal loginRequested()
     signal downloadRequested()
     // 收藏 → 独立收藏页（收藏夹 / 视频 两个视图）
@@ -487,6 +488,7 @@ Item {
                     model: {
                         var items = [
                             { label: qsTr("设置"), hint: qsTr("画质 / 弹幕 / 更新"), action: "settings", icon: "assets/ic_setting.svg" },
+                            { label: qsTr("支持我"), hint: qsTr("请我喝杯咖啡"), action: "support", icon: "assets/ic_star.svg" },
                             { label: qsTr("关于福瑞哔哩"), hint: qsTr("Qt 6 + QML 客户端"), action: "settings", icon: "assets/logo.svg" }
                         ]
                         if (Account.loggedIn) {
@@ -513,7 +515,8 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             source: modelData.icon
                             size: Theme.px(17)
-                            color: modelData.action === "logout" ? Theme.pink : Theme.sub
+                            color: (modelData.action === "logout" || modelData.action === "support")
+                                   ? Theme.pink : Theme.sub
                         }
 
                         Text {
@@ -521,7 +524,8 @@ Item {
                             anchors.leftMargin: Theme.px(10)
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.label
-                            color: modelData.action === "logout" ? Theme.pinkDark : Theme.text
+                            color: (modelData.action === "logout" || modelData.action === "support")
+                                   ? Theme.pinkDark : Theme.text
                             font.pixelSize: Theme.px(13)
                         }
 
@@ -549,6 +553,8 @@ Item {
                             onClicked: {
                                 if (modelData.action === "logout")
                                     logoutDialog.open()
+                                else if (modelData.action === "support")
+                                    page.supportRequested()
                                 else
                                     page.settingsRequested()
                             }

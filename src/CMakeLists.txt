@@ -145,6 +145,15 @@ qt_add_executable(FuruiBilibili
     core/3rd/qrcodegen.cpp
 )
 
+# 支持我页的收款码：qrc 资源单独注册（qt_add_qml_module 的 RESOURCES 不会展开
+# .qrc 的内容，必须显式 qt_add_resources，前缀与 supportme/supportme.qrc 一致）
+qt_add_resources(FuruiBilibili "supportme"
+    PREFIX "/support"
+    FILES
+        supportme/wechatpay.jpg
+        supportme/aipay.jpg
+)
+
 target_include_directories(FuruiBilibili PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core")
@@ -199,6 +208,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageVideo.qml
         ui/qml/PageLogin.qml
         ui/qml/PageSettings.qml
+        ui/qml/PageSupportMe.qml
         ui/qml/PageDownload.qml
         ui/qml/PageFavorites.qml
     RESOURCES

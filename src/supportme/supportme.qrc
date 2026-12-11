@@ -1,0 +1,8 @@
+<RCC>
+    <!-- 资源由 src/CMakeLists.txt 的 qt_add_resources(FuruiBilibili "supportme") 注册，
+         这里保留同样的内容仅作说明；alias 与 CMake 生成的一致（带 supportme/ 子目录）。 -->
+    <qresource prefix="/support">
+        <file alias="supportme/wechatpay.jpg">wechatpay.jpg</file>
+        <file alias="supportme/aipay.jpg">aipay.jpg</file>
+    </qresource>
+</RCC>

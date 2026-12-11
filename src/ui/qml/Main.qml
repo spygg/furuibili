@@ -284,6 +284,13 @@ ApplicationWindow {
         overlay.push(settingsComponent, {})
     }
 
+    // 支持我：作者收款码（微信 / 支付宝），从「我的」页进入
+    function openSupportMe() {
+        overlayTitle = qsTr("支持我")
+        console.log("[nav] 打开支持我，depth=" + overlay.depth)
+        overlay.push(supportComponent, {})
+    }
+
     function openLogin() {
         overlayTitle = Account.loggedIn ? qsTr("账号") : qsTr("登录")
         console.log("[nav] 打开登录，depth=" + overlay.depth)
@@ -571,6 +578,7 @@ ApplicationWindow {
                             wide: window.wide
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                             onSettingsRequested: window.openSettings()
+                            onSupportRequested: window.openSupportMe()
                             onLoginRequested: window.openLogin()
                             // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
                             onDownloadRequested: window.openDownloads()
@@ -704,6 +712,17 @@ ApplicationWindow {
         PageSettings {
             onBackRequested: {
                 console.log("[nav] 设置页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
+        }
+    }
+
+    Component {
+        id: supportComponent
+        PageSupportMe {
+            wide: window.wide
+            onBackRequested: {
+                console.log("[nav] 支持我页返回，depth=" + overlay.depth)
                 overlay.pop()
             }
         }
