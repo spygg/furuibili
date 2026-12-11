@@ -136,6 +136,8 @@ qt_add_executable(FuruiBilibili
     core/danmaku.cpp
     core/downloadmanager.h
     core/downloadmanager.cpp
+    core/feedbackmanager.h
+    core/feedbackmanager.cpp
     core/ffmpegmuxer.h
     core/ffmpegmuxer.cpp
     core/variantlistmodel.h
@@ -209,6 +211,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/PageLogin.qml
         ui/qml/PageSettings.qml
         ui/qml/PageSupportMe.qml
+        ui/qml/PageFeedback.qml
         ui/qml/PageDownload.qml
         ui/qml/PageFavorites.qml
     RESOURCES

@@ -291,6 +291,15 @@ ApplicationWindow {
         overlay.push(supportComponent, {})
     }
 
+    // 意见反馈：正文 + 可选照片 + 可选最近日志，走系统邮件应用
+    function openFeedback() {
+        overlayTitle = qsTr("意见反馈")
+        console.log("[nav] 打开意见反馈，depth=" + overlay.depth)
+        // 每次进入都是一张干净的表单：上次未发出去的照片不该跟着进新反馈
+        Feedback.clearPhotos()
+        overlay.push(feedbackComponent)
+    }
+
     function openLogin() {
         overlayTitle = Account.loggedIn ? qsTr("账号") : qsTr("登录")
         console.log("[nav] 打开登录，depth=" + overlay.depth)
@@ -579,6 +588,7 @@ ApplicationWindow {
                             onVideoRequested: (bvid) => window.openVideo(bvid)
                             onSettingsRequested: window.openSettings()
                             onSupportRequested: window.openSupportMe()
+                            onFeedbackRequested: window.openFeedback()
                             onLoginRequested: window.openLogin()
                             // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
                             onDownloadRequested: window.openDownloads()
@@ -723,6 +733,17 @@ ApplicationWindow {
             wide: window.wide
             onBackRequested: {
                 console.log("[nav] 支持我页返回，depth=" + overlay.depth)
+                overlay.pop()
+            }
+        }
+    }
+
+    Component {
+        id: feedbackComponent
+        PageFeedback {
+            wide: window.wide
+            onBackRequested: {
+                console.log("[nav] 意见反馈页返回，depth=" + overlay.depth)
                 overlay.pop()
             }
         }

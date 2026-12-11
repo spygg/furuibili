@@ -1,5 +1,6 @@
 package cn.furui.bilibili;
 
+import android.content.Intent;
 import android.os.Bundle;
 
 import org.qtproject.qt.android.bindings.QtActivity;
@@ -16,8 +17,16 @@ public class FuruiActivity extends QtActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         SystemUi.prepare(this);
+        // 意见反馈选图要用 startActivityForResult，必须拿到真正的 Activity
+        FeedbackHelper.setActivity(this);
         super.onCreate(savedInstanceState);
         SystemUi.setup(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        FeedbackHelper.setActivity(null);
+        super.onDestroy();
     }
 
     @Override
@@ -31,5 +40,12 @@ public class FuruiActivity extends QtActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus)
             SystemUi.setup(this);
+    }
+
+    // 意见反馈选照片的返回结果（FeedbackHelper 只认自己的 requestCode）
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        FeedbackHelper.onActivityResult(requestCode, resultCode, data);
     }
 }

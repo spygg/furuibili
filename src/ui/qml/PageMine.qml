@@ -7,6 +7,7 @@ Item {
     signal videoRequested(string bvid)
     signal settingsRequested()
     signal supportRequested()
+    signal feedbackRequested()
     signal loginRequested()
     signal downloadRequested()
     // 收藏 → 独立收藏页（收藏夹 / 视频 两个视图）
@@ -489,6 +490,7 @@ Item {
                         var items = [
                             { label: qsTr("设置"), hint: qsTr("画质 / 弹幕 / 更新"), action: "settings", icon: "assets/ic_setting.svg" },
                             { label: qsTr("支持我"), hint: qsTr("请我喝杯咖啡"), action: "support", icon: "assets/ic_star.svg" },
+                            { label: qsTr("意见反馈"), hint: qsTr("问题 / 建议 / 截图"), action: "feedback", icon: "assets/ic_message.svg" },
                             { label: qsTr("关于福瑞哔哩"), hint: qsTr("Qt 6 + QML 客户端"), action: "settings", icon: "assets/logo.svg" }
                         ]
                         if (Account.loggedIn) {
@@ -555,6 +557,8 @@ Item {
                                     logoutDialog.open()
                                 else if (modelData.action === "support")
                                     page.supportRequested()
+                                else if (modelData.action === "feedback")
+                                    page.feedbackRequested()
                                 else
                                     page.settingsRequested()
                             }
