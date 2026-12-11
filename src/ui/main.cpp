@@ -92,6 +92,8 @@ int main(int argc, char *argv[])
     QCommandLineOption loginOption(QStringLiteral("login"), QStringLiteral("打开登录页"));
     QCommandLineOption webLoginOption(QStringLiteral("weblogin"),
                                       QStringLiteral("打开登录页并直接进入内置网页登录（排障用）"));
+    QCommandLineOption feedbackOption(QStringLiteral("feedback"),
+                                       QStringLiteral("打开意见反馈页"));
     QCommandLineOption fsOption(QStringLiteral("fullscreen"),
                                 QStringLiteral("视频页直接进入全屏（配合 --shot 做全屏回归）"));
     QCommandLineOption maxOption(QStringLiteral("max"), QStringLiteral("窗口最大化启动"));
@@ -128,7 +130,7 @@ int main(int argc, char *argv[])
                                        QStringLiteral("合并两段本地 DASH 分片后退出（video|audio|out）"),
                                        QStringLiteral("paths"));
     parser.addOptions({shotOption, sizeOption, tabOption, videoOption, settingsOption,
-                       loginOption, webLoginOption, fsOption, maxOption, themeOption,
+                       loginOption, webLoginOption, feedbackOption, fsOption, maxOption, themeOption,
                        favoritesOption, downloadOption, delayOption, logOption, apiPortOption,
                        apiTokenOption, pwdOption, resetOption, updateCheckOption,
                        updateManifestOption, mergeTestOption});
@@ -350,6 +352,9 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(webLoginOption))
         QMetaObject::invokeMethod(root, "openWebLogin");
+
+    if (parser.isSet(feedbackOption))
+        QMetaObject::invokeMethod(root, "openFeedback");
 
     if (parser.isSet(favoritesOption))
         QMetaObject::invokeMethod(root, "openFavorites");
