@@ -276,12 +276,10 @@ if(NOT _bili_ff_cc)
 endif()
 
 message(STATUS "内置 FFmpeg：configure 阶段自编译（${_bili_ff_tag}）→ ${_bili_ff_prefix_cmake}")
+# execute_process 没有 ENVIRONMENT 选项（只有 add_test 才有），
+# 环境变量用「cmake -E env」前缀传给子进程（与上面的 Android 分支一致）。
 execute_process(
-    COMMAND "${_bili_ff_sh}" "${_bili_ff_script_cmake}"
-    RESULT_VARIABLE _bili_ff_result
-    OUTPUT_VARIABLE _bili_ff_out
-    ERROR_VARIABLE _bili_ff_err
-    ENVIRONMENT
+    COMMAND "${CMAKE_COMMAND}" -E env
         # Windows 上 Git Bash 默认创建真符号链接，普通用户没有 SeCreateSymbolicLink
         # 权限时 FFmpeg configure 的探测会报 "Operation not permitted"。
         # winsymlinks:lnk 让它退化成 .lnk，configure 与 make 都能继续。
@@ -294,6 +292,10 @@ execute_process(
         "FURUI_FFMPEG_CC=${_bili_ff_cc}"
         "FURUI_FFMPEG_STAMP_FILE=${_bili_ff_stamp_cmake}"
         "${_bili_ff_reconfigure_env}"
+        "${_bili_ff_sh}" "${_bili_ff_script_cmake}"
+    RESULT_VARIABLE _bili_ff_result
+    OUTPUT_VARIABLE _bili_ff_out
+    ERROR_VARIABLE _bili_ff_err
 )
 if(NOT _bili_ff_result EQUAL 0)
     message(WARNING "内置 FFmpeg 编译失败（DASH 合并将不可用）：\n${_bili_ff_out}\n${_bili_ff_err}")
