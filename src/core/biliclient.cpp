@@ -2569,6 +2569,48 @@ void BiliClient::loadVideo(const QString &bvid)
     });
 }
 
+void BiliClient::resolveCastUrl(const QString &bvid, qint64 cid)
+{
+    // DLNA 的 SetAVTransportURI 只收一个 URI：DASH 的音画分离轨没法在电视上同步，
+    // 所以这里强制 fnval=1 拿音视频一体的 MP4（单文件最高 720P）。
+    QUrlQuery params;
+    params.addQueryItem(QStringLiteral("bvid"), bvid);
+    params.addQueryItem(QStringLiteral("cid"), QString::number(cid));
+    params.addQueryItem(QStringLiteral("qn"), QStringLiteral("64"));
+    params.addQueryItem(QStringLiteral("fnval"), QStringLiteral("1"));
+    params.addQueryItem(QStringLiteral("fnver"), QStringLiteral("0"));
+    params.addQueryItem(QStringLiteral("fourk"), QStringLiteral("0"));
+    const QString url = QStringLiteral("%1%2?%3")
+                            .arg(kApiHome)
+                            .arg(kPlayUrlPath, params.toString(QUrl::FullyEncoded));
+
+    getJson(url,
+            [this](const QJsonObject &doc) {
+                const QJsonArray durl = doc.value(QStringLiteral("data"))
+                                            .toObject()
+                                            .value(QStringLiteral("durl"))
+                                            .toArray();
+                if (durl.isEmpty()) {
+                    emit errorOccurred(QStringLiteral("投屏失败：当前视频没有可投的单文件流"));
+                    return;
+                }
+                const QString raw = durl.first().toObject()
+                                        .value(QStringLiteral("url"))
+                                        .toString();
+                // B 站 CDN 要 Referer，电视直连会被拒；必须走 MediaProxy 的局域网地址
+                const QString lan = m_proxy ? m_proxy->lanUrl(raw) : raw;
+                if (lan.isEmpty()) {
+                    emit errorOccurred(
+                        QStringLiteral("投屏失败：拿不到局域网地址，请检查设备是否在同一 Wi-Fi"));
+                    return;
+                }
+                emit castUrlResolved(lan);
+            },
+            [this](const QString &message) {
+                emit errorOccurred(QStringLiteral("投屏取流失败：%1").arg(message));
+            });
+}
+
 void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
 {
     m_playLoading = true;

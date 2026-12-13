@@ -9,6 +9,8 @@ Item {
     property real durMs: 0
     property bool danmakuOn: true
     property bool fullscreen: false
+    // 投屏进行中：投屏图标常亮
+    property bool casting: false
     property string title: ""
     property string qualityName: "720P"
     property bool controlsVisible: true
@@ -30,6 +32,7 @@ Item {
     signal loopClicked()
     signal fullscreenClicked()
     signal backClicked()
+    signal castClicked()
 
     opacity: controlsVisible ? 1 : 0
     visible: opacity > 0.01
@@ -300,6 +303,20 @@ Item {
                         font.pixelSize: Theme.px(11)
                     }
                     MouseArea { anchors.fill: parent; onClicked: bar.qualityClicked() }
+                }
+
+                Item {
+                    width: Theme.px(34)
+                    height: Theme.px(30)
+                    Glyph {
+                        anchors.centerIn: parent
+                        source: "assets/ic_cast.svg"
+                        size: Theme.px(19)
+                        // 已连上电视就常亮，一眼能看出当前在投屏
+                        color: bar.casting ? Theme.pink : "white"
+                        opacity: bar.casting ? 1.0 : 0.9
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: bar.castClicked() }
                 }
 
                 Item {

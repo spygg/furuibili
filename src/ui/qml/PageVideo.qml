@@ -266,10 +266,27 @@ Item {
             player.source = result.url
         }
 
+        function onCastUrlResolved(url) {
+            // 局域网地址拿到后才推给电视，没连设备就别白取流
+            if (!Cast.connected) {
+                page.showToast(qsTr("请先选择投屏设备"))
+                return
+            }
+            var title = page.info && page.info.title ? page.info.title : ""
+            Cast.cast(url, title)
+        }
+
         function onDanmakuReady(items) {
             page.danmakuItems = items
         }
 
+        function onErrorOccurred(message) {
+            page.showToast(message)
+        }
+    }
+
+    Connections {
+        target: Cast
         function onErrorOccurred(message) {
             page.showToast(message)
         }
@@ -775,6 +792,7 @@ Item {
             fullscreen: page.fullscreen
             title: page.wide || page.fullscreen ? (page.info.title || "") : ""
             qualityName: page.qualityName
+            casting: Cast.connected
             controlsVisible: page.controlsVisible
             showQuality: true
             // 全屏是沉浸式（系统栏被隐藏），此时只剩挖孔还在挡视线：
@@ -794,6 +812,7 @@ Item {
             onToggleDanmaku: Settings.danmakuEnabled = !Settings.danmakuEnabled
             onLoopClicked: page.cyclePlayMode()
             onQualityClicked: qualityPopup.open()
+            onCastClicked: castPopup.openWith()
             onFullscreenClicked: page.toggleFullscreen()
             onBackClicked: page.toggleFullscreen()
         }
@@ -1490,6 +1509,271 @@ Item {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 投屏面板：扫描 DLNA 设备 → 连接 → 把当前视频推到电视
+    Popup {
+        id: castPopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(40), (page.height - height) / 2)
+        width: Math.min(Theme.px(360), page.width - Theme.px(24))
+        height: Math.min(Theme.px(440), page.height - Theme.px(80))
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        function openWith() {
+            open()
+            if (!Cast.connected)
+                Cast.startScan()
+        }
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            anchors.fill: parent
+            anchors.margins: Theme.px(16)
+            spacing: Theme.px(12)
+
+            // 标题 + 关闭
+            Item {
+                width: parent.width
+                height: Theme.px(26)
+                Text {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("投屏到电视")
+                    color: Theme.text
+                    font.pixelSize: Theme.px(15)
+                    font.bold: true
+                }
+                Text {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(20)
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: castPopup.close()
+                    }
+                }
+            }
+
+            // 已连接：显示目标设备和状态
+            Rectangle {
+                width: parent.width
+                height: Theme.px(52)
+                radius: Theme.px(8)
+                color: Theme.bg
+                visible: Cast.connected
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(12)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(2)
+                    Text {
+                        text: qsTr("已连接：") + Cast.deviceName
+                        color: Theme.text
+                        font.pixelSize: Theme.px(13)
+                        font.bold: true
+                    }
+                    Text {
+                        text: Cast.playbackState || qsTr("准备就绪")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(11)
+                    }
+                }
+            }
+
+            // 未连接：扫描状态 + 设备列表
+            Column {
+                width: parent.width
+                spacing: Theme.px(8)
+                visible: !Cast.connected
+
+                Text {
+                    width: parent.width
+                    text: Cast.scanning ? qsTr("正在搜索电视 / 盒子…") : Cast.statusText
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(11)
+                    wrapMode: Text.Wrap
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: Theme.px(34)
+                    radius: Theme.px(6)
+                    color: Theme.pink
+                    visible: !Cast.scanning
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("重新扫描")
+                        color: "white"
+                        font.pixelSize: Theme.px(12)
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: Cast.startScan()
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: Theme.px(6)
+                    Repeater {
+                        model: Cast.devices
+                        delegate: Rectangle {
+                            width: parent.width
+                            height: Theme.px(52)
+                            radius: Theme.px(6)
+                            color: area.containsMouse ? Theme.bg : "transparent"
+                            border.width: 1
+                            border.color: Theme.line
+                            Column {
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.px(12)
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Theme.px(2)
+                                Text {
+                                    text: modelData.name
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(13)
+                                }
+                                Text {
+                                    text: modelData.host + (modelData.model ? (" · " + modelData.model) : "")
+                                    color: Theme.faint
+                                    font.pixelSize: Theme.px(10)
+                                }
+                            }
+                            MouseArea {
+                                id: area
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: {
+                                    Cast.connectToDevice(index)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 已连接：投屏控制
+            Column {
+                width: parent.width
+                spacing: Theme.px(10)
+                visible: Cast.connected
+
+                Rectangle {
+                    width: parent.width
+                    height: Theme.px(40)
+                    radius: Theme.px(6)
+                    color: Theme.pink
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("把当前视频投上去（720P）")
+                        color: "white"
+                        font.pixelSize: Theme.px(13)
+                        font.bold: true
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (page.bvid && page.currentPage)
+                                Bili.resolveCastUrl(page.bvid, page.currentPage.cid)
+                            else
+                                page.showToast(qsTr("当前视频还不能投屏"))
+                        }
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: Theme.px(8)
+                    Repeater {
+                        model: [
+                            { label: qsTr("播放"), action: "play" },
+                            { label: qsTr("暂停"), action: "pause" },
+                            { label: qsTr("停止"), action: "stop" }
+                        ]
+                        delegate: Rectangle {
+                            width: (parent.width - Theme.px(16)) / 3
+                            height: Theme.px(34)
+                            radius: Theme.px(6)
+                            border.width: 1
+                            border.color: Theme.line
+                            color: Theme.bg
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                color: Theme.text
+                                font.pixelSize: Theme.px(12)
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: {
+                                    if (modelData.action === "play") Cast.play()
+                                    else if (modelData.action === "pause") Cast.pause()
+                                    else Cast.stop()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: Theme.px(8)
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("音量")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(12)
+                    }
+                    Slider {
+                        width: parent.width - Theme.px(70)
+                        anchors.verticalCenter: parent.verticalCenter
+                        from: 0
+                        to: 100
+                        stepSize: 1
+                        value: Cast.volume >= 0 ? Cast.volume : 50
+                        onMoved: Cast.setVolume(Math.round(value))
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: Theme.px(34)
+                    radius: Theme.px(6)
+                    border.width: 1
+                    border.color: Theme.line
+                    color: "transparent"
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("断开投屏")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(12)
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: Cast.disconnectDevice()
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width
+                text: Cast.statusText
+                color: Theme.faint
+                font.pixelSize: Theme.px(10)
+                wrapMode: Text.Wrap
             }
         }
     }

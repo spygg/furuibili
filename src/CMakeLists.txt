@@ -138,6 +138,8 @@ qt_add_executable(FuruiBilibili
     core/downloadmanager.cpp
     core/feedbackmanager.h
     core/feedbackmanager.cpp
+    core/castmanager.h
+    core/castmanager.cpp
     core/ffmpegmuxer.h
     core/ffmpegmuxer.cpp
     core/variantlistmodel.h
@@ -224,6 +226,7 @@ qt_add_qml_module(FuruiBilibili
         ui/qml/assets/ic_play.svg
         ui/qml/assets/ic_pause.svg
         ui/qml/assets/ic_fullscreen.svg
+        ui/qml/assets/ic_cast.svg
         ui/qml/assets/ic_danmaku.svg
         ui/qml/assets/ic_setting.svg
         ui/qml/assets/ic_history.svg

@@ -1,12 +1,15 @@
 #include "mediaproxy.h"
 
+#include <QDebug>
 #include <QHostAddress>
 #include <QList>
+#include <QNetworkInterface>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
 #include <QTcpSocket>
 #include <QUrl>
+#include <QUuid>
 
 #include <algorithm>
 #include <memory>
@@ -36,6 +39,74 @@ MediaProxy::~MediaProxy()
     m_server.close();
 }
 
+QString MediaProxy::localIpAddress()
+{
+    const auto ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &iface : ifaces) {
+        if (!(iface.flags() & QNetworkInterface::IsUp)
+            || !(iface.flags() & QNetworkInterface::IsRunning)
+            || (iface.flags() & QNetworkInterface::IsLoopBack))
+            continue;
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            const QHostAddress addr = entry.ip();
+            if (addr.protocol() != QAbstractSocket::IPv4Protocol)
+                continue;
+            // 169.254 是没拿到 DHCP 时的链路本地地址，电视够不到
+            if (addr.isLoopback() || addr.toString().startsWith(QStringLiteral("169.254.")))
+                continue;
+            return addr.toString();
+        }
+    }
+    return QString();
+}
+
+bool MediaProxy::enableLanMode()
+{
+    if (m_lanMode && m_server.serverAddress() == QHostAddress::AnyIPv4)
+        return true;
+    const int port = m_port;
+    m_server.close();
+    if (!m_server.listen(QHostAddress::AnyIPv4, port)) {
+        // 扩失败就退回本地，别把已有播放能力一起弄丢
+        m_server.listen(QHostAddress::LocalHost, port);
+        qWarning("[cast] 代理未能监听局域网，投屏地址不可用");
+        return false;
+    }
+    m_port = m_server.serverPort();
+    m_lanMode = true;
+    qInfo("[cast] 媒体代理已开放局域网 %s:%d", qUtf8Printable(localIpAddress()), m_port);
+    return true;
+}
+
+QString MediaProxy::lanAddress() const
+{
+    return localIpAddress();
+}
+
+QString MediaProxy::lanUrl(const QString &remoteUrl)
+{
+    if (remoteUrl.isEmpty() || m_port == 0)
+        return remoteUrl;
+    const QString ip = localIpAddress();
+    if (ip.isEmpty())
+        return QString();
+    if (!enableLanMode())
+        return QString();
+
+    auto it = m_reverse.constFind(remoteUrl);
+    if (it != m_reverse.constEnd())
+        return QStringLiteral("http://%1:%2/m/%3").arg(ip).arg(m_port).arg(it.value());
+
+    // 投屏专用 token 用 UUID：局域网里随便扫端口就能拿到递增数字，
+    // 那样等于把本机的代理开放给了整段 Wi-Fi。
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_urls.insert(token, remoteUrl);
+    m_reverse.insert(remoteUrl, token);
+    m_tokenOrder.append(token);
+    pruneTokens();
+    return QStringLiteral("http://%1:%2/m/%3").arg(ip).arg(m_port).arg(token);
+}
+
 QString MediaProxy::localUrl(const QString &remoteUrl)
 {
     if (remoteUrl.isEmpty() || m_port == 0)
@@ -45,16 +116,16 @@ QString MediaProxy::localUrl(const QString &remoteUrl)
     if (it != m_reverse.constEnd())
         return QStringLiteral("http://127.0.0.1:%1/m/%2").arg(m_port).arg(it.value());
 
-    const QString token = QString::number(++m_counter);
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_urls.insert(token, remoteUrl);
     m_reverse.insert(remoteUrl, token);
+    m_tokenOrder.append(token);
     pruneTokens();
     return QStringLiteral("http://127.0.0.1:%1/m/%2").arg(m_port).arg(token);
 }
 
 // 代理表只增不减：一集视频两次解析就是两条，追一下午剧这张表会一直涨。
-// token 是递增数字，把最老的一批丢掉即可；正在播放的视频刚解析过，
-// 一定落在最新的一批里，不会把还在播的流地址删掉。
+// 按插入顺序丢最老的一批；正在播放的视频刚解析过，一定落在最新的一批里。
 void MediaProxy::pruneTokens()
 {
     constexpr int kMaxTokens = 512;
@@ -62,15 +133,9 @@ void MediaProxy::pruneTokens()
     if (m_urls.size() <= kMaxTokens)
         return;
 
-    QList<qulonglong> tokens;
-    tokens.reserve(m_urls.size());
-    for (auto it = m_urls.constBegin(); it != m_urls.constEnd(); ++it)
-        tokens.append(it.key().toULongLong());
-    std::sort(tokens.begin(), tokens.end());
-
-    const int drop = tokens.size() - kKeepTokens;
+    const int drop = m_tokenOrder.size() - kKeepTokens;
     for (int i = 0; i < drop; ++i) {
-        const QString key = QString::number(tokens.at(i));
+        const QString key = m_tokenOrder.takeFirst();
         const QString url = m_urls.take(key);
         if (!url.isEmpty())
             m_reverse.remove(url);

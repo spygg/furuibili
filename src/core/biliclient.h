@@ -185,6 +185,7 @@ public:
     Q_INVOKABLE void loadPopular(int page = 1);
     Q_INVOKABLE void loadVideo(const QString &bvid);
     Q_INVOKABLE void resolvePlay(const QString &bvid, qint64 cid, int qn = 0);
+    Q_INVOKABLE void resolveCastUrl(const QString &bvid, qint64 cid);
     Q_INVOKABLE void loadComments(qint64 aid, int page = 1, int sort = 2);
     Q_INVOKABLE void loadDanmaku(qint64 cid);
 
@@ -251,6 +252,9 @@ signals:
 
     void videoReady(const QVariantMap &info);
     void playResolved(const QVariantMap &result);
+    // 投屏专用：单文件（MP4）地址，已经过 MediaProxy 转成局域网可访问地址。
+    // DLNA 的 AVTransport 只接受一个 URI，DASH 的音画双轨没法同步推给电视。
+    void castUrlResolved(const QString &url);
     void danmakuReady(const QVariantList &items);
     void searchFinished(int page);
     void errorOccurred(const QString &message);

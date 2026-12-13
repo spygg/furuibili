@@ -18,6 +18,7 @@
 #include "core/audiogate.h"
 #include "core/biliclient.h"
 #include "core/downloadmanager.h"
+#include "core/castmanager.h"
 #include "core/feedbackmanager.h"
 #include "core/ffmpegmuxer.h"
 #include "core/imageprovider.h"
@@ -240,6 +241,7 @@ int main(int argc, char *argv[])
     context->setContextProperty(QStringLiteral("Log"), Logger::instance());
     // 意见反馈：正文 + 照片 + 可选最近日志，走系统邮件应用
     context->setContextProperty(QStringLiteral("Feedback"), FeedbackManager::instance());
+    context->setContextProperty(QStringLiteral("Cast"), CastManager::instance());
     context->setContextProperty(QStringLiteral("Tray"), TrayController::instance());
     context->setContextProperty(QStringLiteral("AppVersion"),
                                 QString::fromUtf8(FURUI_APP_VERSION));

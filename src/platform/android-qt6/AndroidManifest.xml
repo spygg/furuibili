@@ -9,6 +9,9 @@
          对一个纯播放器来说是多余且吓人的授权项。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 投屏：SSDP 靠 UDP 组播发现电视，Android 上必须先拿到 MulticastLock
+         才能收到 239.255.255.250:1900 的响应（见 CastHelper.java）。 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 后台播放前台服务 + MediaSession：系统据此在状态栏挖孔区渲染媒体胶囊

@@ -23,6 +23,13 @@ public:
     Q_INVOKABLE QString localUrl(const QString &remoteUrl);
     Q_INVOKABLE int port() const { return m_port; }
 
+    // 投屏用：把监听地址扩到 0.0.0.0，并给出电视能访问的局域网地址。
+    // token 是随机 UUID（不是递增数字），避免局域网里被人顺手猜到。
+    Q_INVOKABLE bool enableLanMode();
+    Q_INVOKABLE QString lanUrl(const QString &remoteUrl);
+    Q_INVOKABLE QString lanAddress() const;
+    static QString localIpAddress();
+
     static QByteArray userAgent();
 
 private:
@@ -35,6 +42,8 @@ private:
     QNetworkAccessManager m_nam;
     QHash<QString, QString> m_urls;    // token -> 远端地址
     QHash<QString, QString> m_reverse; // 远端地址 -> token
+    QStringList m_tokenOrder;          // 插入顺序，prune 用（token 已不是数字）
     quint64 m_counter = 0;
     int m_port = 0;
+    bool m_lanMode = false;
 };
