@@ -43,7 +43,9 @@ ApplicationWindow {
     //
     // 注意这里用原始 dp，不跟 uiScale 放大：系统栏不是界面元素。
     readonly property real carTopFallback: {
-        if (!mobile || !Platform.isAndroid || playerFullscreen)
+        // 只在车机形态启用：手机全屏旋转的过渡期 WindowInsets 会短暂全报 0，
+        // 若不加形态限制会误命中「车机自绘栏」兜底，首页顶上凭空多出 48dp 空白。
+        if (!mobile || !Platform.isAndroid || !Platform.carMode || playerFullscreen)
             return 0
         if (Platform.insetTop > 0 || Platform.osSafeTop > 0 || Platform.cutoutTop > 0)
             return 0

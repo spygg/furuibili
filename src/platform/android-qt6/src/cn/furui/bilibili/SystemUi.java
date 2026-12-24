@@ -2,6 +2,7 @@ package cn.furui.bilibili;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -65,8 +66,8 @@ public class SystemUi {
      */
     private static volatile Boolean sUseSystemFit = null;
 
-    /** 返回 null 表示 insets 还没就绪，无法判定。 */
-    private static Boolean detectCarLike(Window window) {
+    /** 返回 null 表示当前状态不能判定（insets 未就绪或正处于全屏播放），延后重试。 */
+    private static Boolean detectCarLike(Window window, Activity activity) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
             return Boolean.FALSE; // API 30 以下没有 fit 开关，走 legacy 差额算法
         try {
@@ -76,7 +77,15 @@ public class SystemUi {
                 return null;
             final int top = root.getInsets(android.view.WindowInsets.Type.statusBars()).top;
             final int bottom = root.getInsets(android.view.WindowInsets.Type.systemBars()).bottom;
-            return (top == 0 && bottom == 0) ? Boolean.TRUE : Boolean.FALSE;
+            if (top > 0 || bottom > 0)
+                return Boolean.FALSE; // 明确是手机/平板，永久锁定
+            // 全屏播放时系统栏被隐藏，insets 全 0 是暂时现象，不能据此误判成车机：
+            // 一旦误判，setDecorFitsSystemWindows(true) 会永久改变首页布局。
+            if ((window.getAttributes().flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0)
+                return null;
+            if (activity.getRequestedOrientation() == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+                return null;
+            return Boolean.TRUE;
         } catch (Exception e) {
             Log.w(TAG, "detectCarLike failed", e);
             return Boolean.FALSE; // 读不到按手机路径走，保守
@@ -88,7 +97,7 @@ public class SystemUi {
         if (window == null)
             return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sUseSystemFit == null)
-            sUseSystemFit = detectCarLike(window);
+            sUseSystemFit = detectCarLike(window, activity);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Boolean.TRUE.equals(sUseSystemFit)) {
             // 照福瑞音乐（FuruiActivity.setupTransparentStatusBar）：R+ 的官方开关让
             // 系统自动把窗口 fit 到系统栏之下。车机的自绘状态栏不通过 WindowInsets
@@ -334,6 +343,89 @@ public class SystemUi {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
         });
+    }
+
+    /**
+     * 视频全屏时强制横屏，退出全屏时按设备形态恢复。
+     *
+     * QWindow::contentOrientation 在 Android 上只是「建议方向」，Manifest 里
+     * screenOrientation=unspecified 且多数手机默认关闭自动旋转时，它不会真正
+     * 让 Activity 转横屏（表现就是点了全屏只变成竖屏铺满）。必须直接调
+     * Activity.setRequestedOrientation 才可靠。
+     *
+     * 有传感器时优先 SENSOR_LANDSCAPE：它能让系统真正旋转 Display（GSI/TrebleDroid
+     * 上实测 806x360），而一上来就硬锁 LANDSCAPE 反而会被某些 ROM 塞进 360x161 的
+     * letterbox。若自动旋转关闭导致 SENSOR_LANDSCAPE 没转成横屏，延时补发硬锁
+     * LANDSCAPE，保证「点全屏一定横屏全屏」。
+     *
+     * 退出时手机显式 PORTRAIT：若恢复 UNSPECIFIED，用户横着拿手机或自动旋转
+     * 开着时 Activity 会继续停在横屏，首页按横屏布局渲染（侧栏 + 多列 + 大字号），
+     * 看起来就是「从播放页退出后布局变了」。车机/平板（portraitOnExit=false）
+     * 保持 UNSPECIFIED，不破坏原生横屏形态。
+     */
+    public static void setOrientation(Context context, final boolean landscape,
+                                      final boolean portraitOnExit) {
+        final Activity activity = resolveActivity(context);
+        if (activity == null)
+            return;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean hasSensor = activity.getPackageManager().hasSystemFeature(
+                        android.content.pm.PackageManager.FEATURE_SENSOR_ACCELEROMETER);
+                final int sensorLandscape = hasSensor
+                        ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+                final int want = landscape
+                        ? sensorLandscape
+                        : (portraitOnExit ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                          : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                applyOrientation(activity, want);
+                Log.i(TAG, "setOrientation landscape=" + landscape
+                        + " portraitOnExit=" + portraitOnExit + " want=" + want);
+                // 旋转动画 + Qt/ROM 异步覆盖的兜底：横屏请求若没真正转成横屏，
+                // 补发硬锁 LANDSCAPE；退出时若方向被 Qt 改回，重申目标方向。
+                activity.getWindow().getDecorView().postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        final View decor = activity.getWindow().getDecorView();
+                        final boolean isLandscape = decor.getWidth() > decor.getHeight();
+                        if (landscape) {
+                            if (!isLandscape) {
+                                applyOrientation(activity,
+                                        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                                Log.i(TAG, "setOrientation fallback LANDSCAPE");
+                            }
+                        } else if (activity.getRequestedOrientation() != want) {
+                            applyOrientation(activity, want);
+                        }
+                    }
+                }, 900);
+                // 旋转/全屏切换会让部分 ROM 重置 edge-to-edge 属性（LAYOUT_FULLSCREEN /
+                // cutoutMode），把整个 Qt 表面下移一个状态栏高度：退出全屏回首页时
+                // 状态栏变黑且顶部多出一条空白。延时重申窗口属性与状态栏外观，
+                // 把表面拉回 (0,0) 铺满（PLU110 真机实测）。
+                activity.getWindow().getDecorView().postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyEdgeToEdge(activity);
+                        applySystemBars(activity, sLastLight);
+                    }
+                }, 600);
+                activity.getWindow().getDecorView().postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyEdgeToEdge(activity);
+                        applySystemBars(activity, sLastLight);
+                    }
+                }, 1400);
+            }
+        });
+    }
+
+    private static void applyOrientation(Activity activity, int want) {
+        if (activity.getRequestedOrientation() != want)
+            activity.setRequestedOrientation(want);
     }
 
     private static Activity resolveActivity(Context context) {

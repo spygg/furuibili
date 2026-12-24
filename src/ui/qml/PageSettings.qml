@@ -186,6 +186,13 @@ Item {
                         color: Theme.text
                         font.pixelSize: Theme.px(13)
                     }
+                    Text {
+                        width: parent.width
+                        text: qsTr("新打开的视频按此倍速起播；在播放页单独调倍速只对该视频生效并会被记住")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
+                    }
 
                     Flow {
                         width: parent.width

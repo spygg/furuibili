@@ -24,7 +24,7 @@ class AppSettings : public QObject
     // 后台播放：开启后窗口关闭退到托盘、最小化都继续出声；关闭时最小化即暂停、关闭即退出
     Q_PROPERTY(bool backgroundPlay READ backgroundPlay WRITE setBackgroundPlay
                    NOTIFY backgroundPlayChanged)
-    // 播放速度：所有视频共用，重启后继续生效
+    // 默认播放速度：新打开视频的初始倍速；单个视频内调整倍速会单独记住，不影响其它视频
     Q_PROPERTY(qreal playbackRate READ playbackRate WRITE setPlaybackRate
                    NOTIFY playbackRateChanged)
     // 启动时自动续播上次未看完的视频 / 合集剧集
@@ -70,9 +70,14 @@ public:
     void setAutoPlay(bool on);
     bool backgroundPlay() const { return m_backgroundPlay; }
     void setBackgroundPlay(bool on);
-    // 播放速度：所有视频共用，记在本地，重启后继续生效
+    // 默认播放速度：新打开视频的初始倍速，记在本地，重启后继续生效
     qreal playbackRate() const { return m_playbackRate; }
     void setPlaybackRate(qreal rate);
+    // 单个视频（bvid + cid）的倍速：与进度分开存，续播时恢复本片倍速，
+    // 不会像全局倍速那样把别的视频也一起改掉。
+    Q_INVOKABLE void setVideoPlaybackRate(const QString &bvid, qint64 cid, qreal rate);
+    Q_INVOKABLE qreal videoPlaybackRate(const QString &bvid, qint64 cid,
+                                        qreal fallback = 1.0) const;
     // 启动时续播上次未看完的视频
     bool autoResume() const { return m_autoResume; }
     void setAutoResume(bool on);
@@ -136,6 +141,7 @@ private:
     void loadJsonList(const QString &key, QVariantList &target);
     void saveJsonList(const QString &key, const QVariantList &list);
     void flushPendingJson();
+    void saveVideoRates();
     void syncHistoryProgress(const QString &bvid);
 
     int m_quality = 64;
@@ -158,6 +164,7 @@ private:
     QString m_apiToken;
     bool m_autoCheckUpdate = true;
     QString m_lastCheckAt;
+    QHash<QString, qreal> m_videoRates; // "bvid:cid" -> playbackRate
     QHash<QString, QString> m_pendingJson;
     QTimer *m_flushTimer = nullptr;
 };

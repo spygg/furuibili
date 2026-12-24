@@ -192,6 +192,52 @@ void PlatformAdapter::setKeepScreenOn(bool on)
     applyKeepScreenOn();
 }
 
+void PlatformAdapter::setVideoOrientation(bool landscape)
+{
+    // 没进过全屏就别碰 Activity 方向：普通进出播放页不该触发配置变更与安全区抖动
+    if (!landscape && !m_videoOrientationLocked)
+        return;
+    m_videoOrientationLocked = landscape;
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid())
+        return;
+    // 手机退出全屏显式回竖屏，避免横持/自动旋转下首页停在横屏布局；
+    // 车机/平板（物理对角线 >= 7 英寸）恢复 UNSPECIFIED，保留原生横屏形态。
+    const bool portraitOnExit = !carMode();
+    QJniObject::callStaticMethod<void>(
+            "cn/furui/bilibili/SystemUi", "setOrientation",
+            "(Landroid/content/Context;ZZ)V",
+            context.object<jobject>(),
+            jboolean(landscape), jboolean(portraitOnExit));
+    qInfo("[platform] 视频全屏方向 %s（退出回竖屏=%d）",
+          landscape ? "横屏" : "复位", int(portraitOnExit));
+    // 旋转动画与配置变更期间 WindowInsets 有过渡期（刚转完可能报 0），
+    // 主动重刷两次安全区，防止退出播放页后首页顶部/底部留白错位。
+    QQuickWindow *win = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow());
+    if (!win) {
+        for (QWindow *w : QGuiApplication::topLevelWindows()) {
+            win = qobject_cast<QQuickWindow *>(w);
+            if (win)
+                break;
+        }
+    }
+    if (win) {
+        QPointer<QQuickWindow> guard(win);
+        QTimer::singleShot(500, this, [this, guard] {
+            if (guard)
+                refreshInsets(guard);
+        });
+        QTimer::singleShot(1200, this, [this, guard] {
+            if (guard)
+                refreshInsets(guard);
+        });
+    }
+#else
+    Q_UNUSED(landscape);
+#endif
+}
+
 void PlatformAdapter::applyKeepScreenOn()
 {
     const bool active = QGuiApplication::applicationState() == Qt::ApplicationActive;
@@ -398,12 +444,18 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
 #if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
             const QMargins safeArea = window->safeAreaMargins();
             const qreal safeTop = static_cast<qreal>(safeArea.top());
-            // 冻结被 IME 污染的 safeArea.top：键盘弹出时它从 40 跳到 96，若照常更新
-            // 会让差额算法与 QML 的自动 padding 同时把它当成真实状态栏。ime->isVisible()
-            // 在 adjustResize 机型上常常报 false，所以再用「超过系统状态栏高度」兜底。
-            const bool topPolluted = ai.top() > 0 && safeTop > ai.top() + 1.0;
-            if (!imeVisible && !topPolluted) {
-                m_osSafeTop = safeTop;
+            // safeAreaMargins.top() 可能被 IME / 横竖屏过渡污染（PLU110 实测：竖屏
+            // 40dp，横屏全屏报 88dp，弹出键盘报 96dp）。QML 的 topPadding 直接绑
+            // m_osSafeTop，若照单全收，点全屏→退出全屏→退出播放回到首页后顶部会
+            // 永久多出一条空白（88dp vs 系统实际 40dp）。
+            // 所以这里按系统实际上报的顶部安全区 ai.top() 钳制：
+            //   · ai.top() > 0（竖屏正常态）：最多按系统报的来，多报部分一律截掉；
+            //   · ai.top() == 0（横屏/全屏过渡，系统栏还没报回来）：归零，不把
+            //     过渡期的脏值留下带进下一帧。
+            // 比「超系统值就冻结旧值」更可靠：冻结会把横屏时的 88dp 永远锁在
+            // m_osSafeTop 里，回到竖屏后因 topPolluted 一直为真而没法恢复。
+            if (!imeVisible && ai.valid) {
+                m_osSafeTop = ai.top() > 0.5 ? qMin(safeTop, ai.top()) : 0.0;
                 m_osSafeBottom = static_cast<qreal>(safeArea.bottom());
             }
             dbgSafeTop = static_cast<qreal>(safeArea.top());

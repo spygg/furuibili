@@ -211,9 +211,24 @@ private:
                 return;
             }
 
-            if (image.width() > 1280 || image.height() > 1280)
+            const bool needScale = image.width() > 1280 || image.height() > 1280;
+            if (needScale)
                 image = image.scaled(1280, 1280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            image.save(file, "JPG", 88);
+            // B 站封面基本都是 JPEG / WebP，未缩放时直接落盘原始字节，省掉一次
+            // 解码后的 JPEG 重编码（滚动列表和播放页相关推荐能省下明显 CPU/IO）。
+            const bool rawCacheable = !needScale
+                && (data.startsWith("\xFF\xD8\xFF")
+                    || (data.size() > 12 && data.startsWith("RIFF")
+                        && data.mid(8, 4) == QByteArrayLiteral("WEBP")));
+            if (rawCacheable) {
+                QFile f(file);
+                if (f.open(QIODevice::WriteOnly)) {
+                    f.write(data);
+                    f.close();
+                }
+            } else {
+                image.save(file, "JPG", 85);
+            }
             pruneDiskCache();
             finishWith(image);
         });

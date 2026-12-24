@@ -146,6 +146,8 @@ void MediaProxy::onNewConnection()
 {
     while (QTcpSocket *socket = m_server.nextPendingConnection()) {
         socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+        // 播放流是连续大块数据，给足发送缓冲，减少小块 write 带来的系统调用次数
+        socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 256 * 1024);
         connect(socket, &QTcpSocket::readyRead, this, &MediaProxy::onReadyRead);
         connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
     }
@@ -265,19 +267,37 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         *headSent = true;
     });
 
-    connect(reply, &QNetworkReply::readyRead, this, [reply, sock] {
+    // 固定 64KB 缓冲转发：readAll() 每个 readyRead 都会分配一个堆 QByteArray，
+    // 高码率流整场播放会产生数千次小分配；同时及时 flush，避免数据全堆在
+    // QTcpSocket 写缓冲里让内存随播放时长持续上涨。
+    auto buffer = std::make_shared<QByteArray>(65536, Qt::Uninitialized);
+    auto pump = [reply, sock, buffer]() -> bool {
         if (!sock)
-            return;
-        const QByteArray data = reply->readAll();
-        if (!data.isEmpty())
-            sock->write(data);
+            return false;
+        while (reply->bytesAvailable() > 0) {
+            const qint64 n = reply->read(buffer->data(), buffer->size());
+            if (n <= 0)
+                break;
+            if (sock->write(buffer->constData(), n) < n
+                || sock->bytesToWrite() > 256 * 1024)
+                sock->flush();
+            // 播放器消费过慢时别让写缓冲无限堆积
+            if (sock->bytesToWrite() > 2 * 1024 * 1024)
+                return false;
+        }
+        return true;
+    };
+
+    connect(reply, &QNetworkReply::readyRead, this, [pump, sock] {
+        if (!pump() && sock)
+            sock->abort();
     });
 
-    connect(reply, &QNetworkReply::finished, this, [reply, sock, headSent] {
+    connect(reply, &QNetworkReply::finished, this, [reply, sock, headSent, pump] {
         if (!sock)
             return;
-        if (reply->bytesAvailable() > 0)
-            sock->write(reply->readAll());
+        if (!pump())
+            sock->abort();
 
         if (!*headSent) {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();

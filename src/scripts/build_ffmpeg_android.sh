@@ -104,13 +104,23 @@ if [ ! -d "$TOOLCHAIN" ]; then
     exit 1
 fi
 
-CC_BIN="$TOOLCHAIN/bin/$TARGET$ANDROID_API-clang"
-CXX_BIN="$TOOLCHAIN/bin/$TARGET$ANDROID_API-clang++"
-if [ ! -x "$CC_BIN" ]; then
-    echo "错误: 找不到 NDK clang: $CC_BIN" >&2
-    exit 1
+# NDK 27 Windows: per-API clang wrapper is a bash script; inside FFmpeg configure's
+# compiler test it can fail with "No such file or directory". Use clang.exe + --target.
+if [ "$PLATFORM" = "windows" ]; then
+    CC_BIN="$TOOLCHAIN/bin/clang$EXE --target=$TARGET$ANDROID_API"
+    CXX_BIN="$TOOLCHAIN/bin/clang++$EXE --target=$TARGET$ANDROID_API"
+    if [ ! -x "$TOOLCHAIN/bin/clang$EXE" ]; then
+        echo "error: NDK clang not found: $TOOLCHAIN/bin/clang$EXE" >&2
+        exit 1
+    fi
+else
+    CC_BIN="$TOOLCHAIN/bin/$TARGET$ANDROID_API-clang"
+    CXX_BIN="$TOOLCHAIN/bin/$TARGET$ANDROID_API-clang++"
+    if [ ! -x "$CC_BIN" ]; then
+        echo "error: NDK clang not found: $CC_BIN" >&2
+        exit 1
+    fi
 fi
-
 AR_BIN="$TOOLCHAIN/bin/llvm-ar$EXE"
 RANLIB_BIN="$TOOLCHAIN/bin/llvm-ranlib$EXE"
 NM_BIN="$TOOLCHAIN/bin/llvm-nm$EXE"

@@ -28,15 +28,17 @@ Item {
     property double lastPos: -1
     property var laneEnd: []
     property int uidSeq: 0
-    // 主动弹幕时间轴（毫秒）：所有弹幕共用同一时钟和 30Hz 定时器，代替
+    // 主动弹幕时间轴（毫秒）：所有弹幕共用同一时钟和 20Hz 定时器，代替
     // 每条弹幕各自一个 NumberAnimation，避免视频 25/30fps 时 QML 动画
     // 仍按 60fps 驱动整窗重绘。暂停时定时器停止，弹幕也随之停住。
+    // 相位按真实时间 dt 推进，所以降到 20Hz 不影响弹幕速度，只是把
+    // 所有 delegate 的 x 绑定重算与描边文字重绘从 30 次/秒降到 20 次/秒。
     property double phase: 0
     property double lastTick: 0
 
     Timer {
         id: ticker
-        interval: 33
+        interval: 50
         repeat: true
         running: dmLayer.playing && dmLayer.active && dmLayer.onStage && dm.count > 0
         onRunningChanged: dmLayer.lastTick = running ? Date.now() : 0
@@ -60,7 +62,10 @@ Item {
     }
 
     function spawn(item) {
-        if (dm.count > 100)
+        // 同屏上限跟随轨道数：Text.Outline 描边文字是最贵的 QML 渲染项，
+        // 之前固定 100 条在 10 轨的手机上会挤到每轨 10 条重叠，既糊又费 CPU。
+        // 每轨最多 2 条、整体不超过 48 条，观感接近官方且大幅降低渲染负载。
+        if (dm.count >= Math.min(48, dmLayer.laneCount * 2))
             return
 
         var lc = dmLayer.laneCount

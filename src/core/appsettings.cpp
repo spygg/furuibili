@@ -32,6 +32,15 @@ AppSettings::AppSettings(QObject *parent)
     loadJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
     loadJsonList(QStringLiteral("data/favorites"), m_favorites);
     m_searchHistory = s.value(QStringLiteral("data/searchHistory")).toStringList();
+    const QByteArray rateJson = s.value(QStringLiteral("data/videoPlaybackRates")).toString().toUtf8();
+    if (!rateJson.isEmpty()) {
+        const QJsonObject obj = QJsonDocument::fromJson(rateJson).object();
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+            const double v = it.value().toDouble(0.0);
+            if (v >= 0.25 && v <= 3.0)
+                m_videoRates.insert(it.key(), v);
+        }
+    }
 
     m_logToFile = s.value(QStringLiteral("log/toFile"), false).toBool();
     m_apiEnabled = s.value(QStringLiteral("api/enabled"), true).toBool();
@@ -245,6 +254,41 @@ void AppSettings::setPlaybackRate(qreal rate)
     emit playbackRateChanged();
 }
 
+static QString videoRateKey(const QString &bvid, qint64 cid)
+{
+    return bvid + QLatin1Char(':') + QString::number(cid);
+}
+
+void AppSettings::setVideoPlaybackRate(const QString &bvid, qint64 cid, qreal rate)
+{
+    if (bvid.isEmpty() || rate < 0.25 || rate > 3.0)
+        return;
+    const QString key = videoRateKey(bvid, cid);
+    if (m_videoRates.contains(key) && qAbs(m_videoRates.value(key) - rate) < 1e-6)
+        return;
+    m_videoRates.insert(key, rate);
+    saveVideoRates();
+}
+
+qreal AppSettings::videoPlaybackRate(const QString &bvid, qint64 cid, qreal fallback) const
+{
+    if (bvid.isEmpty())
+        return fallback;
+    auto it = m_videoRates.constFind(videoRateKey(bvid, cid));
+    return it != m_videoRates.constEnd() ? it.value() : fallback;
+}
+
+void AppSettings::saveVideoRates()
+{
+    QJsonObject obj;
+    for (auto it = m_videoRates.constBegin(); it != m_videoRates.constEnd(); ++it)
+        obj.insert(it.key(), it.value());
+    m_pendingJson.insert(QStringLiteral("data/videoPlaybackRates"),
+                         QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)));
+    if (m_flushTimer && !m_flushTimer->isActive())
+        m_flushTimer->start();
+}
+
 void AppSettings::setAutoResume(bool on)
 {
     if (m_autoResume == on)
@@ -446,6 +490,18 @@ void AppSettings::removeHistory(const QString &bvid)
         saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
         emit playbackProgressChanged();
     }
+    // 删除历史时一并忘掉该视频单独记下的倍速
+    bool ratesRemoved = false;
+    for (auto it = m_videoRates.begin(); it != m_videoRates.end();) {
+        if (it.key().startsWith(bvid + QLatin1Char(':'))) {
+            it = m_videoRates.erase(it);
+            ratesRemoved = true;
+        } else {
+            ++it;
+        }
+    }
+    if (ratesRemoved)
+        saveVideoRates();
     saveJsonList(QStringLiteral("data/history"), m_history);
     emit historyChanged();
 }
@@ -458,6 +514,10 @@ void AppSettings::clearHistory()
         m_playbackProgress.clear();
         saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
         emit playbackProgressChanged();
+    }
+    if (!m_videoRates.isEmpty()) {
+        m_videoRates.clear();
+        saveVideoRates();
     }
     emit historyChanged();
 }

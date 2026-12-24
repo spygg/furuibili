@@ -100,6 +100,11 @@ public:
     // 自动撤掉常亮，避免后台听歌白耗电。
     Q_INVOKABLE void setKeepScreenOn(bool on);
 
+    // 视频进入全屏时让 Android Activity 真正切横屏，退出全屏按设备形态复位
+    // （手机回竖屏、车机/平板恢复跟随系统）。QWindow::contentOrientation 在
+    // Android 上只是建议方向，关掉自动旋转的手机上不会生效；桌面端为空实现。
+    Q_INVOKABLE void setVideoOrientation(bool landscape);
+
     // 返回 false 表示当前窗口系统不支持（Wayland 等），调用方需自行退化处理
     Q_INVOKABLE bool startSystemMove(QQuickWindow *window);
     Q_INVOKABLE bool startSystemResize(QQuickWindow *window, int edges);
@@ -144,6 +149,8 @@ private:
     // QML 请求的常亮状态（视频在播），最终生效值还要与「应用是否在前台」相与
     bool m_keepScreenOn = false;
     int m_appliedKeepScreenOn = -1;
+    // 是否曾由视频全屏锁过 Activity 方向（没进过全屏时退出页面不碰方向）
+    bool m_videoOrientationLocked = false;
     qreal m_emittedSafeTop = 0;
     qreal m_emittedSafeLeft = 0;
     qreal m_emittedSafeRight = 0;

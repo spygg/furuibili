@@ -25,7 +25,13 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
-    readonly property real playbackRate: Settings.playbackRate
+    // 左右滑动调节进度的预览状态（参照 B 站官方手势）
+    property bool swipeActive: false
+    property real swipePreviewMs: 0
+    property bool swipeForward: true
+    // 当前视频的倍速：打开视频时按该视频记住的倍速恢复（没有则取默认倍速），
+    // 在播放页调整只影响本视频，不会改掉其它视频的倍速。
+    property real playbackRate: Settings.playbackRate
     // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
     property bool dashAudio: false
     // 批量缓存弹窗里每个分P的勾选状态（整体重新赋值才能触发绑定更新）
@@ -219,7 +225,8 @@ Item {
     // 系统不会通知 Qt，转完等一下再读一次 WindowInsets
     Timer {
         id: insetsTimer
-        interval: 350
+        // 转屏动画 + Qt 重排需要时间，350ms 太早读到的还是旧方向的安全区
+        interval: 600
         onTriggered: Platform.refreshInsets(page.Window.window)
     }
 
@@ -293,6 +300,12 @@ Item {
                                                      Number(prog.pageIndex) || 0))
                 }
             }
+            // 恢复这一集单独记住的倍速；没单独设过就用设置页的默认倍速
+            var resumeCid = (prog && prog.cid !== undefined) ? (Number(prog.cid) || 0) : 0
+            if (resumeCid <= 0 && page.pages.length > startIndex)
+                resumeCid = Number(page.pages[startIndex].cid) || 0
+            page.playbackRate = Settings.videoPlaybackRate(data.bvid, resumeCid,
+                                                           Settings.playbackRate)
             page.playPage(startIndex, startPos, true)
             page.syncTray()
             page.syncMediaSession()
@@ -612,10 +625,13 @@ Item {
             } else {
                 win.showNormal()
             }
-            if (Qt.platform.os === "android")
-                win.contentOrientation = fullscreen ? Qt.LandscapeOrientation
-                                                    : Qt.PrimaryOrientation
         }
+        // Android 上 contentOrientation 只是建议方向，关闭自动旋转的手机点了
+        // 全屏仍只竖屏铺满；必须由 Activity.setRequestedOrientation 真正转横屏。
+        // 不要再写 contentOrientation：Qt 会据此另发一次方向请求，与 Java 侧
+        // 的 SENSOR_LANDSCAPE / LANDSCAPE 兜底打架，部分 ROM 上反而转不成横屏。
+        if (typeof Platform !== "undefined")
+            Platform.setVideoOrientation(fullscreen)
         // 转屏后挖孔从顶部挪到左右（或反过来），重新读一次安全区
         insetsTimer.restart()
         fullscreenToggled(fullscreen)
@@ -716,8 +732,11 @@ Item {
             Tray.setNowPlaying("", false)
         if (typeof MediaSession !== "undefined")
             MediaSession.hide()
-        if (typeof Platform !== "undefined")
+        if (typeof Platform !== "undefined") {
             Platform.setKeepScreenOn(false)
+            // 全屏中直接退出页面（返回/切标签）时把 Activity 方向复位，否则会留在横屏
+            Platform.setVideoOrientation(false)
+        }
     }
 
     function pokeControls() {
@@ -737,15 +756,18 @@ Item {
         playerSettingsPopup.open()
     }
 
-    // 循环切换播放倍速：1 → 1.25 → 1.5 → 2 → 0.75 → 1
+    // 循环切换播放倍速：1 → 1.25 → 1.5 → 2 → 0.75 → 1（只作用于当前视频）
     function cyclePlaybackRate() {
         var steps = [1.0, 1.25, 1.5, 2.0, 0.75]
-        var i = steps.indexOf(Settings.playbackRate)
+        var i = steps.indexOf(page.playbackRate)
         setPlaybackRate(steps[(i + 1) % steps.length])
     }
 
     function setPlaybackRate(rate) {
-        Settings.playbackRate = rate
+        page.playbackRate = rate
+        if (page.info && page.info.bvid && page.currentPage)
+            Settings.setVideoPlaybackRate(String(page.info.bvid),
+                                          Number(page.currentPage.cid), rate)
         showToast(rate === 1.0 ? qsTr("恢复正常速度") : qsTr("%1 倍速").arg(rate))
     }
 
@@ -763,7 +785,8 @@ Item {
         id: hideTimer
         interval: 3800
         onTriggered: {
-            if (player.playbackState === MediaPlayer.PlayingState && !seekDragging)
+            if (player.playbackState === MediaPlayer.PlayingState && !seekDragging
+                    && !page.swipeActive)
                 page.controlsVisible = false
         }
     }
@@ -826,17 +849,83 @@ Item {
             fontSize: Theme.px(Settings.danmakuFontSize)
         }
 
-        // 点击切换控制层
+        // 点击切换控制层 / 双击切全屏 / 左右滑动调节进度（官方同款手势）
         MouseArea {
+            id: playerGesture
             anchors.fill: parent
             // 全屏且控制层已淡出时把鼠标指针藏起来，否则画面上永远悬着一个箭头
             cursorShape: (page.fullscreen && !page.controlsVisible) ? Qt.BlankCursor
                                                                    : Qt.ArrowCursor
+            property real startX: 0
+            property real startY: 0
+            property real seekStartMs: 0
+            property real seekTargetMs: 0
+            property bool swiping: false
+            property bool moved: false
+
+            onPressed: (mouse) => {
+                startX = mouse.x
+                startY = mouse.y
+                seekStartMs = player.position
+                seekTargetMs = seekStartMs
+                swiping = false
+                moved = false
+            }
+
+            onPositionChanged: (mouse) => {
+                // Qt 6 的 touch move 事件里 mouse.pressed 是 undefined，
+                // 必须用 MouseArea.pressed 判断手指是否仍按着，否则滑动永远识别不了。
+                if (!playerGesture.pressed || page.durMs <= 0)
+                    return
+                var dx = mouse.x - startX
+                var dy = mouse.y - startY
+                if (!swiping) {
+                    // 明确是横向滑动才识别为进度手势，避免误伤上下滑动/点击
+                    if (Math.abs(dx) > Theme.px(20)
+                            && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                        swiping = true
+                        moved = true
+                        seekTargetMs = seekStartMs
+                        page.swipePreviewMs = seekStartMs
+                        page.swipeActive = true
+                    } else if (Math.abs(dy) > Theme.px(20)) {
+                        moved = true
+                        return
+                    } else {
+                        return
+                    }
+                }
+                // 滑过整个播放区宽度 ≈ 快进/快退半个视频，手感与官方接近
+                var deltaMs = dx / Math.max(1, width) * page.durMs * 0.5
+                seekTargetMs = Math.max(0, Math.min(page.durMs, seekStartMs + deltaMs))
+                page.swipePreviewMs = seekTargetMs
+                page.swipeForward = dx >= 0
+            }
+
+            onReleased: (mouse) => {
+                if (swiping) {
+                    page.seekTo(seekTargetMs)
+                    page.swipeActive = false
+                }
+                swiping = false
+            }
+
+            onCanceled: {
+                swiping = false
+                page.swipeActive = false
+            }
+
             onClicked: {
+                // 拖动结束如果引擎仍补发 clicked，不要误切换控制层
+                if (moved) {
+                    moved = false
+                    return
+                }
                 page.controlsVisible = !page.controlsVisible
                 if (page.controlsVisible)
                     page.pokeControls()
             }
+
             onDoubleClicked: page.toggleFullscreen()
         }
 
@@ -940,6 +1029,45 @@ Item {
             onCastClicked: castPopup.openWith()
             onFullscreenClicked: page.toggleFullscreen()
             onBackClicked: page.toggleFullscreen()
+        }
+
+        // 左右滑动时的进度预览气泡（« / » + 目标时间 + 当前/总时长）
+        Rectangle {
+            visible: page.swipeActive
+            anchors.centerIn: parent
+            width: Math.max(Theme.px(168), swipeHintText.implicitWidth + Theme.px(54))
+            height: Theme.px(58)
+            radius: Theme.px(14)
+            color: "#D9000000"
+            border.width: 1
+            border.color: "#33FFFFFF"
+
+            Row {
+                anchors.centerIn: parent
+                spacing: Theme.px(8)
+                Text {
+                    text: page.swipeForward ? "»" : "«"
+                    color: "white"
+                    font.pixelSize: Theme.px(20)
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(2)
+                    Text {
+                        id: swipeHintText
+                        text: page.formatMs(page.swipePreviewMs)
+                        color: "white"
+                        font.pixelSize: Theme.px(17)
+                        font.bold: true
+                    }
+                    Text {
+                        text: page.formatMs(page.posMs) + " / " + page.formatMs(page.durMs)
+                        color: "#AAFFFFFF"
+                        font.pixelSize: Theme.px(10)
+                    }
+                }
+            }
         }
     }
 
@@ -2103,7 +2231,7 @@ Item {
                             model: [0.75, 1.0, 1.25, 1.5, 2.0]
 
                             delegate: Rectangle {
-                                readonly property bool active: Math.abs(Settings.playbackRate - modelData) < 0.001
+                                readonly property bool active: Math.abs(page.playbackRate - modelData) < 0.001
                                 width: Theme.px(52)
                                 height: Theme.px(30)
                                 radius: height / 2
