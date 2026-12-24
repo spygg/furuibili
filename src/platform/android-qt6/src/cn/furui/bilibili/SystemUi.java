@@ -428,6 +428,36 @@ public class SystemUi {
             activity.setRequestedOrientation(want);
     }
 
+    /**
+     * 重启应用：硬解看门狗判定 MediaCodec 无输出后由 C++ 调用。
+     * 环境变量（QT_FFMPEG_DECODING_HW_DEVICE_TYPES）在 Qt 进程内只读一次，
+     * 运行时改不生效，只能重启进程。用 AlarmManager 调度 400ms 后拉起
+     * 主 Activity（FLAG_CLEAR_TASK 清干净任务栈），随后结束当前进程——
+     * 不能直接 startActivity 再退出：新 Activity 在同一个进程里，会一起被杀。
+     */
+    public static void restartApp(Context context) {
+        final Activity activity = resolveActivity(context);
+        android.content.Intent intent = new android.content.Intent();
+        intent.setClassName(context.getPackageName(),
+                activity != null ? activity.getClass().getName()
+                                 : "cn.furui.bilibili.FuruiActivity");
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        final android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                context, 4001, intent,
+                android.app.PendingIntent.FLAG_ONE_SHOT
+                        | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                   ? android.app.PendingIntent.FLAG_IMMUTABLE : 0));
+        final android.app.AlarmManager am =
+                (android.app.AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (am != null)
+            am.set(android.app.AlarmManager.ELAPSED_REALTIME,
+                    android.os.SystemClock.elapsedRealtime() + 400, pi);
+        if (activity != null)
+            activity.finishAffinity();
+        Runtime.getRuntime().exit(0);
+    }
+
     private static Activity resolveActivity(Context context) {
         Activity fromRef = sActivity.get();
         if (fromRef != null)

@@ -2809,5 +2809,47 @@ Item {
         // 这里再 pop 一次会把嵌套页面连续弹掉两层。
     }
 
-    Component.onCompleted: forceActiveFocus()
+    // 硬解看门狗：部分模拟器/ROM 的 MediaCodec（逍遥的假 OMX.qcom）对高度
+    // 非 16 倍数的流（B 站「电影比例」转码很常见，如 1280x580）解不出帧——
+    // 不报错、音频正常、画面全黑。这里在「已缓冲 + 播放中」状态下轮询
+    // VideoOutput 收到的视频帧数，连续 6 秒少于 6 帧即判定硬解损坏：
+    // 持久化标记 + 重启应用，下次启动进程级禁用硬解走软解
+    // （QT_FFMPEG_DECODING_HW_DEVICE_TYPES 在 Qt 进程内只读一次，改不动运行时）。
+    // 真机硬解帧率正常永远不会触发；标记生效后看门狗不再启用，避免软解慢机误伤。
+    Timer {
+        id: hwWatchdog
+        interval: 2000
+        repeat: true
+        running: Platform.isAndroid
+                 && !Platform.hwDecodeDisabled
+                 && player.playbackState === MediaPlayer.PlayingState
+                 && player.mediaStatus === MediaPlayer.BufferedMedia
+                 && page.durMs > 0
+        property int windowMs: 0
+        property int framesInWindow: 0
+        onRunningChanged: {
+            windowMs = 0
+            framesInWindow = 0
+            Platform.takeVideoFrameCount()
+        }
+        onTriggered: {
+            framesInWindow += Platform.takeVideoFrameCount()
+            windowMs += interval
+            if (windowMs >= 6000) {
+                if (framesInWindow < 6) {
+                    running = false
+                    page.showToast(qsTr("检测到硬解码异常，已切换软解码，正在重启…"))
+                    Platform.markHwDecodeBroken()
+                    return
+                }
+                windowMs = 0
+                framesInWindow = 0
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        forceActiveFocus()
+        Platform.startVideoFrameWatch(videoOut)
+    }
 }

@@ -6,6 +6,7 @@
 #include <QQuickWindow>
 #include <QRect>
 #include <QString>
+#include <atomic>
 
 // 平台适配层：把「窗口是不是无边框」「标题栏该画成哪一家的样子」「拖动/缩放/最小化
 // 走哪个系统 API」这些平台差异收在一处，QML 只调这里的方法，不出现 #ifdef。
@@ -27,6 +28,8 @@ class PlatformAdapter : public QObject
     Q_PROPERTY(bool isAndroid READ isAndroid CONSTANT)
     // 车机/中控大屏自动判定：物理屏 >= 7 英寸且横屏，设置页不再提供手动开关
     Q_PROPERTY(bool carMode READ carMode CONSTANT)
+    // 硬解看门狗曾判定 MediaCodec 无输出，本进程已禁用 Qt FFmpeg 硬件解码
+    Q_PROPERTY(bool hwDecodeDisabled READ hwDecodeDisabled CONSTANT)
 
     // 系统栏安全区（dp）：状态栏在顶、导航栏在底；横屏侧边导航会给 left/right
     Q_PROPERTY(qreal insetLeft READ insetLeft NOTIFY insetsChanged)
@@ -62,11 +65,11 @@ public:
     explicit PlatformAdapter(QObject *parent = nullptr);
 
     bool isMobile() const;
-    bool framelessSupported() const;
-    QString titleBarStyle() const;
+    bool framelessSupported() const;    QString titleBarStyle() const;
     QString osName() const;
     bool isAndroid() const;
     bool carMode() const;
+    bool hwDecodeDisabled() const;
     // 设备指纹（型号 / 厂商 / Android 版本 / ABI / 屏幕 dp 尺寸 / 密度 / 物理英寸 / Qt 版本），
     // 一行打进日志。车机现场没有 adb，日志第一行必须能说明「这是什么机器、多大屏」，
     // 否则同一段安全区/布局代码在不同车上表现不同时无从判断。
@@ -104,6 +107,15 @@ public:
     // （手机回竖屏、车机/平板恢复跟随系统）。QWindow::contentOrientation 在
     // Android 上只是建议方向，关掉自动旋转的手机上不会生效；桌面端为空实现。
     Q_INVOKABLE void setVideoOrientation(bool landscape);
+
+    // 硬解看门狗：统计 VideoOutput 底层 QVideoSink 收到的视频帧。部分模拟器 /
+    // ROM 的 MediaCodec（如逍遥的假 OMX.qcom）对高度非 16 倍数的流解不出帧
+    // （不报错、音频正常、画面全黑），QML 轮询 takeVideoFrameCount()，窗口期内
+    // 帧数不涨就调 markHwDecodeBroken() 持久化标记并重启应用，下次启动进程级
+    // 禁用硬解走软解（QT_FFMPEG_DECODING_HW_DEVICE_TYPES 进程内只读一次）。
+    Q_INVOKABLE void startVideoFrameWatch(const QVariant &videoOutput);
+    Q_INVOKABLE int takeVideoFrameCount();
+    Q_INVOKABLE void markHwDecodeBroken();
 
     // 返回 false 表示当前窗口系统不支持（Wayland 等），调用方需自行退化处理
     Q_INVOKABLE bool startSystemMove(QQuickWindow *window);
@@ -151,12 +163,19 @@ private:
     int m_appliedKeepScreenOn = -1;
     // 是否曾由视频全屏锁过 Activity 方向（没进过全屏时退出页面不碰方向）
     bool m_videoOrientationLocked = false;
+    // 进入全屏那一刻窗口的实际朝向（true=竖向）。退出全屏按它恢复，
+    // 而不是按屏幕物理尺寸猜设备类型——车机屏的 EDID 尺寸经常不可信，
+    // 原生横屏的车机被误判成手机就会在退出时被强行切竖屏。
+    bool m_preFullscreenPortrait = true;
     qreal m_emittedSafeTop = 0;
     qreal m_emittedSafeLeft = 0;
     qreal m_emittedSafeRight = 0;
     qreal m_emittedStatusBarTop = 0;
     bool m_emittedInsetsReady = false;
     QPointer<QQuickWindow> m_safeAreaWindow;
+    // 硬解看门狗：VideoOutput 底层 QVideoSink 的帧计数连接
+    QMetaObject::Connection m_frameWatchConn;
+    std::atomic<int> m_videoFrameCount{0};
 
     // 照 free_music_hunyuan：量 android.R.id.content 的实测屏幕原点
     void querySurfaceOffset(QQuickWindow *window);

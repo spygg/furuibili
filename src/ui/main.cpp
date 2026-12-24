@@ -9,6 +9,7 @@
 #include <QCommandLineParser>
 #include <QDateTime>
 #include <QImage>
+#include <QSettings>
 #include <QTimer>
 #include <QSysInfo>
 #include <QDebug>
@@ -43,6 +44,19 @@
 
 int main(int argc, char *argv[])
 {
+    // 组织/应用名先就位：QSettings 依赖它们，硬解禁用标记要在任何窗口创建前读。
+    QCoreApplication::setOrganizationName(QStringLiteral("Furui"));
+    QCoreApplication::setOrganizationDomain(QStringLiteral("furui.local"));
+    QCoreApplication::setApplicationName(QStringLiteral("FuruiBilibili"));
+#if defined(Q_OS_ANDROID)
+    // 硬解看门狗（PageVideo.qml）曾在该设备判定 MediaCodec 长时间无视频帧
+    // （如逍遥模拟器的假 OMX.qcom 对高度非 16 倍数的流解不出帧）。Qt 的
+    // QT_FFMPEG_DECODING_HW_DEVICE_TYPES 进程内只读一次，重启后按标记
+    // 进程级禁用硬解，全部走 FFmpeg 软解；真机帧率正常永远不会触发。
+    if (QSettings().value(QStringLiteral("playback/hwDecodeDisabled"), false).toBool())
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "none");
+#endif
+
     // 桌面端用 QApplication：系统托盘（后台播放）走的 QSystemTrayIcon 属于 QtWidgets，
     // 它要求 QApplication 实例。QApplication 是 QGuiApplication 的子类，
     // QML / Quick 部分行为完全一致；移动端没有托盘，仍然只用 QGuiApplication。
@@ -51,9 +65,7 @@ int main(int argc, char *argv[])
 #else
     QGuiApplication app(argc, argv);
 #endif
-    QCoreApplication::setOrganizationName(QStringLiteral("Furui"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("furui.local"));
-    QCoreApplication::setApplicationName(QStringLiteral("FuruiBilibili"));
     QGuiApplication::setApplicationDisplayName(QString::fromUtf8(FURUI_APP_NAME));
 
     // 日志处理器最先装上：之后所有对象的构造日志才留得住

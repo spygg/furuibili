@@ -6,9 +6,11 @@
 #include <QQuickItem>
 #include <QScreen>
 #include <QQuickWindow>
+#include <QSettings>
 #include <QSysInfo>
 #include <QTimer>
 #include <QtMath>
+#include <QVideoSink>
 
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QJniEnvironment>
@@ -198,13 +200,24 @@ void PlatformAdapter::setVideoOrientation(bool landscape)
     if (!landscape && !m_videoOrientationLocked)
         return;
     m_videoOrientationLocked = landscape;
+    bool portraitOnExit = m_preFullscreenPortrait;
+    if (landscape) {
+        // 记录进入全屏那一刻的实际朝向，退出时按它恢复：车机/横持进入 → 退出
+        // 保持 UNSPECIFIED 不切竖屏；手机竖持进入 → 退出显式回竖屏，避免横持
+        // 或自动旋转下首页停在横屏布局。比按屏幕物理对角线猜「车机/手机」可靠。
+        if (const QScreen *screen = QGuiApplication::primaryScreen()) {
+            const QRect geom = screen->geometry();
+            m_preFullscreenPortrait = geom.height() > geom.width();
+        }
+        portraitOnExit = m_preFullscreenPortrait;
+    }
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QJniObject context = QNativeInterface::QAndroidApplication::context();
     if (!context.isValid())
         return;
-    // 手机退出全屏显式回竖屏，避免横持/自动旋转下首页停在横屏布局；
-    // 车机/平板（物理对角线 >= 7 英寸）恢复 UNSPECIFIED，保留原生横屏形态。
-    const bool portraitOnExit = !carMode();
+    // 退出时按进全屏前的实际朝向恢复（portraitOnExit 已在上方计算）：
+    // 原生横屏的车机/横持手机退出后保持 UNSPECIFIED 不切竖屏，
+    // 手机竖持进入则显式回 PORTRAIT，避免首页停在横屏布局。
     QJniObject::callStaticMethod<void>(
             "cn/furui/bilibili/SystemUi", "setOrientation",
             "(Landroid/content/Context;ZZ)V",
@@ -235,6 +248,52 @@ void PlatformAdapter::setVideoOrientation(bool landscape)
     }
 #else
     Q_UNUSED(landscape);
+    Q_UNUSED(portraitOnExit);
+#endif
+}
+
+bool PlatformAdapter::hwDecodeDisabled() const
+{
+    return QSettings().value(QStringLiteral("playback/hwDecodeDisabled"), false).toBool();
+}
+
+void PlatformAdapter::startVideoFrameWatch(const QVariant &videoOutput)
+{
+    disconnect(m_frameWatchConn);
+    m_videoFrameCount = 0;
+    QObject *output = videoOutput.value<QObject *>();
+    if (!output)
+        return;
+    // QQuickVideoOutput::videoSink() 是 Q_INVOKABLE，返回 QQuickVideoSink*
+    // （QVideoSink 子类）。经元对象调用，避免依赖 QtMultimediaQuick 私有头。
+    QVideoSink *sink = nullptr;
+    if (!QMetaObject::invokeMethod(output, "videoSink",
+                                   Qt::DirectConnection,
+                                   Q_RETURN_ARG(QVideoSink *, sink)) || !sink)
+        return;
+    // 直接连接：帧在 sink 侧产生即计数，与渲染是否落地无关——
+    // 要区分的是「解码几乎不产帧」（硬解损坏）与「渲染慢」。
+    m_frameWatchConn = connect(sink, &QVideoSink::videoFrameChanged, this,
+                               [this](const QVideoFrame &) {
+                                   m_videoFrameCount.fetch_add(1, std::memory_order_relaxed);
+                               }, Qt::DirectConnection);
+}
+
+int PlatformAdapter::takeVideoFrameCount()
+{
+    return m_videoFrameCount.exchange(0, std::memory_order_relaxed);
+}
+
+void PlatformAdapter::markHwDecodeBroken()
+{
+    QSettings().setValue(QStringLiteral("playback/hwDecodeDisabled"), true);
+    qInfo("[platform] 硬解看门狗：MediaCodec 长时间无视频帧，标记禁用并重启应用");
+#if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (context.isValid())
+        QJniObject::callStaticMethod<void>(
+                "cn/furui/bilibili/SystemUi", "restartApp",
+                "(Landroid/content/Context;)V", context.object<jobject>());
 #endif
 }
 
