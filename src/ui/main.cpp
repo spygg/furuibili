@@ -17,8 +17,8 @@
 #include "core/appsettings.h"
 #include "core/audiogate.h"
 #include "core/biliclient.h"
-#include "core/downloadmanager.h"
 #include "core/castmanager.h"
+#include "core/downloadmanager.h"
 #include "core/feedbackmanager.h"
 #include "core/ffmpegmuxer.h"
 #include "core/imageprovider.h"
@@ -43,18 +43,6 @@
 
 int main(int argc, char *argv[])
 {
-#ifdef Q_OS_ANDROID
-    // 真机复现：Qt FFmpeg 后端优先用 MediaCodec 硬解，AAC 解码器 avcodec_open2 失败
-    // （日志 "Failed to open FFmpeg codec context: Generic error in an external library"，
-    // 出现在音频输出创建之前），音频轨直接死掉 → 有画面没声音。桌面同一份流、同一个
-    // MediaProxy 软解完全正常；换台手机也一样，可排除设备个案。
-    // 解法：禁用解码硬件后端（含 mediacodec）强制软解。H.264/AAC 软解在手机上
-    // 毫无压力（桌面日志证明 AAC 软解正常），1080P30 也吃得下。
-    // 必须在 QGuiApplication / 任何 QMediaPlayer 之前设置，插件加载时读取。
-    if (qEnvironmentVariableIsEmpty("QT_FFMPEG_DECODING_HW_DEVICE_TYPES"))
-        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", ",");
-#endif
-
     // 桌面端用 QApplication：系统托盘（后台播放）走的 QSystemTrayIcon 属于 QtWidgets，
     // 它要求 QApplication 实例。QApplication 是 QGuiApplication 的子类，
     // QML / Quick 部分行为完全一致；移动端没有托盘，仍然只用 QGuiApplication。
@@ -373,6 +361,18 @@ int main(int argc, char *argv[])
             download.enqueueBvid(bvid, 64);
         // 二次运行同一 BV 时任务已存在，这里顺带续传，方便命令行验证断点
         QTimer::singleShot(600, &download, &DownloadManager::resumeAll);
+    }
+
+    // 启动续播：正常启动且没有通过命令行指定页面/截图时，自动回到上次未看完的视频。
+    const bool explicitStartupPage = parser.isSet(shotOption) || parser.isSet(videoOption)
+            || parser.isSet(settingsOption) || parser.isSet(loginOption)
+            || parser.isSet(webLoginOption) || parser.isSet(feedbackOption)
+            || parser.isSet(favoritesOption) || parser.isSet(downloadOption)
+            || parser.isSet(tabOption);
+    if (!explicitStartupPage && settings.autoResume()) {
+        QTimer::singleShot(900, root, [root] {
+            QMetaObject::invokeMethod(root, "resumeLastPlayback");
+        });
     }
 
     if (parser.isSet(shotOption)) {

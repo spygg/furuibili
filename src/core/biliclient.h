@@ -184,8 +184,8 @@ public:
     Q_INVOKABLE void clearSuggestions();
     Q_INVOKABLE void loadPopular(int page = 1);
     Q_INVOKABLE void loadVideo(const QString &bvid);
-    Q_INVOKABLE void resolvePlay(const QString &bvid, qint64 cid, int qn = 0);
     Q_INVOKABLE void resolveCastUrl(const QString &bvid, qint64 cid);
+    Q_INVOKABLE void resolvePlay(const QString &bvid, qint64 cid, int qn = 0);
     Q_INVOKABLE void loadComments(qint64 aid, int page = 1, int sort = 2);
     Q_INVOKABLE void loadDanmaku(qint64 cid);
 
@@ -208,6 +208,8 @@ public:
     Q_INVOKABLE void refreshAllFavorites();
     Q_INVOKABLE void loadMoreAllFavorites();
     Q_INVOKABLE void clearFavorites();
+    // 云端收藏夹里是否已有该视频（详情页按它显示「已收藏」，不再只看本地星标）
+    Q_INVOKABLE bool isFavoriteVideo(const QString &bvid) const;
 
     // 开放 API 用：把模型内容导出成 QVariantList
     Q_INVOKABLE QVariantList snapshot(const QString &name, int limit = 50) const;

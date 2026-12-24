@@ -171,6 +171,19 @@ ApplicationWindow {
     }
 
     property int currentTab: 0
+    // 四个一级 Tab 页按需实例化：首次切到对应 tab 时才创建，避免启动时把
+    // 首页/关注/消息/我的 的整棵 QML 树和图片全部加载进来。
+    property bool followingLoaded: false
+    property bool messageLoaded: false
+    property bool mineLoaded: false
+    onCurrentTabChanged: {
+        if (currentTab === 1)
+            followingLoaded = true
+        else if (currentTab === 2)
+            messageLoaded = true
+        else if (currentTab === 3)
+            mineLoaded = true
+    }
     // 覆盖层当前页面的副标题（标题栏右上角「· 详情 / 设置 / 登录」）
     property string overlayTitle: ""
     // 视频页全屏：隐藏自绘标题栏（含 overlay 的顶部让位），否则横屏时顶上
@@ -262,6 +275,19 @@ ApplicationWindow {
         overlayTitle = qsTr("详情")
         console.log("[nav] 打开视频 " + bvid + "，depth=" + overlay.depth)
         overlay.push(videoComponent, { "bvid": bvid })
+    }
+
+    // 启动续播：正常启动时回到上次未看完的视频 / 合集剧集（带本地播放进度）
+    function resumeLastPlayback() {
+        if (!Settings.autoResume || overlay.depth > 1)
+            return false
+        var last = Settings.lastPlayback()
+        if (!last || !last.bvid)
+            return false
+        console.log("[resume] 启动续播 " + last.bvid + " @ "
+                    + Math.round(Number(last.posMs) || 0))
+        openVideo(last.bvid)
+        return true
     }
 
     // 已缓存列表进入：网络详情照常加载，播放走本地文件（离线可用）
@@ -356,7 +382,8 @@ ApplicationWindow {
             overlay.pop()
             return true
         }
-        if (window.currentTab === 1 && followingPage.handleBackKey())
+        if (window.currentTab === 1 && followingLoader.item
+                && followingLoader.item.handleBackKey())
             return true
         if (window.currentTab !== 0) {
             window.currentTab = 0
@@ -562,38 +589,36 @@ ApplicationWindow {
                         Layout.minimumHeight: 0
                         currentIndex: window.currentTab
 
-                        PageHome {
-                            id: homePage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
+                        Loader {
+                            id: homeLoader
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            active: true
+                            sourceComponent: homeComponent
                         }
 
-                        PageFollowing {
-                            id: followingPage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
-                            onLoginRequested: window.openLogin()
+                        Loader {
+                            id: followingLoader
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            active: window.currentTab === 1 || window.followingLoaded
+                            sourceComponent: followingComponent
                         }
 
-                        PageMessage {
-                            id: messagePage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
-                            onLoginRequested: window.openLogin()
+                        Loader {
+                            id: messageLoader
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            active: window.currentTab === 2 || window.messageLoaded
+                            sourceComponent: messageComponent
                         }
 
-                        PageMine {
-                            id: minePage
-                            wide: window.wide
-                            onVideoRequested: (bvid) => window.openVideo(bvid)
-                            onSettingsRequested: window.openSettings()
-                            onSupportRequested: window.openSupportMe()
-                            onFeedbackRequested: window.openFeedback()
-                            onLoginRequested: window.openLogin()
-                            // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
-                            onDownloadRequested: window.openDownloads()
-                            onFavoritesRequested: window.openFavorites()
-                            onFollowingRequested: window.currentTab = 1
+                        Loader {
+                            id: mineLoader
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            active: window.currentTab === 3 || window.mineLoaded
+                            sourceComponent: mineComponent
                         }
                     }
 
@@ -682,6 +707,52 @@ ApplicationWindow {
             // 被弹出的页面从 0 滑到右侧屏外（早期写成 from: width → to: 0，页面会
             // 反而从右边滑进来再消失，看着像「返回按钮没反应」）
             NumberAnimation { property: "x"; from: 0; to: overlay.width; duration: 220; easing.type: Easing.InCubic }
+        }
+    }
+
+    Component {
+        id: homeComponent
+        PageHome {
+            anchors.fill: parent
+            wide: window.wide
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+        }
+    }
+
+    Component {
+        id: followingComponent
+        PageFollowing {
+            anchors.fill: parent
+            wide: window.wide
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            onLoginRequested: window.openLogin()
+        }
+    }
+
+    Component {
+        id: messageComponent
+        PageMessage {
+            anchors.fill: parent
+            wide: window.wide
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            onLoginRequested: window.openLogin()
+        }
+    }
+
+    Component {
+        id: mineComponent
+        PageMine {
+            anchors.fill: parent
+            wide: window.wide
+            onVideoRequested: (bvid) => window.openVideo(bvid)
+            onSettingsRequested: window.openSettings()
+            onSupportRequested: window.openSupportMe()
+            onFeedbackRequested: window.openFeedback()
+            onLoginRequested: window.openLogin()
+            // 离线缓存入口 → 覆盖层；动态/关注/粉丝统计 → 关注页
+            onDownloadRequested: window.openDownloads()
+            onFavoritesRequested: window.openFavorites()
+            onFollowingRequested: window.currentTab = 1
         }
     }
 

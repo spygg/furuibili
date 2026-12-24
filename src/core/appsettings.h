@@ -1,8 +1,11 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QVariantList>
 #include <QVariantMap>
+
+class QTimer;
 
 // 本地偏好 + 历史 / 收藏（均为本地数据，不依赖登录）
 class AppSettings : public QObject
@@ -21,6 +24,11 @@ class AppSettings : public QObject
     // 后台播放：开启后窗口关闭退到托盘、最小化都继续出声；关闭时最小化即暂停、关闭即退出
     Q_PROPERTY(bool backgroundPlay READ backgroundPlay WRITE setBackgroundPlay
                    NOTIFY backgroundPlayChanged)
+    // 播放速度：所有视频共用，重启后继续生效
+    Q_PROPERTY(qreal playbackRate READ playbackRate WRITE setPlaybackRate
+                   NOTIFY playbackRateChanged)
+    // 启动时自动续播上次未看完的视频 / 合集剧集
+    Q_PROPERTY(bool autoResume READ autoResume WRITE setAutoResume NOTIFY autoResumeChanged)
     Q_PROPERTY(QVariantList history READ history NOTIFY historyChanged)
     Q_PROPERTY(QVariantList favorites READ favorites NOTIFY favoritesChanged)
     Q_PROPERTY(QStringList searchHistory READ searchHistory NOTIFY searchHistoryChanged)
@@ -41,6 +49,7 @@ class AppSettings : public QObject
 
 public:
     explicit AppSettings(QObject *parent = nullptr);
+    ~AppSettings() override;
 
     int quality() const { return m_quality; }
     void setQuality(int qn);
@@ -61,6 +70,12 @@ public:
     void setAutoPlay(bool on);
     bool backgroundPlay() const { return m_backgroundPlay; }
     void setBackgroundPlay(bool on);
+    // 播放速度：所有视频共用，记在本地，重启后继续生效
+    qreal playbackRate() const { return m_playbackRate; }
+    void setPlaybackRate(qreal rate);
+    // 启动时续播上次未看完的视频
+    bool autoResume() const { return m_autoResume; }
+    void setAutoResume(bool on);
 
     QVariantList history() const { return m_history; }
     QVariantList favorites() const { return m_favorites; }
@@ -72,6 +87,13 @@ public:
     Q_INVOKABLE void addHistory(const QVariantMap &item);
     Q_INVOKABLE void removeHistory(const QString &bvid);
     Q_INVOKABLE void clearHistory();
+
+    // 播放进度（按 bvid + cid 记，多P/合集每集各记各的；列表按最近更新排序）
+    Q_INVOKABLE void savePlaybackProgress(const QVariantMap &item);
+    Q_INVOKABLE QVariantMap playbackProgress(const QString &bvid, qint64 cid = 0) const;
+    Q_INVOKABLE QVariantMap seasonProgress(qint64 seasonId) const;
+    Q_INVOKABLE QVariantMap lastPlayback() const;
+    Q_INVOKABLE void clearPlaybackProgress(const QString &bvid, qint64 cid = 0);
 
     Q_INVOKABLE bool isFavorite(const QString &bvid) const;
     Q_INVOKABLE void toggleFavorite(const QVariantMap &item);
@@ -100,6 +122,9 @@ signals:
     void playModeChanged();
     void autoPlayChanged();
     void backgroundPlayChanged();
+    void playbackRateChanged();
+    void autoResumeChanged();
+    void playbackProgressChanged();
     void historyChanged();
     void favoritesChanged();
     void searchHistoryChanged();
@@ -110,6 +135,8 @@ signals:
 private:
     void loadJsonList(const QString &key, QVariantList &target);
     void saveJsonList(const QString &key, const QVariantList &list);
+    void flushPendingJson();
+    void syncHistoryProgress(const QString &bvid);
 
     int m_quality = 64;
     bool m_danmakuEnabled = true;
@@ -119,7 +146,10 @@ private:
     int m_playMode = 0;
     bool m_autoPlay = true;
     bool m_backgroundPlay = true;
+    qreal m_playbackRate = 1.0;
+    bool m_autoResume = true;
     QVariantList m_history;
+    QVariantList m_playbackProgress;
     QVariantList m_favorites;
     QStringList m_searchHistory;
     bool m_logToFile = false;
@@ -128,4 +158,6 @@ private:
     QString m_apiToken;
     bool m_autoCheckUpdate = true;
     QString m_lastCheckAt;
+    QHash<QString, QString> m_pendingJson;
+    QTimer *m_flushTimer = nullptr;
 };

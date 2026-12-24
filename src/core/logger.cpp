@@ -69,6 +69,10 @@ Logger::Logger(QObject *parent)
     m_notifyTimer->setSingleShot(true);
     m_notifyTimer->setInterval(220);
     connect(m_notifyTimer, &QTimer::timeout, this, &Logger::logAppended);
+    m_flushTimer = new QTimer(this);
+    m_flushTimer->setSingleShot(true);
+    m_flushTimer->setInterval(1000);
+    connect(m_flushTimer, &QTimer::timeout, this, &Logger::flushFile);
 }
 
 Logger::~Logger()
@@ -82,6 +86,7 @@ void Logger::closeFile()
     if (!m_file)
         return;
     m_file->flush();
+    m_fileDirty = false;
     m_file->close();
     delete m_file;
     m_file = nullptr;
@@ -252,6 +257,25 @@ void Logger::scheduleNotify()
         m_notifyTimer->start();
 }
 
+void Logger::scheduleFlush()
+{
+    if (QThread::currentThread() != thread()) {
+        QMetaObject::invokeMethod(this, [this] { scheduleFlush(); }, Qt::QueuedConnection);
+        return;
+    }
+    if (m_flushTimer && !m_flushTimer->isActive())
+        m_flushTimer->start();
+}
+
+void Logger::flushFile()
+{
+    QMutexLocker lock(&m_mutex);
+    if (m_file && m_fileDirty) {
+        m_file->flush();
+        m_fileDirty = false;
+    }
+}
+
 void Logger::rollOver()
 {
     // 调用者已持有 m_mutex
@@ -290,6 +314,7 @@ void Logger::append(const QString &level, const QString &message)
     const QString stamp = QDateTime::currentDateTime()
                               .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
     const QString line = QStringLiteral("%1 [%2] %3").arg(stamp, level, body);
+    bool needFlush = false;
 
     {
         QMutexLocker lock(&m_mutex);
@@ -324,10 +349,18 @@ void Logger::append(const QString &level, const QString &message)
             if (m_file) {
                 m_file->write(line.toUtf8());
                 m_file->write("\n");
-                // 每条立即 flush：崩溃时最后几行不能丢
-                m_file->flush();
+                m_fileDirty = true;
+                needFlush = true;
+                // W/E/F 立即落盘保住关键现场；普通行交给 1 秒批量 flush，减少写盘次数
+                if (level == QLatin1String("W") || level == QLatin1String("E")
+                    || level == QLatin1String("F")) {
+                    m_file->flush();
+                    m_fileDirty = false;
+                }
             }
         }
     }
     scheduleNotify();
+    if (needFlush)
+        scheduleFlush();
 }

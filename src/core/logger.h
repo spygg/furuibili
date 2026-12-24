@@ -8,7 +8,7 @@
 // 与福瑞音乐（free_music_hunyuan）的 Logger 保持一致的行为：
 //   - qInstallMessageHandler 统一接管 qDebug/qInfo/qWarning/qCritical
 //   - Android 额外补一条 __android_log_write，否则 logcat 里再也看不到应用日志
-//   - 常驻文件句柄 + 每条 flush（崩溃时最后几行不丢）
+//   - 常驻文件句柄 + 1 秒批量 flush（W/E/F 立即 flush，崩溃时关键几行不丢）
 //   - **只有一个 furui.log**：不按天分文件、不生成 .1 副本；
 //     单文件上限 100 MB，超限时把文件重写成「最近 20 MB」再续写，
 //     因此长期开启也只占 100 MB，导出时永远只有这一个文件。
@@ -70,6 +70,8 @@ private:
     // 老版本按天写的 furui-YYYYMMDD.log 首次启用时改名继承为 furui.log
     void migrateLegacyLogs();
     void scheduleNotify();
+    void scheduleFlush();
+    void flushFile();
 
     mutable QMutex m_mutex;
     QStringList m_ring;
@@ -77,5 +79,7 @@ private:
     QString m_path;
     QString m_dir; // 已创建的日志目录，避免每条日志都做一次 mkpath 系统调用
     QFile *m_file = nullptr;
+    bool m_fileDirty = false;
     QTimer *m_notifyTimer = nullptr;
+    QTimer *m_flushTimer = nullptr;
 };

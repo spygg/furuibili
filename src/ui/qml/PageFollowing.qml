@@ -99,19 +99,21 @@ Item {
     }
 
     // ==================================================== 关注列表（第一层） ====
-    Flickable {
+    // 关注列表用 ListView 虚拟化：关注数很多时也只创建可见区域的 UP 主卡片。
+    ListView {
         id: userList
         anchors.fill: parent
         visible: !page.showUserVideos
-        contentWidth: width
-        contentHeight: userColumn.height + Theme.px(28)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        spacing: Theme.px(10)
+        leftMargin: page.sideMargin
+        rightMargin: page.sideMargin
+        bottomMargin: Theme.px(28)
+        model: Bili.following
 
-        Column {
-            id: userColumn
-            x: page.sideMargin
-            width: parent.width - x * 2
+        header: Column {
+            width: userList.width - userList.leftMargin - userList.rightMargin
             spacing: Theme.px(10)
 
             Item { width: 1; height: Theme.px(6) }
@@ -218,12 +220,11 @@ Item {
                 wrapMode: Text.Wrap
             }
 
-            Repeater {
-                model: Bili.following
+        }
 
-                delegate: Rectangle {
-                    width: userColumn.width
-                    height: Theme.px(68)
+        delegate: Rectangle {
+            width: userList.width - userList.leftMargin - userList.rightMargin
+            height: Theme.px(68)
                     radius: Theme.radius
                     color: userMouse.containsMouse ? Theme.hover : Theme.card
                     border.width: 1
@@ -290,7 +291,10 @@ Item {
                         })
                     }
                 }
-            }
+
+        footer: Column {
+            width: userList.width - userList.leftMargin - userList.rightMargin
+            spacing: Theme.px(10)
 
             // 加载更多（关注人数通常不止一页）
             Rectangle {
@@ -335,7 +339,7 @@ Item {
 
                 CompLoading {
                     anchors.centerIn: parent
-                    running: true
+                    running: Bili.followingLoading
                     text: qsTr("正在加载关注列表")
                 }
             }
@@ -592,7 +596,7 @@ Item {
 
                 CompLoading {
                     anchors.centerIn: parent
-                    running: true
+                    running: Bili.userVideosLoading
                     text: qsTr("正在加载投稿")
                 }
             }

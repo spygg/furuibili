@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Window
 import BiliQml
 
 // 首页轮播：取排行榜前 6 条，B 站风格的大图 + 渐变压字
@@ -7,6 +8,7 @@ Item {
     id: banner
     property var items: []
     property int currentIndex: 0
+    readonly property bool windowActive: Window.window ? Window.window.active : true
     signal activated(var video)
 
     clip: true
@@ -98,7 +100,7 @@ Item {
 
     Timer {
         interval: 5000
-        running: banner.items.length > 1 && banner.visible
+        running: banner.items.length > 1 && banner.visible && banner.windowActive
         repeat: true
         onTriggered: banner.currentIndex = (banner.currentIndex + 1) % banner.items.length
     }

@@ -346,28 +346,23 @@ Item {
                 }
             }
 
-            Flickable {
+            // 横向历史条用 ListView 虚拟化：只创建屏幕内及附近的卡片，
+            // 历史记录很多时也不会一次性实例化上百个封面 / 文本节点。
+            ListView {
+                id: historyList
                 width: parent.width
                 height: Settings.history.length > 0 ? Theme.px(126) : 0
-                contentWidth: historyRow.width
-                flickableDirection: Flickable.HorizontalFlick
-                clip: true
                 visible: height > 0
+                orientation: ListView.Horizontal
+                spacing: Theme.px(10)
+                clip: true
                 boundsBehavior: Flickable.StopAtBounds
+                model: Settings.history
 
-                Row {
-                    id: historyRow
-                    spacing: Theme.px(10)
-
-                    Repeater {
-                        model: Settings.history
-
-                        delegate: CompVideoCard {
-                            width: Theme.px(150)
-                            video: modelData
-                            onClicked: page.videoRequested(modelData.bvid)
-                        }
-                    }
+                delegate: CompVideoCard {
+                    width: Theme.px(150)
+                    video: modelData
+                    onClicked: page.videoRequested(modelData.bvid)
                 }
             }
 

@@ -32,9 +32,16 @@ Item {
     }
 
     // 分区快捷入口 / 外部调用：切到排行并选中分区
+    property string pendingRankRid: "0"
+    property bool hasPendingRankRid: false
     function selectRank(rid) {
         mode = 1
-        rankPage.selectRid(rid ? String(rid) : "0")
+        pendingRankRid = rid ? String(rid) : "0"
+        hasPendingRankRid = true
+        if (rankLoader.item) {
+            hasPendingRankRid = false
+            rankLoader.item.selectRid(pendingRankRid)
+        }
     }
 
     Component.onCompleted: ensureLoaded()
@@ -295,10 +302,22 @@ Item {
             }
 
             // ---------------- 排行榜 ----------------
-            PageRank {
-                id: rankPage
-                wide: page.wide
-                onVideoRequested: (bvid) => page.videoRequested(bvid)
+            // 推进排行才实例化，首页启动时少建 18 个分类 + 榜单网格
+            Loader {
+                id: rankLoader
+                active: page.mode === 1
+                sourceComponent: Component {
+                    PageRank {
+                        wide: page.wide
+                        onVideoRequested: (bvid) => page.videoRequested(bvid)
+                    }
+                }
+                onLoaded: {
+                    if (page.hasPendingRankRid) {
+                        page.hasPendingRankRid = false
+                        item.selectRid(page.pendingRankRid)
+                    }
+                }
             }
         }
     }

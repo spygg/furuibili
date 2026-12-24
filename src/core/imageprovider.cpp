@@ -20,13 +20,17 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <algorithm>
 #include <memory>
 
 namespace {
-// QCache 的 totalCost 以 insert() 传入的 cost 为单位；这里按图像字节数计费，
-// 上限 96 MiB。原来写成 96*1024 且 insert 用默认 cost=1，等价于最多缓存
-// 98304 张图（单张最大 1280x1280x4≈6MB 时理论占用可达数百 GB）。
-QCache<QString, QImage> g_memory(96 * 1024 * 1024);
+// QCache 的 totalCost 以 insert() 传入的 cost 为单位；这里按图像字节数计费。
+// 缓存只是避免同一张封面在列表滚动时反复解码，32 MiB 足够覆盖几屏卡片，
+// 车机 / 平板 / 手机上也比原先的 96 MiB 省下大量常驻内存。
+constexpr int kMemoryCacheBytes = 32 * 1024 * 1024;
+constexpr int kMaxDiskFiles = 400;
+constexpr qint64 kMaxDiskBytes = 64LL * 1024 * 1024;
+QCache<QString, QImage> g_memory(kMemoryCacheBytes);
 QMutex g_memoryMutex;
 
 QString cacheDir()
@@ -42,19 +46,37 @@ QString cacheDir()
     return dir;
 }
 
-// 每 5 分钟清理一次磁盘缓存，最多保留 512 张，避免车机/手机存储被慢慢写满
+// 每 5 分钟清理一次磁盘缓存：按最近使用时间保留最新的文件，
+// 同时限制「最多 400 张 / 总大小 64 MiB」，避免车机/手机存储被慢慢写满。
 void pruneDiskCache()
 {
+    static QMutex pruneMutex;
     static qint64 lastPrune = 0;
     const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QMutexLocker locker(&pruneMutex);
     if (now - lastPrune < 300)
         return;
     lastPrune = now;
-    const QFileInfoList files = QDir(cacheDir()).entryInfoList(
-        QStringList{QStringLiteral("*.img")}, QDir::Files, QDir::Time | QDir::Reversed);
-    constexpr int kMaxFiles = 512;
-    for (int i = kMaxFiles; i < files.size(); ++i)
-        QFile::remove(files.at(i).absoluteFilePath());
+
+    QFileInfoList files = QDir(cacheDir()).entryInfoList(
+        QStringList{QStringLiteral("*.img")}, QDir::Files, QDir::NoSort);
+    if (files.isEmpty())
+        return;
+    std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) {
+        return a.lastModified() > b.lastModified();
+    });
+
+    qint64 keptBytes = 0;
+    int kept = 0;
+    for (const QFileInfo &file : files) {
+        const qint64 size = file.size();
+        if (kept >= kMaxDiskFiles || keptBytes + size > kMaxDiskBytes) {
+            QFile::remove(file.absoluteFilePath());
+        } else {
+            ++kept;
+            keptBytes += size;
+        }
+    }
 }
 
 // QQuickPixmapReader 线程里共用一个 NAM：连接复用，避免每张封面都建一套 DNS/socket 池
@@ -191,8 +213,6 @@ private:
 
             if (image.width() > 1280 || image.height() > 1280)
                 image = image.scaled(1280, 1280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            qDebug("[img] 成功 %dx%d（%d 字节） %s", image.width(), image.height(),
-                   int(data.size()), qUtf8Printable(m_url));
             image.save(file, "JPG", 88);
             pruneDiskCache();
             finishWith(image);
@@ -215,8 +235,7 @@ QQuickImageResponse *ThumbProvider::requestImageResponse(const QString &id, cons
     const QString url = QString::fromUtf8(decoded);
     if (url.isEmpty())
         qWarning("[img] provider 收到无法解码的 id：%s", qUtf8Printable(id.left(80)));
-    else
-        qDebug("[img] 请求 %s", qUtf8Printable(url));
+    // 封面请求量很大，成功路径不再逐张打日志，避免滚动列表时刷屏、拖慢主线程
     return new ThumbResponse(url);
 }
 

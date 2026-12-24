@@ -143,6 +143,7 @@ private:
     QRect m_lastGeom;
     // QML 请求的常亮状态（视频在播），最终生效值还要与「应用是否在前台」相与
     bool m_keepScreenOn = false;
+    int m_appliedKeepScreenOn = -1;
     qreal m_emittedSafeTop = 0;
     qreal m_emittedSafeLeft = 0;
     qreal m_emittedSafeRight = 0;

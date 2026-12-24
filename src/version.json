@@ -1,6 +1,6 @@
 {
   "version": "1.3.23",
-  "desc": "新增\n- 意见反馈：「我的」页新增入口。可写反馈正文、选择照片（支持多选，缩略图可随时删除）、勾选是否附带最近日志（最近 512 KB，只带日志尾部不拖垮邮件），一键调起系统邮件应用发到 justrock@outlook.com；设备上没装邮件应用时，可一键复制反馈内容自行粘贴发送。\n- 支持我：「我的」页新增「支持我」，内含微信 / 支付宝收款码，方便的话请作者喝杯咖啡，支持持续更新。\n\n优化\n- 应用图标改自适应：粉色底铺满整个图标、中间的电视主体放大，去掉启动器图标外圈那圈多余的白色底座。",
+  "desc": "优化\n- Android：降低播放/后台资源占用。MediaSession 通知与进度推送去重节流（进度只更新播放状态，不反复重建通知），前台/锁屏状态同步频率降低；SystemUi/WindowInsets 重复 JNI 调用与重复系统栏刷新去重；日志改为批量刷盘（W/E/F 仍立即落盘）；弹幕/轮播在窗口不可见或失焦时暂停定时刷新。\n- 播放页：续播按 bvid+cid 记忆并支持合集续播；补全本地/云端收藏状态；播放设置面板统一倍速/弹幕/清晰度/镜像/循环等入口；横屏顶栏与搜索栏高度收紧。\n\n修复\n- 播放结束/切集时进度保存与恢复异常；收藏状态仅依赖本地导致误显示。\n- Android 前台服务/通知在进度刷新时重复重建的问题。\n\n说明\n- Android 端当前设备若 FFmpeg 硬解不可用仍会回退软解，本次主要降低外围 CPU/资源开销。",
   "history": [
     {
       "version": "1.3.21",
@@ -80,9 +80,9 @@
     }
   ],
   "downloads": {
-    "windows": "https://github.com/spygg/furuibili/releases/download/v1.3.23/FuruiBilibili-windows-x64.zip",
-    "linux": "https://github.com/spygg/furuibili/releases/download/v1.3.23/FuruiBilibili-linux-x86_64.AppImage",
-    "macos": "https://github.com/spygg/furuibili/releases/download/v1.3.23/FuruiBilibili-macos-x86_64.zip",
-    "android": "https://github.com/spygg/furuibili/releases/download/v1.3.23/FuruiBilibili-android-arm64-v8a.apk"
+    "windows": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-windows-x64.zip",
+    "linux": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-linux-x86_64.AppImage",
+    "macos": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-macos-x86_64.zip",
+    "android": "https://github.com/spygg/furuibili/releases/download/v{version}/FuruiBilibili-android-arm64-v8a.apk"
   }
 }

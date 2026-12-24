@@ -40,6 +40,7 @@ Item {
     }
 
     function selectRid(rid) {
+        initialized = true
         currentRid = rid
         Bili.loadRanking(rid)
     }

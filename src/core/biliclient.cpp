@@ -938,6 +938,21 @@ void BiliClient::clearFavorites()
     emit favoriteHasMoreChanged();
 }
 
+bool BiliClient::isFavoriteVideo(const QString &bvid) const
+{
+    if (bvid.isEmpty())
+        return false;
+    const auto contains = [&bvid](const VariantListModel &model) {
+        const int n = model.count();
+        for (int i = 0; i < n; ++i) {
+            if (model.get(i).value(QStringLiteral("bvid")).toString() == bvid)
+                return true;
+        }
+        return false;
+    };
+    return contains(m_favoriteVideos) || contains(m_allFavorites);
+}
+
 void BiliClient::refreshFavorites()
 {
     const QString session = cookieValue(QStringLiteral("SESSDATA"));
@@ -2571,7 +2586,7 @@ void BiliClient::loadVideo(const QString &bvid)
 
 void BiliClient::resolveCastUrl(const QString &bvid, qint64 cid)
 {
-    // DLNA 的 SetAVTransportURI 只收一个 URI：DASH 的音画分离轨没法在电视上同步，
+    // DLNA 的 SetAVTransportURI 只收一个 URI：DASH 的音画分离轨没法在电视上同步。
     // 所以这里强制 fnval=1 拿音视频一体的 MP4（单文件最高 720P）。
     QUrlQuery params;
     params.addQueryItem(QStringLiteral("bvid"), bvid);
@@ -2597,7 +2612,7 @@ void BiliClient::resolveCastUrl(const QString &bvid, qint64 cid)
                 const QString raw = durl.first().toObject()
                                         .value(QStringLiteral("url"))
                                         .toString();
-                // B 站 CDN 要 Referer，电视直连会被拒；必须走 MediaProxy 的局域网地址
+                // B 站 CDN 验 Referer，电视直连会被拒；必须走 MediaProxy 的局域网地址
                 const QString lan = m_proxy ? m_proxy->lanUrl(raw) : raw;
                 if (lan.isEmpty()) {
                     emit errorOccurred(

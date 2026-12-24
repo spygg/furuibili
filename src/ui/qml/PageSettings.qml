@@ -180,6 +180,51 @@ Item {
                         font.pixelSize: Theme.px(10)
                         wrapMode: Text.Wrap
                     }
+
+                    Text {
+                        text: qsTr("默认播放速度")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(13)
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: Theme.px(8)
+
+                        Repeater {
+                            model: [0.75, 1.0, 1.25, 1.5, 2.0]
+
+                            delegate: Rectangle {
+                                readonly property bool active: Math.abs(Settings.playbackRate - modelData) < 0.001
+                                width: Theme.px(64)
+                                height: Theme.px(32)
+                                radius: height / 2
+                                color: active ? Theme.pink : Theme.bg
+                                border.width: active ? 0 : 1
+                                border.color: Theme.line
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: (modelData === 1.0 ? "1.0" : "" + modelData) + "x"
+                                    color: active ? "white" : Theme.text
+                                    font.pixelSize: Theme.px(12)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: Settings.playbackRate = modelData
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: qsTr("进入视频后也会记住上次播放位置，重启软件可继续播放")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(10)
+                        wrapMode: Text.Wrap
+                    }
                 }
             }
 
@@ -465,6 +510,40 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             checked: Settings.autoPlay
                             onToggled: Settings.autoPlay = checked
+                        }
+                    }
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(resumeLabels.height, resumeSwitch.height)
+
+                        Column {
+                            id: resumeLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(64)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("启动时续播上次进度")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("正常打开软件时自动回到上次未看完的视频 / 合集剧集")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: resumeSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.autoResume
+                            onToggled: Settings.autoResume = checked
                         }
                     }
 

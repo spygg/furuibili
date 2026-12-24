@@ -196,6 +196,9 @@ void PlatformAdapter::applyKeepScreenOn()
 {
     const bool active = QGuiApplication::applicationState() == Qt::ApplicationActive;
     const bool on = m_keepScreenOn && active;
+    // 应用前后台切换会频繁触发，先前的组合态已经下发过时不再跨 JNI。
+    if (m_appliedKeepScreenOn == int(on))
+        return;
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QJniObject context = QNativeInterface::QAndroidApplication::context();
     if (!context.isValid())
@@ -211,6 +214,7 @@ void PlatformAdapter::applyKeepScreenOn()
 #else
     Q_UNUSED(on);
 #endif
+    m_appliedKeepScreenOn = int(on);
     qInfo("[platform] 屏幕常亮 %s（播放中=%d 前台=%d）",
           on ? "开" : "关", int(m_keepScreenOn), int(active));
 }
@@ -239,25 +243,41 @@ void PlatformAdapter::querySurfaceOffset(QQuickWindow *window)
     QJniEnvironment env;
     if (!env.isValid())
         return;
-    jclass actClass = env->FindClass("android/app/Activity");
-    jclass winClass = actClass ? env->FindClass("android/view/Window") : nullptr;
-    jclass viewClass = winClass ? env->FindClass("android/view/View") : nullptr;
-    jmethodID getWindowM = actClass
-            ? env->GetMethodID(actClass, "getWindow", "()Landroid/view/Window;")
-            : nullptr;
-    jmethodID getDecorM = winClass
-            ? env->GetMethodID(winClass, "getDecorView", "()Landroid/view/View;")
-            : nullptr;
-    jmethodID findViewByIdM = viewClass
-            ? env->GetMethodID(viewClass, "findViewById", "(I)Landroid/view/View;")
-            : nullptr;
-    jmethodID locM = viewClass
-            ? env->GetMethodID(viewClass, "getLocationOnScreen", "([I)V")
-            : nullptr;
-    if (!getWindowM || !getDecorM || !findViewByIdM || !locM) {
-        env->ExceptionClear();
-        return;
+    // 这些类/方法 ID 进程生命周期内不变：只查一次，后续刷新只做对象调用。
+    struct SurfaceOffsetJni {
+        jmethodID getWindow = nullptr;
+        jmethodID getDecor = nullptr;
+        jmethodID findById = nullptr;
+        jmethodID loc = nullptr;
+        bool tried = false;
+        bool ok = false;
+    };
+    static SurfaceOffsetJni jni;
+    if (!jni.tried) {
+        jni.tried = true;
+        JNIEnv *e = env.jniEnv();
+        jclass actClass = e ? e->FindClass("android/app/Activity") : nullptr;
+        jclass winClass = actClass ? e->FindClass("android/view/Window") : nullptr;
+        jclass viewClass = winClass ? e->FindClass("android/view/View") : nullptr;
+        if (actClass && winClass && viewClass) {
+            jni.getWindow = e->GetMethodID(actClass, "getWindow", "()Landroid/view/Window;");
+            jni.getDecor = e->GetMethodID(winClass, "getDecorView", "()Landroid/view/View;");
+            jni.findById = e->GetMethodID(viewClass, "findViewById", "(I)Landroid/view/View;");
+            jni.loc = e->GetMethodID(viewClass, "getLocationOnScreen", "([I)V");
+        }
+        if (e && e->ExceptionCheck())
+            e->ExceptionClear();
+        if (actClass) e->DeleteLocalRef(actClass);
+        if (winClass) e->DeleteLocalRef(winClass);
+        if (viewClass) e->DeleteLocalRef(viewClass);
+        jni.ok = jni.getWindow && jni.getDecor && jni.findById && jni.loc;
     }
+    if (!jni.ok)
+        return;
+    jmethodID getWindowM = jni.getWindow;
+    jmethodID getDecorM = jni.getDecor;
+    jmethodID findViewByIdM = jni.findById;
+    jmethodID locM = jni.loc;
     jobject windowObj = env->CallObjectMethod(activity.object<jobject>(), getWindowM);
     jobject decorObj = windowObj ? env->CallObjectMethod(windowObj, getDecorM) : nullptr;
     // DecorView 本身恒在全屏原点（frame 报全屏），真正被 ROM 下移的是内容层
@@ -320,6 +340,7 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     // 「系统报了多少 → 已经让出多少 → 缺口多少 → 最终补多少」必须全部落盘，
     // 否则「顶部少补 32dp」这种事只能靠猜（v1.3.16 就是这么猜错两轮的）。
     AndroidInsets dbgAi;                                  // 原始 insets（状态栏/导航栏/挖孔）
+    AndroidInsets ai;                                     // 本次查询复用给末尾的挖孔字段，避免二次 JNI
     qreal dbgSafeTop = 0, dbgSafeBottom = 0, dbgSafeLeft = 0, dbgSafeRight = 0;  // Qt safeArea
     qreal dbgQtTop = 0, dbgQtBottom = 0, dbgQtSide = 0;   // 已让出（窗口/safeArea/表面偏移）
     qreal dbgMissingTop = 0, dbgMissingBottom = 0;        // 差额（负数=已让出比系统报的还多）
@@ -332,7 +353,7 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
         // 再按差额补就是双重让出。按平台能力区分，不是按 Qt 版本号。
         const bool surfacePreOffset =
                 QNativeInterface::QAndroidApplication::sdkVersion() < 35;
-        const AndroidInsets ai = queryAndroidInsets(window->devicePixelRatio());
+        ai = queryAndroidInsets(window->devicePixelRatio());
         dbgAi = ai;
         if (ai.valid) {
             // 原始状态栏高度不受下面的差额折抵影响：车机上报 0 时 QML 用它判断
@@ -517,9 +538,17 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     // 首次或值变化都打一行；横竖屏切换时 l/t/r/b 可能全是 0（Qt 自己内缩了内容区），
     // 但 osSafe*（Qt safeArea 原始值）变了也必须 emit —— QML 的 padding 绑定要跟着刷新。
     static bool s_firstInsetsLog = true;
+    const qreal newCutoutLeft = (window && ai.valid) ? ai.cl : m_cutoutLeft;
+    const qreal newCutoutTop = (window && ai.valid) ? ai.ct : m_cutoutTop;
+    const qreal newCutoutRight = (window && ai.valid) ? ai.cr : m_cutoutRight;
+    const qreal newCutoutBottom = (window && ai.valid) ? ai.cb : m_cutoutBottom;
     const bool unchanged =
             qFuzzyCompare(l, m_insetLeft) && qFuzzyCompare(t, m_insetTop)
             && qFuzzyCompare(r, m_insetRight) && qFuzzyCompare(b, m_insetBottom)
+            && qFuzzyCompare(newCutoutLeft, m_cutoutLeft)
+            && qFuzzyCompare(newCutoutTop, m_cutoutTop)
+            && qFuzzyCompare(newCutoutRight, m_cutoutRight)
+            && qFuzzyCompare(newCutoutBottom, m_cutoutBottom)
             && qFuzzyCompare(m_osSafeTop, m_emittedSafeTop)
             && qFuzzyCompare(m_osSafeLeft, m_emittedSafeLeft)
             && qFuzzyCompare(m_osSafeRight, m_emittedSafeRight)
@@ -567,16 +596,11 @@ void PlatformAdapter::refreshInsets(QQuickWindow *window)
     m_insetTop = t;
     m_insetRight = r;
     m_insetBottom = b;
-    // 挖孔单独留一份给 QML（全屏播放条按它让开挖孔）
-    if (window) {
-        const AndroidInsets raw = queryAndroidInsets(window->devicePixelRatio());
-        if (raw.valid) {
-            m_cutoutLeft = raw.cl;
-            m_cutoutTop = raw.ct;
-            m_cutoutRight = raw.cr;
-            m_cutoutBottom = raw.cb;
-        }
-    }
+    // 挖孔单独留一份给 QML（全屏播放条按它让开挖孔）；复用上方已查询到的 ai
+    m_cutoutLeft = newCutoutLeft;
+    m_cutoutTop = newCutoutTop;
+    m_cutoutRight = newCutoutRight;
+    m_cutoutBottom = newCutoutBottom;
     m_emittedSafeTop = m_osSafeTop;
     m_emittedSafeLeft = m_osSafeLeft;
     m_emittedSafeRight = m_osSafeRight;

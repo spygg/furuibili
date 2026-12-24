@@ -81,10 +81,23 @@ public class MediaSessionService extends MediaBrowserService {
     private static volatile long sDuration = 0;
     private static volatile boolean sPlaying = false;
     private static volatile long sPosition = 0;
+    private static volatile float sSpeed = 1.0f;
 
     private MediaSession mSession;
     private NotificationManager mNotificationManager;
     private BroadcastReceiver mNoisyReceiver;
+    // 通知只在「播放态 / 元数据」变化时重建；进度只更新 PlaybackState（系统按 speed 自行插值）。
+    private Boolean mNotifiedPlaying = null;
+    // 通知里的 PendingIntent / Action 全部按需构造并缓存，避免进度或状态刷新时反复分配。
+    private PendingIntent mLaunchIntent;
+    private PendingIntent mPrevIntent;
+    private PendingIntent mPlayIntent;
+    private PendingIntent mPauseIntent;
+    private PendingIntent mNextIntent;
+    private Notification.Action mPrevAction;
+    private Notification.Action mPlayAction;
+    private Notification.Action mPauseAction;
+    private Notification.Action mNextAction;
 
     public static void start(Context ctx) {
         if (ctx == null)
@@ -102,25 +115,37 @@ public class MediaSessionService extends MediaBrowserService {
 
     public static void updateMetadata(String title, String artist, String album,
                                       String cover, long duration) {
-        sTitle = title == null ? "" : title;
-        sArtist = artist == null ? "" : artist;
-        sAlbum = album == null ? "" : album;
-        sCover = cover == null ? "" : cover;
+        final String t = title == null ? "" : title;
+        final String ar = artist == null ? "" : artist;
+        final String al = album == null ? "" : album;
+        final String c = cover == null ? "" : cover;
+        if (t.equals(sTitle) && ar.equals(sArtist) && al.equals(sAlbum)
+                && c.equals(sCover) && duration == sDuration)
+            return;
+        sTitle = t;
+        sArtist = ar;
+        sAlbum = al;
+        sCover = c;
         sDuration = duration;
         MediaSessionService service = sInstance;
         if (service != null) {
-            service.pushSessionState();
+            service.pushMetadata();
             service.refreshNotification();
         }
     }
 
-    public static void updatePlayback(boolean playing, long position) {
+    public static void updatePlayback(boolean playing, long position, float speed) {
+        final long pos = Math.max(0, position);
+        final float rate = speed > 0f ? speed : 1.0f;
+        if (sPlaying == playing && sPosition == pos && sSpeed == rate)
+            return;
         sPlaying = playing;
-        sPosition = Math.max(0, position);
+        sPosition = pos;
+        sSpeed = rate;
         MediaSessionService service = sInstance;
         if (service != null) {
-            service.pushSessionState();
-            service.refreshNotification();
+            service.pushPlaybackState();
+            service.syncNotificationPlaying();
         }
     }
 
@@ -269,7 +294,8 @@ public class MediaSessionService extends MediaBrowserService {
         registerReceiver(mNoisyReceiver,
                 new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
 
-        pushSessionState();
+        pushMetadata();
+        pushPlaybackState();
         startForeground(NOTIFICATION_ID, buildNotification());
     }
 
@@ -289,7 +315,8 @@ public class MediaSessionService extends MediaBrowserService {
             shutdown();
             return START_NOT_STICKY;
         }
-        refreshNotification();
+        // 无 action 的普通启动（onCreate 已 startForeground）或媒体键命令不再重建通知：
+        // sendCommand 里只在播放态真正变化时刷新。
         return START_NOT_STICKY;
     }
 
@@ -342,18 +369,27 @@ public class MediaSessionService extends MediaBrowserService {
                 return;
             sLastSkipAt = now;
         }
-        if (action == CMD_PLAY)
+        boolean playChanged = false;
+        if (action == CMD_PLAY && !sPlaying) {
             sPlaying = true;
-        else if (action == CMD_PAUSE)
+            playChanged = true;
+        } else if (action == CMD_PAUSE && sPlaying) {
             sPlaying = false;
+            playChanged = true;
+        }
         try {
             onNativeCommand(action, position);
         } catch (Throwable t) {
             Log.w(TAG, "native command failed: " + action, t);
         }
+        MediaSessionService service = sInstance;
+        if (playChanged && service != null) {
+            service.pushPlaybackState();
+            service.syncNotificationPlaying();
+        }
     }
 
-    private void pushSessionState() {
+    private void pushMetadata() {
         if (mSession == null)
             return;
         MediaMetadata.Builder metadata = new MediaMetadata.Builder()
@@ -365,7 +401,11 @@ public class MediaSessionService extends MediaBrowserService {
         if (art != null)
             metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
         mSession.setMetadata(metadata.build());
+    }
 
+    private void pushPlaybackState() {
+        if (mSession == null)
+            return;
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                 | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
                 | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS
@@ -373,8 +413,14 @@ public class MediaSessionService extends MediaBrowserService {
         PlaybackState.Builder state = new PlaybackState.Builder()
                 .setActions(actions)
                 .setState(sPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                        sPosition, sPlaying ? 1.0f : 0.0f);
+                        sPosition, sPlaying ? Math.max(0.1f, sSpeed) : 0.0f);
         mSession.setPlaybackState(state.build());
+    }
+
+    /** 播放/暂停切换才重建通知；纯进度更新走 pushPlaybackState()。 */
+    private void syncNotificationPlaying() {
+        if (mNotifiedPlaying == null || mNotifiedPlaying.booleanValue() != sPlaying)
+            refreshNotification();
     }
 
     private void refreshNotification() {
@@ -382,6 +428,7 @@ public class MediaSessionService extends MediaBrowserService {
             return;
         try {
             mNotificationManager.notify(NOTIFICATION_ID, buildNotification());
+            mNotifiedPlaying = sPlaying;
         } catch (Throwable t) {
             Log.w(TAG, "notify failed", t);
         }
@@ -403,14 +450,9 @@ public class MediaSessionService extends MediaBrowserService {
         if (art != null)
             builder.setLargeIcon(art);
 
-        builder.addAction(new Notification.Action.Builder(
-                android.R.drawable.ic_media_previous, "上一个", serviceIntent(ACTION_PREV)).build());
-        builder.addAction(new Notification.Action.Builder(
-                sPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                sPlaying ? "暂停" : "播放",
-                serviceIntent(sPlaying ? ACTION_PAUSE : ACTION_PLAY)).build());
-        builder.addAction(new Notification.Action.Builder(
-                android.R.drawable.ic_media_next, "下一个", serviceIntent(ACTION_NEXT)).build());
+        builder.addAction(prevAction());
+        builder.addAction(sPlaying ? pauseAction() : playAction());
+        builder.addAction(nextAction());
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             Notification.MediaStyle style = new Notification.MediaStyle()
@@ -418,6 +460,7 @@ public class MediaSessionService extends MediaBrowserService {
                     .setShowActionsInCompactView(0, 1, 2);
             builder.setStyle(style);
         }
+        mNotifiedPlaying = sPlaying;
         return builder.build();
     }
 
@@ -431,15 +474,67 @@ public class MediaSessionService extends MediaBrowserService {
         mNotificationManager.createNotificationChannel(channel);
     }
 
+    private Notification.Action prevAction() {
+        if (mPrevAction == null)
+            mPrevAction = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_previous, "上一个", serviceIntent(ACTION_PREV)).build();
+        return mPrevAction;
+    }
+
+    private Notification.Action playAction() {
+        if (mPlayAction == null)
+            mPlayAction = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_play, "播放", serviceIntent(ACTION_PLAY)).build();
+        return mPlayAction;
+    }
+
+    private Notification.Action pauseAction() {
+        if (mPauseAction == null)
+            mPauseAction = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_pause, "暂停", serviceIntent(ACTION_PAUSE)).build();
+        return mPauseAction;
+    }
+
+    private Notification.Action nextAction() {
+        if (mNextAction == null)
+            mNextAction = new Notification.Action.Builder(
+                    android.R.drawable.ic_media_next, "下一个", serviceIntent(ACTION_NEXT)).build();
+        return mNextAction;
+    }
+
     private PendingIntent launchAppIntent() {
-        Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
-        if (intent == null)
-            return null;
-        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        return PendingIntent.getActivity(this, 0, intent, pendingFlags());
+        if (mLaunchIntent == null) {
+            Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (intent == null)
+                return null;
+            intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            mLaunchIntent = PendingIntent.getActivity(this, 0, intent, pendingFlags());
+        }
+        return mLaunchIntent;
     }
 
     private PendingIntent serviceIntent(String action) {
+        if (ACTION_PREV.equals(action)) {
+            if (mPrevIntent == null)
+                mPrevIntent = createServiceIntent(action);
+            return mPrevIntent;
+        }
+        if (ACTION_PLAY.equals(action)) {
+            if (mPlayIntent == null)
+                mPlayIntent = createServiceIntent(action);
+            return mPlayIntent;
+        }
+        if (ACTION_PAUSE.equals(action)) {
+            if (mPauseIntent == null)
+                mPauseIntent = createServiceIntent(action);
+            return mPauseIntent;
+        }
+        if (mNextIntent == null)
+            mNextIntent = createServiceIntent(action);
+        return mNextIntent;
+    }
+
+    private PendingIntent createServiceIntent(String action) {
         Intent intent = new Intent(this, MediaSessionService.class).setAction(action);
         return PendingIntent.getService(this, action.hashCode(), intent, pendingFlags());
     }

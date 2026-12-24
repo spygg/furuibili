@@ -7,7 +7,6 @@ Item {
     property bool playing: false
     property real posMs: 0
     property real durMs: 0
-    property bool danmakuOn: true
     property bool fullscreen: false
     // 投屏进行中：投屏图标常亮
     property bool casting: false
@@ -27,7 +26,7 @@ Item {
 
     signal togglePlay()
     signal seekTo(real ms)
-    signal toggleDanmaku()
+    signal settingsClicked()
     signal qualityClicked()
     signal loopClicked()
     signal fullscreenClicked()
@@ -229,7 +228,7 @@ Item {
                 }
             }
 
-            // 右：循环 / 弹幕 / 画质 / 全屏
+            // 右：循环 / 播放设置 / 画质 / 全屏
             Row {
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
@@ -271,25 +270,17 @@ Item {
                     MouseArea { anchors.fill: parent; onClicked: bar.loopClicked() }
                 }
 
+                // 官方同款：播放设置入口（弹幕开关、倍速、弹幕样式都收进设置面板）
                 Item {
                     width: Theme.px(34)
                     height: Theme.px(30)
                     Glyph {
                         anchors.centerIn: parent
-                        source: "assets/ic_danmaku.svg"
-                        size: Theme.px(20)
-                        color: bar.danmakuOn ? "white" : "#88FFFFFF"
-                        opacity: bar.danmakuOn ? 1.0 : 0.6
-                    }
-                    Rectangle {
-                        visible: !bar.danmakuOn
-                        width: parent.width * 0.6
-                        height: Theme.px(1.5)
+                        source: "assets/ic_setting.svg"
+                        size: Theme.px(19)
                         color: "white"
-                        anchors.centerIn: parent
-                        rotation: -35
                     }
-                    MouseArea { anchors.fill: parent; onClicked: bar.toggleDanmaku() }
+                    MouseArea { anchors.fill: parent; onClicked: bar.settingsClicked() }
                 }
 
                 Item {

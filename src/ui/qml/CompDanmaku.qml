@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import BiliQml
 
 // 弹幕层：按播放进度把弹幕“投放”到空闲轨道，靠 QML 动画从右往左滚动
@@ -9,6 +10,8 @@ Item {
     property real positionMs: 0
     property bool playing: false
     property bool active: true
+    // 切后台/锁屏后窗口不再 active：停止 30Hz 时钟与推进，回前台再继续
+    readonly property bool onStage: Window.window ? Window.window.active : true
     property real textOpacity: 0.92
     property int fontSize: 18
     property real speed: 1.0
@@ -25,6 +28,26 @@ Item {
     property double lastPos: -1
     property var laneEnd: []
     property int uidSeq: 0
+    // 主动弹幕时间轴（毫秒）：所有弹幕共用同一时钟和 30Hz 定时器，代替
+    // 每条弹幕各自一个 NumberAnimation，避免视频 25/30fps 时 QML 动画
+    // 仍按 60fps 驱动整窗重绘。暂停时定时器停止，弹幕也随之停住。
+    property double phase: 0
+    property double lastTick: 0
+
+    Timer {
+        id: ticker
+        interval: 33
+        repeat: true
+        running: dmLayer.playing && dmLayer.active && dmLayer.onStage && dm.count > 0
+        onRunningChanged: dmLayer.lastTick = running ? Date.now() : 0
+        onTriggered: {
+            var now = Date.now()
+            var dt = now - dmLayer.lastTick
+            dmLayer.lastTick = now
+            // 卡顿/切后台后单次最多推进 100ms，避免弹幕瞬移
+            dmLayer.phase += Math.max(0, Math.min(100, dt))
+        }
+    }
 
     function resetTo(sec) {
         dm.clear()
@@ -68,7 +91,7 @@ Item {
     }
 
     function advance() {
-        if (!active || items.length === 0)
+        if (!active || !onStage || items.length === 0)
             return
         var pos = positionMs / 1000.0
         if (lastPos < 0 || pos < lastPos - 0.4 || pos > lastPos + 4) {
@@ -112,19 +135,20 @@ Item {
             width: contentWidth
 
             property real lineHeight: dmLayer.laneHeight
+            property real startPhase: 0
+            property real duration: 1
+            property real startX: dmLayer.width
+            property real endX: -itemText.width - 4
             y: model.mode === 5
                ? Math.max(0, dmLayer.height - (model.lane + 1) * lineHeight)
                : Math.min(dmLayer.height - lineHeight, model.lane * lineHeight + 3)
             // 组件刚创建、父层还没完成布局时 width 可能尚未确定；
-            // 直接绑定 undefined 会刷 QML 警告，兜底成 0 由随后的动画接管。
-            x: dmLayer.width || 0
-
-            NumberAnimation {
-                id: slide
-                target: itemText
-                property: "x"
-                running: false
-                easing.type: Easing.Linear
+            // 直接绑定 undefined 会刷 QML 警告，兜底成 0 由随后的布局接管。
+            x: {
+                if (model.mode !== 1)
+                    return Math.max(0, (dmLayer.width - (width || 0)) / 2)
+                var p = Math.max(0, Math.min(1, (dmLayer.phase - startPhase) / duration))
+                return startX + (endX - startX) * p
             }
 
             Timer {
@@ -134,17 +158,15 @@ Item {
             }
 
             Component.onCompleted: {
+                startPhase = dmLayer.phase
                 if (model.mode === 1) {
                     var distance = dmLayer.width + itemText.width
                     var pxPerSecond = (dmLayer.width / 7.5) * Math.max(0.5, dmLayer.speed)
-                    var duration = Math.max(2500, distance / pxPerSecond * 1000)
-                    slide.from = dmLayer.width
-                    slide.to = -itemText.width - 4
-                    slide.duration = duration
-                    slide.start()
+                    duration = Math.max(2500, distance / pxPerSecond * 1000)
+                    startX = dmLayer.width
+                    endX = -itemText.width - 4
                     life.interval = duration + 80
                 } else {
-                    itemText.x = Math.max(0, (dmLayer.width - itemText.width) / 2)
                     life.interval = 4200
                 }
                 life.start()

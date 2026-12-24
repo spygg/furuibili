@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 #include <QString>
 
 class QNetworkAccessManager;
@@ -14,6 +15,8 @@ class QNetworkReply;
 class MediaSession : public QObject
 {
     Q_OBJECT
+    // 桌面/iOS 上只是空壳：QML 据此跳过每秒一次的进度推送定时器
+    Q_PROPERTY(bool supported READ supported CONSTANT)
 
 public:
     enum Command {
@@ -26,11 +29,14 @@ public:
     explicit MediaSession(QObject *parent = nullptr);
     ~MediaSession() override;
 
+    bool supported() const { return m_supported; }
+
     // 推状态给系统：标题/副标题/封面 URL/总时长/进度/是否在播/bvid。
     // 封面是网络 URL 时会异步下载到本地缓存，下载完再补推一次元数据。
     Q_INVOKABLE void update(const QString &title, const QString &subtitle,
                             const QString &coverUrl, double durationMs,
-                            double positionMs, bool playing, const QString &bvid);
+                            double positionMs, bool playing, const QString &bvid,
+                            double playbackRate = 1.0);
 
     // 停止播放：收起通知、退出前台服务
     Q_INVOKABLE void hide();
@@ -56,8 +62,13 @@ private:
     QString m_bvid;
     qint64 m_duration = 0;
     qint64 m_position = 0;
+    double m_playbackRate = 1.0;
     bool m_playing = false;
     bool m_serviceStarted = false;
     bool m_permissionRequested = false;
+    bool m_supported = false;
+    bool m_metadataPushed = false;
+    bool m_playbackPushed = false;
     QNetworkAccessManager *m_net = nullptr;
+    QPointer<QNetworkReply> m_coverReply;
 };

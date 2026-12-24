@@ -25,7 +25,7 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
-    property real playbackRate: 1.0
+    readonly property real playbackRate: Settings.playbackRate
     // DASH 高清（1080P+）走音画分离：视频轨静音渲染，音频轨由 audioPlayer 单独播
     property bool dashAudio: false
     // 批量缓存弹窗里每个分P的勾选状态（整体重新赋值才能触发绑定更新）
@@ -53,6 +53,12 @@ Item {
     signal fullscreenToggled(bool on)
 
     readonly property bool wide: width >= 900 && !fullscreen
+    // 宽屏信息面板贴窗口顶端时，要自己让开系统状态栏/挖孔并留一点呼吸边距，
+    // 否则平板上标题第一行会顶到状态栏下面（沉浸页 window topPadding 为 0）。
+    readonly property real infoTopInset: (wide && !fullscreen)
+                                         ? Math.max(Platform.statusBarTop, Platform.cutoutTop)
+                                           + Theme.px(10)
+                                         : 0
     readonly property real playerWidth: fullscreen ? width : (wide ? Math.round(width * 0.66) : width)
     readonly property real playerHeight: fullscreen
                                          ? height
@@ -132,11 +138,12 @@ Item {
 
         onMediaStatusChanged: {
             if (mediaStatus === MediaPlayer.LoadedMedia) {
-                if (page.pendingSeek > 0) {
+                var resumed = page.pendingSeek > 0
+                if (resumed) {
                     player.setPosition(page.pendingSeek)
                     page.pendingSeek = -1
                 }
-                if (Settings.autoPlay || page.posMs > 0)
+                if (Settings.autoPlay || page.posMs > 0 || resumed)
                     player.play()
             } else if (mediaStatus === MediaPlayer.EndOfMedia) {
                 page.onPlaybackEnded()
@@ -198,6 +205,8 @@ Item {
         function onPlaybackStateChanged() {
             if (player.playbackState !== MediaPlayer.PausedState || page.reportAid <= 0)
                 return
+            // 暂停时同时落盘本地续播进度
+            page.saveProgress()
             if (page.posMs > 5000)
                 Bili.reportProgress(page.reportAid, page.reportCid,
                                     Math.floor(page.posMs / 1000),
@@ -220,9 +229,38 @@ Item {
         function onVideoReady(data) {
             if (data.bvid !== page.bvid)
                 return
+            // 切相关推荐会复用同一个视频页：先把旧视频的进度落盘，再替换成新详情
+            page.saveProgress()
+            page.reportAid = 0
+            page.reportCid = 0
+            // 恢复上次看到的分P和进度（重启后续播 / 合集剧集续播）
+            var prog = Settings.playbackProgress(data.bvid)
+            // 合集：当前进的这一集没有进度，但同一合集里最近看过别的剧集 → 直接切到那一集续播
+            if ((!prog || !(Number(prog.posMs) > 0))
+                    && data.season && Number(data.season.id) > 0
+                    && data.season.episodes && data.season.episodes.length > 0) {
+                var sp = Settings.seasonProgress(Number(data.season.id))
+                if (sp && sp.bvid && String(sp.bvid) !== String(data.bvid)
+                        && Number(sp.posMs) > 0) {
+                    var inSeason = false
+                    for (var s = 0; s < data.season.episodes.length; s++) {
+                        if (String(data.season.episodes[s].bvid) === String(sp.bvid)) {
+                            inSeason = true
+                            break
+                        }
+                    }
+                    if (inSeason) {
+                        console.log("[resume] 合集续播 " + data.bvid + " -> " + sp.bvid)
+                        page.showToast(qsTr("续播合集：%1").arg(sp.title || sp.seasonTitle || ""))
+                        page.bvid = String(sp.bvid)
+                        return
+                    }
+                }
+            }
             page.info = data
             page.pages = data.pages || []
-            page.favorite = Settings.isFavorite(data.bvid)
+            // 本地星标与云端收藏都算已收藏：从收藏列表点进来的视频不会再显示「收藏」
+            page.favorite = Settings.isFavorite(data.bvid) || Bili.isFavoriteVideo(data.bvid)
             Settings.addHistory({
                 bvid: data.bvid,
                 title: data.title,
@@ -235,7 +273,27 @@ Item {
             Bili.loadComments(data.aid, 1, 2)
             // 赞 / 币 / 关注状态跟着视频走，未登录时这个调用只清状态不发请求
             Bili.loadInteraction(data.bvid, data.ownerMid || 0)
-            page.playPage(0)
+            var startIndex = 0
+            var startPos = 0
+            if (prog && prog.posMs !== undefined && Number(prog.posMs) > 0) {
+                startPos = Number(prog.posMs)
+                var foundByCid = false
+                var progCid = prog.cid !== undefined ? String(prog.cid) : ""
+                if (progCid !== "" && progCid !== "0") {
+                    for (var i = 0; i < page.pages.length; i++) {
+                        if (String(page.pages[i].cid) === progCid) {
+                            startIndex = i
+                            foundByCid = true
+                            break
+                        }
+                    }
+                }
+                if (!foundByCid && prog.pageIndex !== undefined && page.pages.length > 0) {
+                    startIndex = Math.max(0, Math.min(page.pages.length - 1,
+                                                     Number(prog.pageIndex) || 0))
+                }
+            }
+            page.playPage(startIndex, startPos, true)
             page.syncTray()
             page.syncMediaSession()
         }
@@ -292,9 +350,12 @@ Item {
         }
     }
 
-    function playPage(index) {
+    function playPage(index, startPos, skipSave) {
         if (!pages || index < 0 || index >= pages.length)
             return
+        // 手动切分P / 换片前先落盘当前集的进度（从 videoReady 进来时调用方已保存过）
+        if (!skipSave && page.reportAid > 0)
+            page.saveProgress()
         // 换分P/换片前把当前进度补报一次官方历史。这里必须用 reportAid/reportCid：
         // 自动连播时 videoReady 已经把 info/pages 换成新视频，用实时值会错报。
         if (!page.reportEnded && page.reportAid > 0 && page.reportCid > 0 && posMs > 5000)
@@ -307,13 +368,17 @@ Item {
         page.reportCid = pages[index].cid
         page.reportStartTs = Math.floor(Date.now() / 1000)
         page.reportEnded = false
-        posMs = 0
+        var resumeMs = Number(startPos || 0)
+        posMs = resumeMs > 0 ? resumeMs : 0
         durMs = 0
+        pendingSeek = resumeMs > 0 ? resumeMs : -1
         danmakuItems = []
         dashAudio = false
         player.stop()
         audioPlayer.stop()
         audioPlayer.source = ""
+        if (resumeMs > 1000)
+            page.showToast(qsTr("已续播至 %1").arg(page.formatMs(resumeMs)))
         // 已缓存视频：直接播本地文件（离线可用），网络详情仍照常加载
         if (page.localFile !== "") {
             page.qualityName = qsTr("本地")
@@ -324,6 +389,51 @@ Item {
         Bili.resolvePlay(page.bvid, pages[index].cid, Settings.quality)
         if (Settings.danmakuEnabled)
             Bili.loadDanmaku(pages[index].cid)
+    }
+
+    function formatMs(ms) {
+        var total = Math.floor(Math.max(0, ms) / 1000)
+        var h = Math.floor(total / 3600)
+        var m = Math.floor((total % 3600) / 60)
+        var s = total % 60
+        function pad(n) { return (n < 10 ? "0" : "") + n }
+        return h > 0 ? (h + ":" + pad(m) + ":" + pad(s)) : (pad(m) + ":" + pad(s))
+    }
+
+    // 把当前播放位置写入本地进度（每 15 秒、暂停、切集、退出页面时调用）
+    function saveProgress() {
+        if (page.reportAid <= 0 || page.reportEnded)
+            return
+        if (!page.info || !page.info.bvid || !page.pages || page.pages.length === 0)
+            return
+        if (page.posMs < 1000 || page.durMs <= 0)
+            return
+        var cur = page.currentPage
+        if (!cur)
+            return
+        var bvid = String(page.info.bvid)
+        var cid = Number(cur.cid)
+        // 接近片尾按看完处理：清掉续播点，下次从头开始
+        if (page.posMs >= page.durMs - 3000 || page.posMs >= page.durMs * 0.98) {
+            Settings.clearPlaybackProgress(bvid, cid)
+            return
+        }
+        var seasonId = (page.info.season && page.info.season.id)
+                       ? Number(page.info.season.id) : 0
+        Settings.savePlaybackProgress({
+            bvid: bvid,
+            cid: cid,
+            pageIndex: page.pageIndex,
+            posMs: Math.floor(page.posMs),
+            durMs: Math.floor(page.durMs),
+            title: page.info.title || "",
+            cover: page.info.cover || "",
+            up: page.info.ownerName || "",
+            duration: page.info.duration || "",
+            part: cur.part || "",
+            seasonId: seasonId,
+            seasonTitle: seasonId > 0 ? (page.info.season.title || "") : ""
+        })
     }
 
     function onPlaybackEnded() {
@@ -366,6 +476,9 @@ Item {
         Bili.reportProgress(page.reportAid, page.reportCid, durSec, durSec,
                             page.reportStartTs, 4)
         page.reportEnded = true
+        // 看完这一集就把它的续播点清掉
+        if (page.info && page.info.bvid)
+            Settings.clearPlaybackProgress(String(page.info.bvid), page.reportCid)
         posMs = 0   // 防止随后的 playPage 再补报一次
     }
 
@@ -553,14 +666,14 @@ Item {
     // 灵动岛：把播放状态推给系统 MediaSession，ROM 会把媒体通知渲染成顶部挖孔区胶囊。
     // 副标题用 UP 主名（info.ownerName），与 B 站官方 App 的媒体卡片一致。
     function syncMediaSession() {
-        if (typeof MediaSession === "undefined")
+        if (typeof MediaSession === "undefined" || !MediaSession.supported)
             return
         const playing = player.playbackState === MediaPlayer.PlayingState
         MediaSession.update(page.info.title || qsTr("正在播放"),
                             page.info.ownerName || "",
                             page.info.cover || "",
                             page.durMs, page.posMs, playing,
-                            page.bvid)
+                            page.bvid, page.playbackRate)
     }
 
     // 前台播放时保持屏幕常亮。这里只上报「视频页可见且在播」；应用切到后台时
@@ -572,17 +685,26 @@ Item {
     }
     onVisibleChanged: syncKeepScreenOn()
 
-    // 播放中每秒刷进度（Java 侧通知只更新，不重建，代价可控）
+    // 播放中定时刷进度：系统 PlaybackState 会按 speed 自行插值，5 秒矫正一次即可；
+    // 切后台/锁屏后停掉定时器，播放/暂停/seek 等状态变化仍会立即同步。
+    readonly property bool windowActive: Window.window ? Window.window.active : true
+    onWindowActiveChanged: if (windowActive && player.playbackState === MediaPlayer.PlayingState)
+                               page.syncMediaSession()
+
     Timer {
         id: mediaSessionTimer
-        interval: 1000
+        interval: 5000
         repeat: true
-        running: (typeof MediaSession !== "undefined")
+        running: (typeof MediaSession !== "undefined") && MediaSession.supported
+                 && page.visible && page.windowActive
                  && (player.playbackState === MediaPlayer.PlayingState)
         onTriggered: page.syncMediaSession()
     }
 
     Component.onDestruction: {
+        // 退出页面 / 关窗口前先把当前进度落盘，下次进来接着播
+        if (typeof page.saveProgress === "function" && page.pages && page.pages.length > 0)
+            page.saveProgress()
         // 页面退出时如果还停在系统全屏（直接关窗口 / 进程收尾前的兜底），
         // 把窗口拉回普通态并通知外层复位 playerFullscreen，否则窗口会留在
         // 全屏、自绘标题栏却不显示，既拖不动也关不掉。
@@ -609,13 +731,32 @@ Item {
         toastTimer.restart()
     }
 
+    // 打开播放设置面板（官方同款：弹幕、倍速、循环模式、清晰度都收在这里）
+    function openPlayerSettings() {
+        controlsVisible = true
+        playerSettingsPopup.open()
+    }
+
     // 循环切换播放倍速：1 → 1.25 → 1.5 → 2 → 0.75 → 1
     function cyclePlaybackRate() {
         var steps = [1.0, 1.25, 1.5, 2.0, 0.75]
-        var i = steps.indexOf(playbackRate)
-        var next = steps[(i + 1) % steps.length]
-        playbackRate = next
-        showToast(next === 1.0 ? qsTr("恢复正常速度") : qsTr("%1 倍速").arg(next))
+        var i = steps.indexOf(Settings.playbackRate)
+        setPlaybackRate(steps[(i + 1) % steps.length])
+    }
+
+    function setPlaybackRate(rate) {
+        Settings.playbackRate = rate
+        showToast(rate === 1.0 ? qsTr("恢复正常速度") : qsTr("%1 倍速").arg(rate))
+    }
+
+    // 每隔 15 秒把当前播放位置落盘；暂停 / 切集 / 退出页面时另有一趟。
+    // 不再 5 秒一写，减少 QSettings 序列化与磁盘刷写。
+    Timer {
+        id: progressSaveTimer
+        interval: 15000
+        repeat: true
+        running: player.playbackState === MediaPlayer.PlayingState
+        onTriggered: page.saveProgress()
     }
 
     Timer {
@@ -699,10 +840,10 @@ Item {
             onDoubleClicked: page.toggleFullscreen()
         }
 
-        // 弹幕开关：常驻右上角，不随控制层淡出。之前只在底部工具条里有一个，
-        // 控制层 3.8 秒淡出后开关就跟着消失了，想关弹幕根本找不到入口。
+        // 播放设置入口：常驻右上角，不随控制层淡出。官方同款把弹幕开关收进设置面板，
+        // 面板里同时能调弹幕样式、倍速、循环模式和清晰度。
         Rectangle {
-            id: danmakuToggle
+            id: playerSettingsButton
             anchors.top: parent.top
             anchors.right: parent.right
             // 全屏时让开挖孔（横屏挖孔可能在右上角）；非全屏时壳已下移状态栏高度
@@ -713,38 +854,23 @@ Item {
             radius: Theme.px(9)
             color: "#66000000"
             border.width: 1
-            border.color: Settings.danmakuEnabled ? Theme.pink : "#55FFFFFF"
+            border.color: playerSettingsPopup.opened ? Theme.pink : "#55FFFFFF"
 
-            Text {
+            Glyph {
                 anchors.centerIn: parent
-                text: qsTr("弹")
-                color: Settings.danmakuEnabled ? "white" : "#88FFFFFF"
-                font.pixelSize: Theme.px(13)
-                font.bold: true
-            }
-
-            // 关闭时的斜线，跟底部工具条的划线样式一致
-            Rectangle {
-                visible: !Settings.danmakuEnabled
-                width: parent.width * 0.66
-                height: Theme.px(1.5)
+                source: "assets/ic_setting.svg"
+                size: Theme.px(18)
                 color: "white"
-                anchors.centerIn: parent
-                rotation: -35
             }
 
             MouseArea {
                 anchors.fill: parent
-                onClicked: {
-                    Settings.danmakuEnabled = !Settings.danmakuEnabled
-                    page.showToast(Settings.danmakuEnabled ? qsTr("弹幕已开启")
-                                                           : qsTr("弹幕已关闭"))
-                }
+                onClicked: page.openPlayerSettings()
             }
         }
 
         // 全屏右上角系统时钟：画面盖住状态栏后就看不到时间了，常驻补一个
-        // （弹幕开关左侧；非全屏时状态栏本来就有时钟，不显示）。不随控制层淡出。
+        // （播放设置按钮左侧；非全屏时状态栏本来就有时钟，不显示）。不随控制层淡出。
         Text {
             id: fullscreenClock
             visible: page.fullscreen
@@ -767,8 +893,8 @@ Item {
                 interval: 15000
                 repeat: true
                 // running 随全屏翻转：进入全屏立即刷新一次（否则显示的是
-                // 页面创建时刻的旧时间），之后每 15s 跟进
-                running: page.fullscreen
+                // 页面创建时刻的旧时间），之后每 15s 跟进；后台/失焦时不空转
+                running: page.fullscreen && page.visible && page.windowActive
                 triggeredOnStart: true
                 onTriggered: fullscreenClock.clockNow = new Date()
             }
@@ -787,7 +913,6 @@ Item {
             playing: player.playbackState === MediaPlayer.PlayingState
             posMs: page.posMs
             durMs: page.durMs
-            danmakuOn: Settings.danmakuEnabled
             playMode: Settings.playMode
             fullscreen: page.fullscreen
             title: page.wide || page.fullscreen ? (page.info.title || "") : ""
@@ -809,7 +934,7 @@ Item {
                 page.seekTo(ms)
                 page.seekDragging = false
             }
-            onToggleDanmaku: Settings.danmakuEnabled = !Settings.danmakuEnabled
+            onSettingsClicked: page.openPlayerSettings()
             onLoopClicked: page.cyclePlayMode()
             onQualityClicked: qualityPopup.open()
             onCastClicked: castPopup.openWith()
@@ -864,10 +989,10 @@ Item {
         id: contentFlick
         x: page.wide ? page.playerWidth : 0
         // 非全屏：播放器壳从状态栏下方开始（见 playerShell），信息区跟着从壳底开始
-        y: page.wide ? 0
+        y: page.wide ? page.infoTopInset
                      : page.playerHeight + (page.fullscreen ? 0 : Platform.statusBarTop)
         width: page.wide ? page.width - page.playerWidth : page.width
-        height: page.wide ? page.height
+        height: page.wide ? page.height - page.infoTopInset
                           : page.height - page.playerHeight
                             - (page.fullscreen ? 0 : Platform.statusBarTop)
         visible: !page.fullscreen
@@ -1035,7 +1160,9 @@ Item {
                                 play: page.info.view,
                                 duration: page.info.duration
                             })
-                            page.favorite = !page.favorite
+                            // 云端收藏仍在时仍显示「已收藏」，避免和收藏列表状态对不上
+                            page.favorite = Settings.isFavorite(page.info.bvid)
+                                            || Bili.isFavoriteVideo(page.info.bvid)
                             page.showToast(page.favorite ? qsTr("已加入收藏") : qsTr("已取消收藏"))
                         }
                     }
@@ -1441,78 +1568,6 @@ Item {
         Behavior on opacity { NumberAnimation { duration: 200 } }
     }
 
-    // 画质选择
-    Popup {
-        id: qualityPopup
-        x: Math.max(Theme.px(12), (page.width - width) / 2)
-        y: Math.max(Theme.px(60), page.height - height - Theme.px(80))
-        width: Theme.px(280)
-        height: qualityList.height + Theme.px(52)
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        padding: 0
-
-        background: Rectangle {
-            radius: Theme.radius
-            color: Theme.card
-        }
-
-        Column {
-            id: qualityList
-            width: parent.width
-            spacing: 0
-
-            Text {
-                width: parent.width
-                height: Theme.px(42)
-                leftPadding: Theme.px(16)
-                verticalAlignment: Text.AlignVCenter
-                text: qsTr("选择清晰度")
-                color: Theme.text
-                font.pixelSize: Theme.px(13)
-                font.bold: true
-            }
-
-            Repeater {
-                model: Bili.qualityOptions
-                delegate: Rectangle {
-                    width: qualityList.width
-                    height: Theme.px(40)
-                    color: mouseArea.containsMouse ? Theme.bg : "transparent"
-
-                    Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: Theme.px(16)
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: modelData.name
-                        color: (page.qualityName === modelData.name) ? Theme.pink : Theme.text
-                        font.pixelSize: Theme.px(12)
-                    }
-
-                    MouseArea {
-                        id: mouseArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: {
-                            qualityPopup.close()
-                            // 切画质后要从原位置继续播：pendingSeek 在新流 LoadedMedia 时生效
-                            var oldPos = page.posMs
-                            if (oldPos > 2000)
-                                page.pendingSeek = oldPos
-                            page.posMs = 0
-                            player.stop()
-                            audioPlayer.stop()
-                            audioPlayer.source = ""
-                            page.dashAudio = false
-                            Bili.resolvePlay(page.bvid, page.currentPage ? page.currentPage.cid : 0, modelData.qn)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // 投屏面板：扫描 DLNA 设备 → 连接 → 把当前视频推到电视
     Popup {
         id: castPopup
@@ -1777,6 +1832,440 @@ Item {
             }
         }
     }
+    // 画质选择
+    Popup {
+        id: qualityPopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(60), page.height - height - Theme.px(80))
+        width: Theme.px(280)
+        height: qualityList.height + Theme.px(52)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            id: qualityList
+            width: parent.width
+            spacing: 0
+
+            Text {
+                width: parent.width
+                height: Theme.px(42)
+                leftPadding: Theme.px(16)
+                verticalAlignment: Text.AlignVCenter
+                text: qsTr("选择清晰度")
+                color: Theme.text
+                font.pixelSize: Theme.px(13)
+                font.bold: true
+            }
+
+            Repeater {
+                model: Bili.qualityOptions
+                delegate: Rectangle {
+                    width: qualityList.width
+                    height: Theme.px(40)
+                    color: mouseArea.containsMouse ? Theme.bg : "transparent"
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modelData.name
+                        color: (page.qualityName === modelData.name) ? Theme.pink : Theme.text
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        id: mouseArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            qualityPopup.close()
+                            // 切画质后要从原位置继续播：pendingSeek 在新流 LoadedMedia 时生效
+                            var oldPos = page.posMs
+                            page.saveProgress()
+                            if (oldPos > 2000)
+                                page.pendingSeek = oldPos
+                            page.posMs = 0
+                            player.stop()
+                            audioPlayer.stop()
+                            audioPlayer.source = ""
+                            page.dashAudio = false
+                            Bili.resolvePlay(page.bvid, page.currentPage ? page.currentPage.cid : 0, modelData.qn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 播放设置（官方同款）：弹幕、弹幕样式、倍速、循环模式、清晰度都收在这里，
+    // 替代原先散落在画面角落和底部工具条的两个弹幕开关。
+    Popup {
+        id: playerSettingsPopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(24), (page.height - height) / 2)
+        width: Math.min(Theme.px(360), page.width - Theme.px(24))
+        height: Math.min(page.height - Theme.px(48), Theme.px(512))
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        contentItem: Flickable {
+            id: settingsFlick
+            width: playerSettingsPopup.width
+            height: playerSettingsPopup.height
+            contentWidth: width
+            contentHeight: playerSettingsColumn.height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+                id: playerSettingsColumn
+                width: settingsFlick.width
+                spacing: 0
+
+                // 标题栏
+                Item {
+                    width: parent.width
+                    height: Theme.px(48)
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("播放设置")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(14)
+                        font.bold: true
+                    }
+
+                    Text {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("完成")
+                        color: Theme.pink
+                        font.pixelSize: Theme.px(12)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.px(8)
+                            onClicked: playerSettingsPopup.close()
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.rightMargin: Theme.px(16)
+                        height: 1
+                        color: Theme.line
+                    }
+                }
+
+                // 弹幕开关
+                Item {
+                    width: parent.width
+                    height: Theme.px(50)
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("显示弹幕")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    CompSwitch {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        checked: Settings.danmakuEnabled
+                        onToggled: Settings.danmakuEnabled = checked
+                    }
+                }
+
+                // 弹幕样式：只在弹幕开启时显示
+                Column {
+                    width: parent.width
+                    spacing: Theme.px(4)
+                    visible: Settings.danmakuEnabled
+
+                    Item { width: 1; height: Theme.px(2) }
+
+                    Item {
+                        x: Theme.px(16)
+                        width: parent.width - Theme.px(32)
+                        height: Theme.px(18)
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("弹幕不透明度")
+                            color: Theme.sub
+                            font.pixelSize: Theme.px(11)
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Math.round(Settings.danmakuOpacity * 100) + "%"
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    CompSlider {
+                        x: Theme.px(16)
+                        width: parent.width - Theme.px(32)
+                        from: 0.2
+                        to: 1.0
+                        stepSize: 0.05
+                        value: Settings.danmakuOpacity
+                        onMoved: Settings.danmakuOpacity = value
+                    }
+
+                    Item {
+                        x: Theme.px(16)
+                        width: parent.width - Theme.px(32)
+                        height: Theme.px(18)
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("弹幕字号")
+                            color: Theme.sub
+                            font.pixelSize: Theme.px(11)
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Settings.danmakuFontSize + " px"
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    CompSlider {
+                        x: Theme.px(16)
+                        width: parent.width - Theme.px(32)
+                        from: 12
+                        to: 30
+                        stepSize: 1
+                        value: Settings.danmakuFontSize
+                        onMoved: Settings.danmakuFontSize = Math.round(value)
+                    }
+
+                    Item { width: 1; height: Theme.px(4) }
+                }
+
+                Rectangle {
+                    x: Theme.px(16)
+                    width: parent.width - Theme.px(32)
+                    height: 1
+                    color: Theme.line
+                }
+
+                // 倍速
+                Column {
+                    width: parent.width
+                    spacing: Theme.px(8)
+
+                    Item { width: 1; height: Theme.px(8) }
+
+                    Text {
+                        x: Theme.px(16)
+                        text: qsTr("播放速度")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(11)
+                    }
+
+                    Flow {
+                        x: Theme.px(16)
+                        spacing: Theme.px(8)
+
+                        Repeater {
+                            model: [0.75, 1.0, 1.25, 1.5, 2.0]
+
+                            delegate: Rectangle {
+                                readonly property bool active: Math.abs(Settings.playbackRate - modelData) < 0.001
+                                width: Theme.px(52)
+                                height: Theme.px(30)
+                                radius: height / 2
+                                color: active ? Theme.pink : Theme.bg
+                                border.width: 1
+                                border.color: active ? Theme.pink : Theme.line
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: (modelData === 1.0 ? "1.0" : "" + modelData) + "x"
+                                    color: active ? "white" : Theme.text
+                                    font.pixelSize: Theme.px(11)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: page.setPlaybackRate(modelData)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 循环模式
+                Column {
+                    width: parent.width
+                    spacing: Theme.px(8)
+
+                    Item { width: 1; height: Theme.px(4) }
+
+                    Text {
+                        x: Theme.px(16)
+                        text: qsTr("播放模式")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(11)
+                    }
+
+                    Flow {
+                        x: Theme.px(16)
+                        spacing: Theme.px(8)
+
+                        Repeater {
+                            model: [
+                                { label: qsTr("顺序播放"), mode: 0 },
+                                { label: qsTr("单集循环"), mode: 1 },
+                                { label: qsTr("列表循环"), mode: 2 }
+                            ]
+
+                            delegate: Rectangle {
+                                readonly property bool active: Settings.playMode === modelData.mode
+                                width: Theme.px(84)
+                                height: Theme.px(30)
+                                radius: height / 2
+                                color: active ? Theme.pink : Theme.bg
+                                border.width: 1
+                                border.color: active ? Theme.pink : Theme.line
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData.label
+                                    color: active ? "white" : Theme.text
+                                    font.pixelSize: Theme.px(11)
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        Settings.playMode = modelData.mode
+                                        page.showToast(modelData.label)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: Theme.px(16)
+                    width: parent.width - Theme.px(32)
+                    height: 1
+                    color: Theme.line
+                }
+
+                // 清晰度
+                Item {
+                    width: parent.width
+                    height: Theme.px(48)
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("清晰度")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(12)
+                    }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: page.qualityName + "  ›"
+                        color: Theme.pink
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            playerSettingsPopup.close()
+                            qualityPopup.open()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: Theme.px(16)
+                    width: parent.width - Theme.px(32)
+                    height: 1
+                    color: Theme.line
+                }
+
+                // 启动续播
+                Item {
+                    width: parent.width
+                    height: Theme.px(54)
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.right: autoResumeSwitch.left
+                        anchors.rightMargin: Theme.px(10)
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Theme.px(2)
+
+                        Text {
+                            text: qsTr("启动时续播上次进度")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                        }
+                        Text {
+                            width: parent.width
+                            text: qsTr("打开软件自动回到上次未看完的视频 / 合集剧集")
+                            color: Theme.faint
+                            font.pixelSize: Theme.px(10)
+                            wrapMode: Text.Wrap
+                        }
+                    }
+
+                    CompSwitch {
+                        id: autoResumeSwitch
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        checked: Settings.autoResume
+                        onToggled: Settings.autoResume = checked
+                    }
+                }
+
+                Item { width: 1; height: Theme.px(8) }
+            }
+        }
+    }
 
     // 缓存选集（多P时勾选批量缓存，官方同款交互）
     Popup {
@@ -2016,7 +2505,8 @@ Item {
                     }
                     Text {
                         width: Theme.px(240)
-                        text: page.info && page.info.season ? page.info.season.title : ""
+                        text: (page.info && page.info.season && page.info.season.title)
+                              ? page.info.season.title : ""
                         color: Theme.sub
                         font.pixelSize: Theme.px(10)
                         elide: Text.ElideRight

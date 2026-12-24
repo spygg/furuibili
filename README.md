@@ -32,7 +32,7 @@
 | 扫码登录 | `passport-login/web/qrcode/generate` + `poll` 三态轮询（未扫 / 已扫待确认 / 过期），二维码由本机 `qrcodegen` 渲染成本地图片；登录态 `SESSDATA`/`bili_jct` 由 Cookie 罐落盘，重启自动恢复；`nav` 取昵称头像等级 |
 | 账号密码登录 | 与官网同一套流程：`passport-login/web/key` 取 RSA 公钥 → 本机 `PKCS#1 v1.5` 加密「密码 + hash」→ `passport-login/web/login`。RSA 是自带的 base-2^16 大整数实现（`core/rsa.h`），不依赖 OpenSSL；密码不落盘。服务端返回 `-105`（要求人机校验）时自动切到内置网页登录 |
 | 内置网页登录 | 密码登录遇 `-105`（gaia/geetest 行为式验证，无公开本地实现）时的出路：内嵌 QtWebView 加载 `passport.bilibili.com/login` 官网页，用户在真实页面里完成登录（含验证码）；登录态 SESSDATA 是 HttpOnly，从平台原生 CookieManager 读回（Android 走 JNI，Windows 走自编译 WebView2 后端的 Cookie 桥），写入应用 Cookie 罐后自动刷新。Cookie 读取是「异步取数 + 缓存」，轮询路径零阻塞（同步等待会在页面加载繁忙时与 WebView2 线程竞争，UCRT abort → 进程无提示终止，实测踩过） |
-| 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui.log`（单文件循环写，上限 100 MB）；开放 API 可一键下载该文件；Android 同步输出到 logcat |
+| 运行日志 | `qInstallMessageHandler` 统一接管 `qDebug/qInfo/qWarning`：内存环形缓冲 500 行，设置页可复制/清空；打开「写入日志文件」后落盘 `logs/furui-YYYYMMDD.log`（8 MB 轮转）；Android 同步输出到 logcat |
 | 开放 API | 本机 HTTP/JSON 服务（默认 `127.0.0.1:23330`）：`/status` `/logs` `/history` `/favorites` `/downloads` `/recommend` 等读接口，`/refresh` `/search` `/open-video` `/download` 等控制接口，自带网页控制台；局域网模式强制令牌鉴权 |
 | 风控兜底 | 请求前先播撒 `buvid3/buvid4`（`finger/spi`），推荐流失败先重取 buvid 重试一次，仍失败自动退到「热门」——新装设备不会再出现「首页空着一直转圈」 |
 | 在线升级 | 设置页检查更新：先问 GitHub API 拿最新 tag，再按 tag 并行拉多镜像的 `version.json` 取最大版本；点分版本比较，不会把旧缓存误报成新版本。下载前 Range 探测各线路选最快的，失败顺着队列回退；Android 经 `FileProvider` 拉起系统安装器，桌面打开下载目录 |
@@ -41,7 +41,6 @@
 | 车机适配 | 横屏（1920×720）/ 分屏（960×720）/ 竖屏（720×1920）三形态断点；侧栏导航 ↔ 底部标签栏自动切换，分屏侧栏收窄、字号回落；屏幕对角线 ≥7 英寸自动按大屏放大字号（横竖屏与分屏都成立），无需手动开关 |
 | 桌面无边框 | `Qt.FramelessWindowHint` + 自绘标题栏（拖动 / 双击最大化 / 最小化-最大化-关闭）+ 八向缩放热区；`startSystemMove/Resize` 不可用时退化为手工移动 |
 | 播放器 UI | 沉浸式播放区、进度条、倍速挡位、弹幕开关、全屏、相关推荐侧栏 |
-| 屏幕常亮 | 视频播放中且应用在前台时保持屏幕常亮（Android `FLAG_KEEP_SCREEN_ON` / Windows `SetThreadExecutionState`）；暂停、退出视频页或切到后台立即恢复系统休眠，后台听歌不会白亮屏 |
 | 外观 | 浅色 / 深色 / 跟随系统三档，全部颜色走 `Theme` 设计令牌（C++ 单例），切换时所有绑定即时重算，不重启；跟随系统用 Qt 6.5+ 的 `QStyleHints::colorScheme`，拿不到时回退注册表（Windows）/ `defaults`（macOS）/ `gsettings`（Linux），并同步 `QPalette` 让选区、右键菜单等原生绘制也跟着变 |
 | 全屏播放 | 双击画面 / 工具条按钮 / `F` 键切换；进全屏前记住窗口是否最大化，退出时原样还原；全屏且控制层淡出时隐藏鼠标指针；页面销毁时自动把窗口从全屏拉回，不会出现「回到首页还卡在全屏、标题栏却没有了」 |
 | 后台播放 | 桌面端系统托盘（`QSystemTrayIcon`，故桌面用 `QApplication`）：关闭窗口只隐藏窗口，进程与播放器继续出声，托盘菜单可「显示主界面 / 播放暂停 / 退出」，首次退到托盘给一次气泡提示；关掉「后台播放」则关窗即退出、最小化即暂停。移动端没有系统托盘，`Tray.available` 恒为 false，行为退化为普通的关窗退出 |
@@ -70,12 +69,6 @@
 系统分屏切成竖的一半，那时若 carMode 变 false，用户看到的就是「一进分屏字全变小了」。
 截图回归可用 `BILI_FORCE_CARMODE=1` 在桌面上强制走车机分支。
 
-车机（比亚迪等）常把状态栏画在自己那层并盖在应用窗口上，`WindowInsets` 的 statusBars、挖孔与
-Qt safeArea 全报 0，应用无从得知顶栏被盖住多少。`Platform.statusBarTop` 保留 JNI 读到的原始
-状态栏高度：Android 上成功读到一次 WindowInsets（`Platform.insetsReady`）后，四类顶部值仍全为 0
-时 QML 才补 48dp（`Main.qml` 的 `carNoTopInset`），首页搜索框与「推荐 / 排行」不会再被车机状态栏
-压掉一半；启动瞬间还没读到 inset 的阶段不补，手机/平板读到值后也不会误命中。
-
 ## 构建
 
 ### 桌面（CMake）
@@ -100,7 +93,6 @@ src\scripts\build_android.bat        # Windows 主机
 ```
 
 - 目标 `FuruiBilibili_make_apk`，产物 `bin_android/FuruiBilibili-android-arm64-v8a.apk`（已 `zipalign` + `apksigner` 签名并 `verify` 复检）。
-- **只有这一个 APK，同时适配手机 / 平板 / 车机**：界面形态按当前窗口尺寸实时判定，车机顶部兜底按 WindowInsets 判定，没有 build flavor、渠道包或「车机专用版」。同一个包可以直接覆盖安装到三类设备。
 - 包名 `cn.furui.bilibili`，`minSdk 24` / `targetSdk 34`，只打 arm64-v8a。
 - **需要自备 Android 版 OpenSSL**：Qt 安装包出于许可证考虑不带 `libssl` / `libcrypto`，只有 `libplugins_tls_qopensslbackend` 这个壳。缺了它的 APK 能装能开，但**所有 https 请求都会失败**，日志里是 `Failed to load libssl/libcrypto` + `No functional TLS backend was found`，表现成「首页空着、二维码不出、更新检查说网络不可达」。把 [KDAB/android_openssl](https://github.com/KDAB/android_openssl) 放到 `$ANDROID_SDK_ROOT/android_openssl`，或用 `-DANDROID_OPENSSL_DIR=<目录>` / 同名环境变量指定；CMake 会把 `ssl_3/<abi>/libssl_3.so`、`libcrypto_3.so` 打进 APK（体积 +5 MB）。文件名必须带 `_3` —— Qt 用 `ANDROID_OPENSSL_SUFFIX` 拼库名。
 - **给 `qt-cmake` 传 `-DCMAKE_TOOLCHAIN_FILE=<ndk>` 会让 configure 挂掉**：`qt-cmake.bat` 自己导出了 `CMAKE_TOOLCHAIN_FILE=qt.toolchain.cmake`，覆盖它之后报的是 `The detected version of Ninja () is less than 1.3` 这种完全不相干的错。默认参数即可。
@@ -182,8 +174,7 @@ src\scripts\build_android.bat        # Windows 主机
 ### 日志
 
 - 默认只在内存里留最近 500 行，设置页「日志」卡片可以**复制最近日志 / 清空**。
-- 打开「写入日志文件」后落到 `QStandardPaths::AppDataLocation/logs/furui.log`（桌面：`%APPDATA%\Furui\FuruiBilibili\logs`；Android：应用私有目录）。**只有一个文件**，不按天分、不生成 `.1` 副本：单文件上限 100 MB，超限时只保留最近 20 MB 再续写，长期开启也只占 100 MB。升级后首次开启会把最近的一份旧 `furui-YYYYMMDD.log` 改名接续过来。
-- **局域网导出**（车机 / 手机现场没有 adb 时最省事）：浏览器打开 `http://<设备IP>:23330/logs?download=1` 直接下载 `furui.log`；`?full=1` 取整份，`?bytes=<n>` 指定字节数（默认最近 8 MB）。
+- 打开「写入日志文件」后落到 `QStandardPaths::AppDataLocation/logs/furui-YYYYMMDD.log`（桌面：`%APPDATA%\Furui\FuruiBilibili\logs`；Android：应用私有目录），超过 8 MB 轮转一代。
 - 记录的内容刻意偏诊断：启动版本/平台、UA、Cookie 数量与 `buvid3` 是否就绪、每个接口的 path + HTTP 状态 + `code`、取流 qn/体积、登录每一步、下载任务成败。**不带**完整 query（`w_rid` 之类没有诊断价值还很长）。
 
 ### 开放 API
@@ -192,8 +183,7 @@ src\scripts\build_android.bat        # Windows 主机
 
 ```bash
 curl http://127.0.0.1:23330/status
-curl -o furui.log "http://127.0.0.1:23330/logs?download=1"
-curl -o furui-full.log "http://127.0.0.1:23330/logs?download=1&full=1"
+curl -o logs.txt "http://127.0.0.1:23330/logs?lines=500&download=1"
 curl "http://127.0.0.1:23330/open-video?bvid=BV1GJ411x7h7"
 curl "http://127.0.0.1:23330/download?bvid=BV1GJ411x7h7&qn=64"
 # 局域网模式（需令牌）
@@ -204,8 +194,7 @@ curl -H "X-Furui-Token: <token>" http://192.168.1.10:23330/status
 |---|---|
 | `/status` | 版本、登录态、列表条数、下载统计、日志路径 |
 | `/help` | 端点清单 |
-| `/logs?lines=` | 最近日志（内存环形缓冲，纯文本） |
-| `/logs?download=1` | 下载 `furui.log`（文件日志；`&full=1` 整份，`&bytes=<n>` 指定字节数） |
+| `/logs?lines=&download=1` | 最近日志（纯文本，`download=1` 存成文件） |
 | `/history` `/favorites` `/downloads` | 本地历史、收藏、下载任务 |
 | `/recommend` `/ranking` `/search-results` `/related` `/comments` | 当前列表快照（`?limit=`） |
 | `/following` `/favorite-folders` `/favorite-videos` `/messages` | 已关注 UP 主列表、云端收藏夹、消息列表快照 |

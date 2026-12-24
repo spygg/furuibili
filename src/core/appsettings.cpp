@@ -3,10 +3,12 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSettings>
+#include <QTimer>
 #include <QtMath>
 
 AppSettings::AppSettings(QObject *parent)
@@ -21,8 +23,13 @@ AppSettings::AppSettings(QObject *parent)
     m_playMode = s.value(QStringLiteral("player/playMode"), 0).toInt();
     m_autoPlay = s.value(QStringLiteral("player/autoPlay"), true).toBool();
     m_backgroundPlay = s.value(QStringLiteral("player/backgroundPlay"), true).toBool();
+    m_playbackRate = s.value(QStringLiteral("player/playbackRate"), 1.0).toDouble();
+    if (m_playbackRate < 0.25 || m_playbackRate > 3.0)
+        m_playbackRate = 1.0;
+    m_autoResume = s.value(QStringLiteral("player/autoResume"), true).toBool();
 
     loadJsonList(QStringLiteral("data/history"), m_history);
+    loadJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
     loadJsonList(QStringLiteral("data/favorites"), m_favorites);
     m_searchHistory = s.value(QStringLiteral("data/searchHistory")).toStringList();
 
@@ -33,6 +40,31 @@ AppSettings::AppSettings(QObject *parent)
 
     m_autoCheckUpdate = s.value(QStringLiteral("update/autoCheck"), true).toBool();
     m_lastCheckAt = s.value(QStringLiteral("update/lastCheckAt")).toString();
+
+    // 播放进度 / 历史同步等写盘合并到一次：15 秒定时落盘时两份 JSON
+    // 只触发一次 QSettings 同步，避免频繁刷写注册表/INI。
+    m_flushTimer = new QTimer(this);
+    m_flushTimer->setSingleShot(true);
+    m_flushTimer->setInterval(800);
+    connect(m_flushTimer, &QTimer::timeout, this, &AppSettings::flushPendingJson);
+}
+
+AppSettings::~AppSettings()
+{
+    flushPendingJson();
+}
+
+void AppSettings::flushPendingJson()
+{
+    if (m_pendingJson.isEmpty())
+        return;
+    if (m_flushTimer)
+        m_flushTimer->stop();
+    const QHash<QString, QString> pending = m_pendingJson;
+    m_pendingJson.clear();
+    QSettings s;
+    for (auto it = pending.constBegin(); it != pending.constEnd(); ++it)
+        s.setValue(it.key(), it.value());
 }
 
 void AppSettings::setAutoCheckUpdate(bool on)
@@ -202,6 +234,26 @@ void AppSettings::setBackgroundPlay(bool on)
     emit backgroundPlayChanged();
 }
 
+void AppSettings::setPlaybackRate(qreal rate)
+{
+    if (rate < 0.25 || rate > 3.0)
+        return;
+    if (qAbs(m_playbackRate - rate) < 1e-6)
+        return;
+    m_playbackRate = rate;
+    QSettings().setValue(QStringLiteral("player/playbackRate"), rate);
+    emit playbackRateChanged();
+}
+
+void AppSettings::setAutoResume(bool on)
+{
+    if (m_autoResume == on)
+        return;
+    m_autoResume = on;
+    QSettings().setValue(QStringLiteral("player/autoResume"), on);
+    emit autoResumeChanged();
+}
+
 void AppSettings::addHistory(const QVariantMap &item){
     const QString bvid = item.value(QStringLiteral("bvid")).toString();
     if (bvid.isEmpty())
@@ -209,6 +261,16 @@ void AppSettings::addHistory(const QVariantMap &item){
 
     QVariantMap entry = item;
     entry.insert(QStringLiteral("viewedAt"), QDateTime::currentSecsSinceEpoch());
+
+    // 再次打开同一视频时保留已有播放进度，历史卡片与续播状态不断档
+    const QVariantMap prog = playbackProgress(bvid);
+    if (!prog.isEmpty()) {
+        for (const QString &key : {QStringLiteral("posMs"), QStringLiteral("durMs"),
+                                   QStringLiteral("pageIndex"), QStringLiteral("cid")}) {
+            if (!entry.contains(key) && prog.contains(key))
+                entry.insert(key, prog.value(key));
+        }
+    }
 
     for (int i = m_history.size() - 1; i >= 0; --i) {
         if (m_history.at(i).toMap().value(QStringLiteral("bvid")).toString() == bvid)
@@ -222,11 +284,167 @@ void AppSettings::addHistory(const QVariantMap &item){
     emit historyChanged();
 }
 
+void AppSettings::savePlaybackProgress(const QVariantMap &item)
+{
+    const QString bvid = item.value(QStringLiteral("bvid")).toString();
+    if (bvid.isEmpty())
+        return;
+
+    const qint64 cid = item.value(QStringLiteral("cid")).toLongLong();
+    QVariantMap entry = item;
+    entry.insert(QStringLiteral("bvid"), bvid);
+    entry.insert(QStringLiteral("cid"), cid);
+    entry.insert(QStringLiteral("updatedAt"), QDateTime::currentSecsSinceEpoch());
+
+    // 同一集只留最新一条；多P / 合集里不同 cid 各自独立
+    for (int i = m_playbackProgress.size() - 1; i >= 0; --i) {
+        const QVariantMap old = m_playbackProgress.at(i).toMap();
+        if (old.value(QStringLiteral("bvid")).toString() != bvid)
+            continue;
+        const qint64 oldCid = old.value(QStringLiteral("cid")).toLongLong();
+        if (cid > 0 && oldCid > 0) {
+            if (oldCid == cid)
+                m_playbackProgress.removeAt(i);
+        } else if (cid == oldCid) {
+            m_playbackProgress.removeAt(i);
+        }
+    }
+    m_playbackProgress.prepend(entry);
+    while (m_playbackProgress.size() > 200)
+        m_playbackProgress.removeLast();
+
+    saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
+    emit playbackProgressChanged();
+    syncHistoryProgress(bvid);
+}
+
+QVariantMap AppSettings::playbackProgress(const QString &bvid, qint64 cid) const
+{
+    if (bvid.isEmpty())
+        return {};
+    for (const QVariant &value : m_playbackProgress) {
+        const QVariantMap entry = value.toMap();
+        if (entry.value(QStringLiteral("bvid")).toString() != bvid)
+            continue;
+        if (cid > 0 && entry.value(QStringLiteral("cid")).toLongLong() != cid)
+            continue;
+        return entry;
+    }
+    return {};
+}
+
+QVariantMap AppSettings::seasonProgress(qint64 seasonId) const
+{
+    if (seasonId <= 0)
+        return {};
+    for (const QVariant &value : m_playbackProgress) {
+        const QVariantMap entry = value.toMap();
+        if (entry.value(QStringLiteral("seasonId")).toLongLong() == seasonId)
+            return entry;
+    }
+    return {};
+}
+
+QVariantMap AppSettings::lastPlayback() const
+{
+    for (const QVariant &value : m_playbackProgress) {
+        const QVariantMap entry = value.toMap();
+        if (!entry.value(QStringLiteral("bvid")).toString().isEmpty()
+                && entry.value(QStringLiteral("posMs")).toDouble() > 0)
+            return entry;
+    }
+    return {};
+}
+
+void AppSettings::clearPlaybackProgress(const QString &bvid, qint64 cid)
+{
+    if (bvid.isEmpty()) {
+        if (m_playbackProgress.isEmpty())
+            return;
+        m_playbackProgress.clear();
+        saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
+        emit playbackProgressChanged();
+        return;
+    }
+
+    bool removed = false;
+    for (int i = m_playbackProgress.size() - 1; i >= 0; --i) {
+        const QVariantMap old = m_playbackProgress.at(i).toMap();
+        if (old.value(QStringLiteral("bvid")).toString() != bvid)
+            continue;
+        if (cid > 0 && old.value(QStringLiteral("cid")).toLongLong() != cid)
+            continue;
+        m_playbackProgress.removeAt(i);
+        removed = true;
+    }
+    if (!removed)
+        return;
+    saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
+    emit playbackProgressChanged();
+    syncHistoryProgress(bvid);
+}
+
+void AppSettings::syncHistoryProgress(const QString &bvid)
+{
+    if (bvid.isEmpty())
+        return;
+    const QVariantMap latest = playbackProgress(bvid);
+    bool changed = false;
+    for (int i = 0; i < m_history.size(); ++i) {
+        QVariantMap item = m_history.at(i).toMap();
+        if (item.value(QStringLiteral("bvid")).toString() != bvid)
+            continue;
+        if (latest.isEmpty()) {
+            if (item.contains(QStringLiteral("posMs"))
+                    || item.contains(QStringLiteral("durMs"))
+                    || item.contains(QStringLiteral("pageIndex"))) {
+                item.remove(QStringLiteral("posMs"));
+                item.remove(QStringLiteral("durMs"));
+                item.remove(QStringLiteral("pageIndex"));
+                m_history[i] = item;
+                changed = true;
+            }
+            continue;
+        }
+        const double pos = latest.value(QStringLiteral("posMs")).toDouble();
+        const double dur = latest.value(QStringLiteral("durMs")).toDouble();
+        const int pageIndex = latest.value(QStringLiteral("pageIndex")).toInt();
+        if (qAbs(item.value(QStringLiteral("posMs")).toDouble() - pos) > 0.5
+                || qAbs(item.value(QStringLiteral("durMs")).toDouble() - dur) > 0.5
+                || (item.contains(QStringLiteral("pageIndex"))
+                        ? item.value(QStringLiteral("pageIndex")).toInt() : -1) != pageIndex
+                || item.value(QStringLiteral("cid")).toLongLong()
+                       != latest.value(QStringLiteral("cid")).toLongLong()) {
+            item.insert(QStringLiteral("posMs"), pos);
+            item.insert(QStringLiteral("durMs"), dur);
+            item.insert(QStringLiteral("pageIndex"), pageIndex);
+            item.insert(QStringLiteral("cid"), latest.value(QStringLiteral("cid")));
+            m_history[i] = item;
+            changed = true;
+        }
+    }
+    if (changed) {
+        saveJsonList(QStringLiteral("data/history"), m_history);
+        emit historyChanged();
+    }
+}
+
 void AppSettings::removeHistory(const QString &bvid)
 {
     for (int i = m_history.size() - 1; i >= 0; --i) {
         if (m_history.at(i).toMap().value(QStringLiteral("bvid")).toString() == bvid)
             m_history.removeAt(i);
+    }
+    bool progressRemoved = false;
+    for (int i = m_playbackProgress.size() - 1; i >= 0; --i) {
+        if (m_playbackProgress.at(i).toMap().value(QStringLiteral("bvid")).toString() == bvid) {
+            m_playbackProgress.removeAt(i);
+            progressRemoved = true;
+        }
+    }
+    if (progressRemoved) {
+        saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
+        emit playbackProgressChanged();
     }
     saveJsonList(QStringLiteral("data/history"), m_history);
     emit historyChanged();
@@ -236,6 +454,11 @@ void AppSettings::clearHistory()
 {
     m_history.clear();
     saveJsonList(QStringLiteral("data/history"), m_history);
+    if (!m_playbackProgress.isEmpty()) {
+        m_playbackProgress.clear();
+        saveJsonList(QStringLiteral("data/playbackProgress"), m_playbackProgress);
+        emit playbackProgressChanged();
+    }
     emit historyChanged();
 }
 
@@ -286,6 +509,8 @@ void AppSettings::loadJsonList(const QString &key, QVariantList &target)
 
 void AppSettings::saveJsonList(const QString &key, const QVariantList &list)
 {
-    QSettings().setValue(key, QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(list))
-                                                    .toJson(QJsonDocument::Compact)));
+    m_pendingJson.insert(key, QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(list)).toJson(QJsonDocument::Compact)));
+    if (m_flushTimer && !m_flushTimer->isActive())
+        m_flushTimer->start();
 }

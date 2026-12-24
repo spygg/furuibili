@@ -2,6 +2,9 @@ package cn.furui.bilibili;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.util.Log;
 import android.view.View;
@@ -41,6 +44,12 @@ public class SystemUi {
      */
     private static volatile boolean sHasBg = false;
     private static volatile int sLastBg = 0xFFF4F5F7;
+    private static WeakReference<Activity> sBarsActivity = new WeakReference<>(null);
+    private static boolean sHasBarsState = false;
+    private static boolean sLastLight = true;
+    private static int sBarsBg = 0;
+    private static WeakReference<Activity> sKeepActivity = new WeakReference<>(null);
+    private static volatile int sKeepState = -1;
 
     /**
      * 统一的 edge-to-edge 属性应用（prepare / setup / 守卫线程都走这里）：
@@ -67,7 +76,6 @@ public class SystemUi {
                 return null;
             final int top = root.getInsets(android.view.WindowInsets.Type.statusBars()).top;
             final int bottom = root.getInsets(android.view.WindowInsets.Type.systemBars()).bottom;
-            Log.i(TAG, "detectCarLike: statusBarsTop=" + top + " systemBarsBottom=" + bottom);
             return (top == 0 && bottom == 0) ? Boolean.TRUE : Boolean.FALSE;
         } catch (Exception e) {
             Log.w(TAG, "detectCarLike failed", e);
@@ -94,21 +102,42 @@ public class SystemUi {
             window.setDecorFitsSystemWindows(true);
         }
         final View decor = window.getDecorView();
-        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
-                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WindowManager.LayoutParams lp = window.getAttributes();
+        // 只在值确实不同时写回：守卫每 300ms 跑一轮、生命周期重复调用 setup，
+        // 大多数轮次 Qt 并没有重置属性，跳过无谓的 WindowManager 往返。
+        final int vis = decor.getSystemUiVisibility();
+        final int wantedVis = vis | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+        if (wantedVis != vis)
+            decor.setSystemUiVisibility(wantedVis);
+        WindowManager.LayoutParams lp = window.getAttributes();
+        boolean changed = false;
+        if ((lp.flags & WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) == 0) {
+            lp.flags |= WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS;
+            changed = true;
+        }
+        final int translucent = WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION;
+        if ((lp.flags & translucent) != 0) {
+            lp.flags &= ~translucent;
+            changed = true;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                && lp.layoutInDisplayCutoutMode
+                        != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
             lp.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            window.setAttributes(lp);
+            changed = true;
         }
+        if (changed)
+            window.setAttributes(lp);
         applyBarColors(window);
-        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        if (window.getNavigationBarColor() != Color.TRANSPARENT)
+            window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && sNavContrastActivity.get() != activity) {
+            sNavContrastActivity = new WeakReference<>(activity);
             window.setNavigationBarContrastEnforced(false);
+        }
     }
 
     /**
@@ -119,6 +148,8 @@ public class SystemUi {
      * 何时重置都会被补回。
      */
     private static int sGuardRounds = 0;
+    private static WeakReference<Activity> sGuardedActivity = new WeakReference<>(null);
+    private static WeakReference<Activity> sNavContrastActivity = new WeakReference<>(null);
 
     private static final Runnable sGuardTick = new Runnable() {
         @Override
@@ -142,6 +173,11 @@ public class SystemUi {
     public static void prepare(Activity activity) {
         if (activity == null || activity.getWindow() == null)
             return;
+        sActivity = new WeakReference<>(activity);
+        if (sKeepActivity.get() != activity) {
+            sKeepActivity = new WeakReference<>(activity);
+            sKeepState = -1;
+        }
         // C++ 主题下发前的冷启动初值：按系统深浅色给底色（应用默认「跟随系统」，
         // 两者一致），避免启动瞬间挖孔区域闪黑或闪白。色值取 Theme.bg 的两套值。
         final int night = activity.getResources().getConfiguration().uiMode
@@ -149,7 +185,6 @@ public class SystemUi {
         sLastBg = night == android.content.res.Configuration.UI_MODE_NIGHT_YES
                 ? 0xFF101116 : 0xFFF4F5F7;
         sHasBg = true;
-        Log.i(TAG, "prepare: night=" + night + " bg=0x" + Integer.toHexString(sLastBg));
         applyEdgeToEdge(activity);
     }
 
@@ -159,9 +194,13 @@ public class SystemUi {
         sActivity = new WeakReference<>(activity);
         if (activity.getWindow() == null)
             return;
-        Log.i(TAG, "setup: hasBg=" + sHasBg + " bg=0x" + Integer.toHexString(sLastBg));
         applyEdgeToEdge(activity);
-        armGuard(activity);
+        // 守卫只针对「Qt attach 后重置 cutoutMode」这一趟：每个 Activity 只布防一次，
+        // 生命周期里重复触发的 setup 不再重新拉起 7 轮定时器。
+        if (sGuardedActivity.get() != activity) {
+            sGuardedActivity = new WeakReference<>(activity);
+            armGuard(activity);
+        }
     }
 
     /**
@@ -174,10 +213,16 @@ public class SystemUi {
      */
     public static void setLightSystemBars(Context context, boolean light, int bgColor) {
         final Activity activity = resolveActivity(context);
-        Log.i(TAG, "setLightSystemBars: light=" + light + " bg=0x" + Integer.toHexString(bgColor)
-                + " activity=" + (activity != null));
         if (activity == null)
             return;
+        // 同 Activity 同参数重复下发直接跳过（C++ 在主题初始化/变更时可能连发多次）。
+        if (sHasBarsState && sBarsActivity.get() == activity
+                && sLastLight == light && sBarsBg == bgColor)
+            return;
+        sBarsActivity = new WeakReference<>(activity);
+        sHasBarsState = true;
+        sLastLight = light;
+        sBarsBg = bgColor;
         sLastBg = bgColor;
         sHasBg = true;
         activity.runOnUiThread(new Runnable() {
@@ -235,9 +280,13 @@ public class SystemUi {
         // 状态栏区域的画面就被一条白/灰条盖住，播放器只能整体下移，整页看起来
         // 「太靠下」）。挖孔区域由 QML 页面背景填充，decor 背景色兜底防露黑。
         // 车机：窗口被系统 fit，QML 画不到状态栏区域，仍用主题底色填状态栏。
-        window.setStatusBarColor(Boolean.TRUE.equals(sUseSystemFit)
-                ? sLastBg : android.graphics.Color.TRANSPARENT);
-        window.getDecorView().setBackgroundColor(sLastBg);
+        final int statusColor = Boolean.TRUE.equals(sUseSystemFit) ? sLastBg : Color.TRANSPARENT;
+        if (window.getStatusBarColor() != statusColor)
+            window.setStatusBarColor(statusColor);
+        final View decor = window.getDecorView();
+        final Drawable bg = decor.getBackground();
+        if (!(bg instanceof ColorDrawable) || ((ColorDrawable) bg).getColor() != sLastBg)
+            decor.setBackgroundColor(sLastBg);
     }
 
     private static void applyLightBars(Window window, boolean light) {
@@ -264,17 +313,25 @@ public class SystemUi {
         final Activity activity = resolveActivity(context);
         if (activity == null)
             return;
+        final int want = on ? 1 : 0;
+        if (sKeepActivity.get() == activity && sKeepState == want)
+            return;
+        sKeepActivity = new WeakReference<>(activity);
+        sKeepState = want;
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 Window window = activity.getWindow();
                 if (window == null)
                     return;
+                final boolean current = (window.getAttributes().flags
+                        & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0;
+                if (current == on)
+                    return;
                 if (on)
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                Log.i(TAG, "setKeepScreenOn: " + on);
             }
         });
     }

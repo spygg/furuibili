@@ -14,7 +14,8 @@ Item {
     signal settingsRequested()
     signal loginRequested()
 
-    implicitHeight: Theme.px(56) + extraTop
+    // 横屏/宽屏时稍微收紧，避免顶部栏占用过多纵向空间
+    implicitHeight: Theme.px(bar.wide ? 48 : 56) + extraTop
     height: implicitHeight
 
     Rectangle {
@@ -73,7 +74,7 @@ Item {
             Layout.fillWidth: !bar.wide
             Layout.preferredWidth: bar.wide ? 520 : -1
             Layout.minimumWidth: Theme.px(140)
-            height: Theme.px(38)
+            height: Theme.px(bar.wide ? 34 : 38)
             radius: height / 2
             color: Theme.bg
             border.width: field.activeFocus ? 1 : 0

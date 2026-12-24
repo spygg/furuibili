@@ -127,7 +127,9 @@ MediaSession::MediaSession(QObject *parent)
                           QStringLiteral("[media] 找不到 MediaSessionService"));
         }
     }
+    m_supported = true;
     m_net = new QNetworkAccessManager(this);
+    m_net->setTransferTimeout(15000);
     connect(m_net, &QNetworkAccessManager::finished, this, &MediaSession::onCoverFinished);
 #endif
 }
@@ -142,27 +144,41 @@ MediaSession::~MediaSession()
 
 void MediaSession::update(const QString &title, const QString &subtitle,
                           const QString &coverUrl, double durationMs,
-                          double positionMs, bool playing, const QString &bvid)
+                          double positionMs, bool playing, const QString &bvid,
+                          double playbackRate)
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const qint64 duration = qint64(durationMs);
+    const qint64 position = qint64(positionMs);
+    const double rate = playbackRate > 0.0 ? playbackRate : 1.0;
+    const bool metaChanged = (m_title != title || m_subtitle != subtitle
+                              || m_duration != duration || m_bvid != bvid);
+    const bool playChanged = (m_playing != playing || m_position != position
+                              || m_playbackRate != rate);
+    const QString oldCoverLocal = m_coverLocal;
+
     m_title = title;
     m_subtitle = subtitle;
     m_bvid = bvid;
-    m_duration = qint64(durationMs);
-    m_position = qint64(positionMs);
-    const bool wasPlaying = m_playing;
+    m_duration = duration;
+    m_position = position;
     m_playing = playing;
+    m_playbackRate = rate;
 
     syncCover(coverUrl);
+    const bool coverChanged = (oldCoverLocal != m_coverLocal);
     if (m_serviceStarted || playing) {
         ensureService();
-        pushMetadata();
-        pushPlayback();
+        // 进度刷新只更新播放位置；标题 / 封面 / 时长没变就不反复跨 JNI 推元数据
+        if (metaChanged || coverChanged || !m_metadataPushed)
+            pushMetadata();
+        if (playChanged || !m_playbackPushed)
+            pushPlayback();
     }
-    Q_UNUSED(wasPlaying);
 #else
     Q_UNUSED(title); Q_UNUSED(subtitle); Q_UNUSED(coverUrl);
     Q_UNUSED(durationMs); Q_UNUSED(positionMs); Q_UNUSED(playing); Q_UNUSED(bvid);
+    Q_UNUSED(playbackRate);
 #endif
 }
 
@@ -180,6 +196,8 @@ void MediaSession::hide()
     QJniEnvironment env;
     env.checkAndClearExceptions();
     m_serviceStarted = false;
+    m_metadataPushed = false;
+    m_playbackPushed = false;
     Logger::write(QStringLiteral("I"), QStringLiteral("[media] 停止前台服务"));
 #endif
 }
@@ -197,6 +215,8 @@ void MediaSession::ensureService()
     QJniEnvironment env;
     env.checkAndClearExceptions();
     m_serviceStarted = true;
+    m_metadataPushed = false;
+    m_playbackPushed = false;
     if (!m_permissionRequested) {
         m_permissionRequested = true;
         requestNotificationPermission();
@@ -217,14 +237,17 @@ void MediaSession::pushMetadata()
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
         title.object<jstring>(), artist.object<jstring>(), album.object<jstring>(),
         cover.object<jstring>(), jlong(m_duration));
+    m_metadataPushed = true;
 #endif
 }
 
 void MediaSession::pushPlayback()
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    QJniObject::callStaticMethod<void>(kServiceClass, "updatePlayback", "(ZJ)V",
-                                       jboolean(m_playing), jlong(m_position));
+    QJniObject::callStaticMethod<void>(kServiceClass, "updatePlayback", "(ZJF)V",
+                                       jboolean(m_playing), jlong(m_position),
+                                       jfloat(m_playbackRate));
+    m_playbackPushed = true;
 #endif
 }
 
@@ -233,6 +256,14 @@ void MediaSession::syncCover(const QString &url)
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     if (url == m_coverRemote)
         return;
+    // 快速切集时取消上一张未完成的封面下载，别让旧请求继续占网络/内存
+    if (m_coverReply) {
+        QNetworkReply *old = m_coverReply;
+        m_coverReply = nullptr;
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
+    }
     m_coverRemote = url;
     m_coverLocal.clear();
     if (url.isEmpty())
@@ -254,7 +285,7 @@ void MediaSession::syncCover(const QString &url)
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, "Mozilla/5.0");
     req.setRawHeader("Referer", "https://www.bilibili.com/");
-    m_net->get(req);
+    m_coverReply = m_net->get(req);
 #else
     Q_UNUSED(url);
 #endif
@@ -263,6 +294,8 @@ void MediaSession::syncCover(const QString &url)
 void MediaSession::onCoverFinished(QNetworkReply *reply)
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (m_coverReply == reply)
+        m_coverReply = nullptr;
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     reply->deleteLater();

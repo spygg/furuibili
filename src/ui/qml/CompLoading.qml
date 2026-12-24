@@ -47,7 +47,8 @@ Item {
             to: 360
             duration: 900
             loops: Animation.Infinite
-            running: loading.running
+            // 不可见时别空转动画（如列表里隐藏的加载态）
+            running: loading.running && loading.visible
         }
     }
 
