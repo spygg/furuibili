@@ -8,6 +8,7 @@
 #include <QNetworkRequest>
 #include <QPointer>
 #include <QTcpSocket>
+#include <QTimer>
 #include <QUrl>
 #include <QUuid>
 
@@ -220,6 +221,9 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
     request.setRawHeader("Accept-Encoding", "identity");
     if (!range.isEmpty())
         request.setRawHeader("Range", range);
+    // 禁止 QNAM 复用 Keep-Alive 连接：CDN 静默掐断后旧连接可能仍在 QNAM 连接池里，
+    // 重载时复用它会反复拿到坏 socket，表现为「重连了还是卡住」。
+    request.setRawHeader("Connection", "close");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
@@ -267,37 +271,82 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         *headSent = true;
     });
 
+    // 上游 inactivity 超时：CDN 半死连接（既不返回数据也不报错）会让 reply
+    // 永远挂着，下游 socket 跟着一直开着，FFmpeg 阻塞读、画面冻结且不会自愈。
+    // 15 秒没有任何数据就主动 abort，让播放器尽快走连接重建。
+    QPointer<QNetworkReply> qreply = reply;
+    QPointer<QTimer> qstallTimer = new QTimer(this);
+    qstallTimer->setSingleShot(true);
+    qstallTimer->setInterval(15000);
+    connect(qstallTimer, &QTimer::timeout, this, [qreply, sock] {
+        qWarning("[proxy] 上游 15s 无数据，中断连接以便重建 %s",
+                 qreply ? qUtf8Printable(qreply->url().host()) : "");
+        if (qreply && qreply->isRunning())
+            qreply->abort();
+    });
+    auto kickStallTimer = [qstallTimer] {
+        if (qstallTimer)
+            qstallTimer->start();
+    };
+    kickStallTimer();
+
     // 固定 64KB 缓冲转发：readAll() 每个 readyRead 都会分配一个堆 QByteArray，
     // 高码率流整场播放会产生数千次小分配；同时及时 flush，避免数据全堆在
     // QTcpSocket 写缓冲里让内存随播放时长持续上涨。
+    // 背压：下游写缓冲超过 2MB 时暂停读取上游（内核接收窗口反向压住 CDN），
+    // 等 bytesWritten 排空后恢复。绝不 abort() 或关闭下游——RST 会让 FFmpeg
+    // 陷入 -5 I/O error 循环，关下游再重连则形成「刷屏断流 + 卡死」死循环。
     auto buffer = std::make_shared<QByteArray>(65536, Qt::Uninitialized);
-    auto pump = [reply, sock, buffer]() -> bool {
-        if (!sock)
-            return false;
-        while (reply->bytesAvailable() > 0) {
-            const qint64 n = reply->read(buffer->data(), buffer->size());
+    auto readyConn = std::make_shared<QMetaObject::Connection>();
+    auto paused = std::make_shared<bool>(false);
+    auto pump = [qreply, sock, buffer, kickStallTimer, readyConn, paused]
+                (bool respectBackpressure = true) {
+        if (!sock || !qreply)
+            return;
+        while (qreply->bytesAvailable() > 0) {
+            const qint64 n = qreply->read(buffer->data(), buffer->size());
             if (n <= 0)
                 break;
+            kickStallTimer();
             if (sock->write(buffer->constData(), n) < n
                 || sock->bytesToWrite() > 256 * 1024)
                 sock->flush();
-            // 播放器消费过慢时别让写缓冲无限堆积
-            if (sock->bytesToWrite() > 2 * 1024 * 1024)
-                return false;
+            if (respectBackpressure && sock->bytesToWrite() > 2 * 1024 * 1024) {
+                *paused = true;
+                QObject::disconnect(*readyConn);
+                break;
+            }
         }
-        return true;
     };
 
-    connect(reply, &QNetworkReply::readyRead, this, [pump, sock] {
-        if (!pump() && sock)
-            sock->abort();
+    *readyConn = connect(reply, &QNetworkReply::readyRead, this, [pump] { pump(); });
+    connect(reply, &QNetworkReply::metaDataChanged, this, kickStallTimer);
+    connect(socket, &QTcpSocket::bytesWritten, this,
+            [this, pump, sock, readyConn, paused, qstallTimer, qreply] {
+        if (!*paused || !sock || !qreply)
+            return;
+        if (sock->bytesToWrite() < 512 * 1024) {
+            *paused = false;
+            *readyConn = connect(qreply, &QNetworkReply::readyRead, this, [pump] { pump(); });
+            if (qstallTimer)
+                qstallTimer->start();
+            pump();
+        }
     });
 
-    connect(reply, &QNetworkReply::finished, this, [reply, sock, headSent, pump] {
+    connect(reply, &QNetworkReply::finished, this,
+            [reply, sock, headSent, pump, readyConn, paused, qstallTimer] {
         if (!sock)
             return;
-        if (!pump())
-            sock->abort();
+        *paused = false;
+        QObject::disconnect(*readyConn);
+        if (qstallTimer)
+            qstallTimer->stop();
+        if (reply->error() != QNetworkReply::NoError)
+            qWarning("[proxy] 上游中断 error=%d %s", int(reply->error()),
+                     qUtf8Printable(reply->errorString()));
+        // 上游已结束：把剩余缓冲全部排给下游，不再受背压阈值限制
+        pump(false);
 
         if (!*headSent) {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -311,6 +360,8 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         }
         sock->flush();
         sock->disconnectFromHost();
+        if (qstallTimer)
+            qstallTimer->deleteLater();
         reply->deleteLater();
     });
 

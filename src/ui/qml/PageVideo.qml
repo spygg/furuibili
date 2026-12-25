@@ -2914,8 +2914,8 @@ Item {
         running: Platform.isAndroid
                  && !Platform.hwDecodeDisabled
                  && player.playbackState === MediaPlayer.PlayingState
-                 && player.mediaStatus === MediaPlayer.BufferedMedia
                  && page.durMs > 0
+                 && page.posMs > 0
         property int windowMs: 0
         property int framesInWindow: 0
         onRunningChanged: {
@@ -2946,42 +2946,49 @@ Item {
     //   1) 连续 8 秒不动 → seek 到当前位置，强制 FFmpeg 以 Range 重建连接；
     //   2) 再等 8 秒仍不动 → 重设 source 全量重载，从卡住点回退 1 秒续播。
     // 初次加载的慢缓冲不会误伤：LoadingMedia 状态不满足触发条件。
+    // 不绑定 mediaStatus：上游半死连接时 Qt 可能停在 LoadingMedia 而不进入
+    // BufferedMedia/StalledMedia，绑定枚举会导致看门狗根本不跑；状态抖动还会
+    // 反复重置计数。改为常驻轮询，只在真正「播放中且位置不动」时累加。
     Timer {
         id: stallWatchdog
         interval: 2000
         repeat: true
-        running: player.playbackState === MediaPlayer.PlayingState
-                 && (player.mediaStatus === MediaPlayer.BufferedMedia
-                     || player.mediaStatus === MediaPlayer.StalledMedia)
-                 && page.durMs > 0
+        running: true
         property int stuckMs: 0
         property int lastPos: 0
-        property bool seekTried: false
-        onRunningChanged: {
-            stuckMs = 0
-            lastPos = page.posMs
-            seekTried = false
-        }
+        property int stallLevel: 0
         onTriggered: {
+            if (player.playbackState !== MediaPlayer.PlayingState
+                    || page.durMs <= 0 || page.posMs <= 0) {
+                stuckMs = 0
+                lastPos = page.posMs
+                stallLevel = 0
+                return
+            }
             if (page.posMs !== lastPos) {
                 lastPos = page.posMs
                 stuckMs = 0
-                seekTried = false
+                stallLevel = 0
                 return
             }
             stuckMs += interval
-            if (stuckMs < 8000)
+            const threshold = stallLevel === 0 ? 8000 : (stallLevel === 1 ? 8000 : 12000)
+            if (stuckMs < threshold)
                 return
-            if (!seekTried) {
-                seekTried = true
-                stuckMs = 0
-                console.log("[player] 流停滞 8s，seek 自救 @" + Math.round(page.posMs / 1000) + "s")
+            stuckMs = 0
+            stallLevel++
+            console.log("[player] 流停滞自救 level=" + stallLevel
+                        + " status=" + player.mediaStatus
+                        + " @" + Math.round(page.posMs / 1000) + "s")
+            if (stallLevel === 1) {
                 player.setPosition(page.posMs)
                 if (page.dashAudio && audioPlayer.source.toString() !== "")
                     audioPlayer.setPosition(page.posMs)
-            } else {
-                stuckMs = 0
+            } else if (stallLevel === 2) {
                 page.reloadFromStall()
+            } else {
+                page.reloadPlayUrlFromStall()
+                stallLevel = 1 // 换新直链后给新一轮自救机会
             }
         }
     }
@@ -2993,14 +3000,33 @@ Item {
         showToast(qsTr("网络中断，正在重新连接…"))
         const vsrc = player.source
         const asrc = dashAudio ? audioPlayer.source.toString() : ""
+        const resume = Math.max(0, posMs - 1000) // 回退 1 秒衔接断点
         player.stop()
         player.source = ""
         audioPlayer.stop()
         audioPlayer.source = ""
-        pendingSeek = Math.max(0, posMs - 1000) // 回退 1 秒衔接断点
+        posMs = resume
+        pendingSeek = resume
         reloadTimer.vsrc = String(vsrc)
         reloadTimer.asrc = asrc
         reloadTimer.restart()
+    }
+
+    // 重载仍不动：可能是 CDN 节点或直链本身失效，重新向 B 站解析最新播放地址
+    function reloadPlayUrlFromStall() {
+        console.log("[player] 重载仍停滞，重新解析播放地址 @" + Math.round(posMs / 1000) + "s")
+        showToast(qsTr("网络中断，正在重新连接…"))
+        const resume = Math.max(0, posMs - 1000)
+        player.stop()
+        player.source = ""
+        audioPlayer.stop()
+        audioPlayer.source = ""
+        posMs = resume
+        pendingSeek = resume
+        if (localFile === "" && info && pages && pages.length > 0)
+            Bili.resolvePlay(bvid, pages[pageIndex].cid, Settings.quality)
+        else
+            reloadFromStall()
     }
 
     Timer {
