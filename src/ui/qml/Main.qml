@@ -361,6 +361,13 @@ ApplicationWindow {
             item.toggleFullscreen()
     }
 
+    // 视觉回归（--popup speed|quality）：打开播放页对应弹窗，配合 --shot 截图
+    function debugOpenPopup(name) {
+        const item = overlay.currentItem
+        if (item && typeof item.debugPopup === "function")
+            item.debugPopup(name)
+    }
+
     // 开放 API 用：/select-tab?index=N
     function selectTab(index) {
         const i = Number(index)

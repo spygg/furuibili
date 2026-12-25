@@ -2,6 +2,8 @@ package cn.furui.bilibili;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.util.Log;
+import android.view.KeyEvent;
 
 import org.qtproject.qt.android.bindings.QtActivity;
 
@@ -47,5 +49,28 @@ public class FuruiActivity extends QtActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         FeedbackHelper.onActivityResult(requestCode, resultCode, data);
+    }
+
+    // 车机实体媒体键：BYD 等机型把 NEXT/PREV 当普通 KeyEvent 发给前台
+    // Activity，不走 MediaSession 回调（与福瑞音乐同款处理）。这里先接住并
+    // 转成播放命令；UP 也吞掉，避免 Qt 再收到一次配对事件（QML 侧也有
+    // Key_Media* 兜底，两边只会命中一边）。
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        final int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_MEDIA_NEXT
+                || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                || code == KeyEvent.KEYCODE_MEDIA_PLAY
+                || code == KeyEvent.KEYCODE_MEDIA_PAUSE
+                || code == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD
+                || code == KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                Log.w("FuruiMedia", "media key code=" + code);
+                MediaSessionService.handleMediaKey(code);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 }

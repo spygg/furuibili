@@ -97,6 +97,9 @@ int main(int argc, char *argv[])
                                        QStringLiteral("打开意见反馈页"));
     QCommandLineOption fsOption(QStringLiteral("fullscreen"),
                                 QStringLiteral("视频页直接进入全屏（配合 --shot 做全屏回归）"));
+    QCommandLineOption popupOption(QStringLiteral("popup"),
+                                   QStringLiteral("打开播放页弹窗：speed / quality（配合 --shot 截图）"),
+                                   QStringLiteral("name"));
     QCommandLineOption maxOption(QStringLiteral("max"), QStringLiteral("窗口最大化启动"));
     // 外观：截图 / 自动化用；不写回设置
     QCommandLineOption themeOption(QStringLiteral("theme"),
@@ -134,7 +137,7 @@ int main(int argc, char *argv[])
                        loginOption, webLoginOption, feedbackOption, fsOption, maxOption, themeOption,
                        favoritesOption, downloadOption, delayOption, logOption, apiPortOption,
                        apiTokenOption, pwdOption, resetOption, updateCheckOption,
-                       updateManifestOption, mergeTestOption});
+                       updateManifestOption, mergeTestOption, popupOption});
     parser.process(app);
 
     if (parser.isSet(mergeTestOption)) {
@@ -365,6 +368,15 @@ int main(int argc, char *argv[])
         QTimer::singleShot(2500, root, [root] {
             QMetaObject::invokeMethod(root, "debugFullscreen");
         });
+
+    // 视觉回归：--popup speed|quality 在视频解析完成后打开对应弹窗，配合 --shot 截图
+    if (parser.isSet(popupOption)) {
+        const QString popupName = parser.value(popupOption);
+        QTimer::singleShot(4000, root, [root, popupName] {
+            QMetaObject::invokeMethod(root, "debugOpenPopup",
+                                      Q_ARG(QVariant, popupName));
+        });
+    }
 
     if (parser.isSet(downloadOption)) {
         root->setProperty("currentTab", 3);

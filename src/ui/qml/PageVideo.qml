@@ -756,6 +756,16 @@ Item {
         playerSettingsPopup.open()
     }
 
+    // 视觉回归（--popup speed|quality）：打开指定弹窗，配合 --shot 截图
+    function debugPopup(name) {
+        controlsVisible = true
+        pokeControls()
+        if (name === "speed")
+            speedPopup.open()
+        else if (name === "quality")
+            qualityPopup.open()
+    }
+
     // 循环切换播放倍速：1 → 1.25 → 1.5 → 2 → 0.75 → 1（只作用于当前视频）
     function cyclePlaybackRate() {
         var steps = [1.0, 1.25, 1.5, 2.0, 0.75]
@@ -1006,6 +1016,7 @@ Item {
             fullscreen: page.fullscreen
             title: page.wide || page.fullscreen ? (page.info.title || "") : ""
             qualityName: page.qualityName
+            playbackRate: page.playbackRate
             casting: Cast.connected
             controlsVisible: page.controlsVisible
             showQuality: true
@@ -1024,6 +1035,7 @@ Item {
                 page.seekDragging = false
             }
             onSettingsClicked: page.openPlayerSettings()
+            onSpeedClicked: speedPopup.open()
             onLoopClicked: page.cyclePlayMode()
             onQualityClicked: qualityPopup.open()
             onCastClicked: castPopup.openWith()
@@ -2033,6 +2045,70 @@ Item {
         }
     }
 
+    // 倍速选择（官方全屏底部栏同款）：档位与循环切换一致
+    Popup {
+        id: speedPopup
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(60), page.height - height - Theme.px(80))
+        width: Theme.px(200)
+        height: speedList.height + Theme.px(52)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            id: speedList
+            width: parent.width
+            spacing: 0
+
+            Text {
+                width: parent.width
+                height: Theme.px(42)
+                leftPadding: Theme.px(16)
+                verticalAlignment: Text.AlignVCenter
+                text: qsTr("播放倍速")
+                color: Theme.text
+                font.pixelSize: Theme.px(13)
+                font.bold: true
+            }
+
+            Repeater {
+                model: [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                delegate: Rectangle {
+                    width: speedList.width
+                    height: Theme.px(40)
+                    color: speedMouse.containsMouse ? Theme.bg : "transparent"
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modelData === 1.0 ? qsTr("1.0 倍（正常）")
+                              : qsTr("%1 倍").arg(modelData)
+                        color: (page.playbackRate === modelData) ? Theme.pink : Theme.text
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        id: speedMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            speedPopup.close()
+                            page.setPlaybackRate(modelData)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 播放设置（官方同款）：弹幕、弹幕样式、倍速、循环模式、清晰度都收在这里，
     // 替代原先散落在画面角落和底部工具条的两个弹幕开关。
     Popup {
@@ -2804,6 +2880,21 @@ Item {
             // 主流播放器的习惯：F 切全屏。Esc / 返回键由 Main.qml 统一处理
             page.toggleFullscreen()
             event.accepted = true
+        } else if (event.key === Qt.Key_MediaNext) {
+            page.nextPlayback()
+            event.accepted = true
+        } else if (event.key === Qt.Key_MediaPrevious) {
+            page.prevPlayback()
+            event.accepted = true
+        } else if (event.key === Qt.Key_MediaPlay) {
+            page.playIfPaused()
+            event.accepted = true
+        } else if (event.key === Qt.Key_MediaPause) {
+            page.pausePlayback()
+            event.accepted = true
+        } else if (event.key === Qt.Key_MediaTogglePlayPause) {
+            page.togglePlayback()
+            event.accepted = true
         }
         // Back / Escape 统一交给 Main.qml 的 overlay.Keys.onReleased 处理，
         // 这里再 pop 一次会把嵌套页面连续弹掉两层。
@@ -2845,6 +2936,83 @@ Item {
                 windowMs = 0
                 framesInWindow = 0
             }
+        }
+    }
+
+    // 流卡死看门狗：车机网络抖动时媒体代理的上游连接可能被 CDN 掐断
+    // （日志证据：QSslSocket device not open → 缓冲耗尽 → FFmpeg demuxer
+    // 陷入 -5 I/O error 死循环数百次），此时状态仍是播放中、画面冻结、
+    // 进度不再前进且永不自愈。检测「播放中但位置持续不动」分级自救：
+    //   1) 连续 8 秒不动 → seek 到当前位置，强制 FFmpeg 以 Range 重建连接；
+    //   2) 再等 8 秒仍不动 → 重设 source 全量重载，从卡住点回退 1 秒续播。
+    // 初次加载的慢缓冲不会误伤：LoadingMedia 状态不满足触发条件。
+    Timer {
+        id: stallWatchdog
+        interval: 2000
+        repeat: true
+        running: player.playbackState === MediaPlayer.PlayingState
+                 && (player.mediaStatus === MediaPlayer.BufferedMedia
+                     || player.mediaStatus === MediaPlayer.StalledMedia)
+                 && page.durMs > 0
+        property int stuckMs: 0
+        property int lastPos: 0
+        property bool seekTried: false
+        onRunningChanged: {
+            stuckMs = 0
+            lastPos = page.posMs
+            seekTried = false
+        }
+        onTriggered: {
+            if (page.posMs !== lastPos) {
+                lastPos = page.posMs
+                stuckMs = 0
+                seekTried = false
+                return
+            }
+            stuckMs += interval
+            if (stuckMs < 8000)
+                return
+            if (!seekTried) {
+                seekTried = true
+                stuckMs = 0
+                console.log("[player] 流停滞 8s，seek 自救 @" + Math.round(page.posMs / 1000) + "s")
+                player.setPosition(page.posMs)
+                if (page.dashAudio && audioPlayer.source.toString() !== "")
+                    audioPlayer.setPosition(page.posMs)
+            } else {
+                stuckMs = 0
+                page.reloadFromStall()
+            }
+        }
+    }
+
+    // 卡死自愈：demuxer 已陷入 I/O 错误时 seek 救不回来（上游连接已死），
+    // 重设 source 让 FFmpeg 用全新连接重新拉流。pendingSeek 驱动续播点。
+    function reloadFromStall() {
+        console.log("[player] seek 自救无效，重载续播 @" + Math.round(posMs / 1000) + "s")
+        showToast(qsTr("网络中断，正在重新连接…"))
+        const vsrc = player.source
+        const asrc = dashAudio ? audioPlayer.source.toString() : ""
+        player.stop()
+        player.source = ""
+        audioPlayer.stop()
+        audioPlayer.source = ""
+        pendingSeek = Math.max(0, posMs - 1000) // 回退 1 秒衔接断点
+        reloadTimer.vsrc = String(vsrc)
+        reloadTimer.asrc = asrc
+        reloadTimer.restart()
+    }
+
+    Timer {
+        id: reloadTimer
+        interval: 50
+        property string vsrc: ""
+        property string asrc: ""
+        onTriggered: {
+            // 拆开等一拍再挂回去：同源赋值不会触发重载，必须先清空
+            player.source = vsrc
+            if (asrc !== "")
+                audioPlayer.source = asrc
         }
     }
 

@@ -12,6 +12,8 @@ Item {
     property bool casting: false
     property string title: ""
     property string qualityName: "720P"
+    // 当前视频倍速：1.0 显示「倍速」，非 1.0 粉色高亮显示具体值（官方同款）
+    property real playbackRate: 1.0
     property bool controlsVisible: true
     property bool showQuality: true
     // 播放模式：0=顺序 / 1=单集循环 / 2=列表循环（角标与亮度区分，见工具条按钮）
@@ -27,6 +29,7 @@ Item {
     signal togglePlay()
     signal seekTo(real ms)
     signal settingsClicked()
+    signal speedClicked()
     signal qualityClicked()
     signal loopClicked()
     signal fullscreenClicked()
@@ -270,7 +273,7 @@ Item {
                     MouseArea { anchors.fill: parent; onClicked: bar.loopClicked() }
                 }
 
-                // 官方同款：播放设置入口（弹幕开关、倍速、弹幕样式都收进设置面板）
+                // 官方同款：播放设置入口（弹幕开关、弹幕样式都收进设置面板）
                 Item {
                     width: Theme.px(34)
                     height: Theme.px(30)
@@ -281,6 +284,22 @@ Item {
                         color: "white"
                     }
                     MouseArea { anchors.fill: parent; onClicked: bar.settingsClicked() }
+                }
+
+                // 倍速：1.0 显示「倍速」，非 1.0 显示具体值并粉色高亮；
+                // 点击弹倍速列表（官方全屏底部栏同款）
+                Item {
+                    width: Theme.px(40)
+                    height: Theme.px(30)
+                    Text {
+                        anchors.centerIn: parent
+                        text: bar.playbackRate === 1.0 ? qsTr("倍速")
+                              : qsTr("%1x").arg(bar.playbackRate)
+                        color: bar.playbackRate !== 1.0 ? Theme.pink : "#E6FFFFFF"
+                        font.pixelSize: Theme.px(11)
+                        font.bold: bar.playbackRate !== 1.0
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: bar.speedClicked() }
                 }
 
                 Item {

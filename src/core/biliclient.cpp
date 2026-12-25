@@ -90,22 +90,24 @@ QString dashStreamUrl(const QJsonObject &stream)
     return {};
 }
 
-// qn -> 显示名（support_formats 缺失时的兜底）
+// qn -> 显示名。纯分辨率标签（不带「高清 / 超清」这类修饰词），API 的
+// new_description 会随运营口径变化（720P 高清 / 720P 准高清……），UI 统一
+// 用这里的静态表，弹窗里各档位一眼可辨。
 QString qualityLabel(int qn)
 {
     switch (qn) {
-    case 6:   return QStringLiteral("240P 极速");
-    case 16:  return QStringLiteral("360P 流畅");
-    case 32:  return QStringLiteral("480P 清晰");
-    case 64:  return QStringLiteral("720P 高清");
+    case 6:   return QStringLiteral("240P");
+    case 16:  return QStringLiteral("360P");
+    case 32:  return QStringLiteral("480P");
+    case 64:  return QStringLiteral("720P");
     case 74:  return QStringLiteral("720P60");
-    case 80:  return QStringLiteral("1080P 高清");
+    case 80:  return QStringLiteral("1080P");
     case 112: return QStringLiteral("1080P+");
     case 116: return QStringLiteral("1080P60");
-    case 120: return QStringLiteral("4K 超清");
+    case 120: return QStringLiteral("4K");
     case 125: return QStringLiteral("HDR");
     case 126: return QStringLiteral("杜比视界");
-    case 127: return QStringLiteral("8K 超清");
+    case 127: return QStringLiteral("8K");
     default:  return QStringLiteral("%1P").arg(qn);
     }
 }
@@ -2648,15 +2650,8 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
     // 单文件模式：audioUrl 为空，音轨在 mp4 容器里。
     const auto parseAndEmit = [this, bvid, cid, requestQn]
             (const QJsonObject &data, bool allowFallback) {
-        // 画质名：support_formats 的 new_description 最准，缺失时用静态表兜底
-        QHash<int, QString> labels;
-        const QJsonArray support = data.value(QStringLiteral("support_formats")).toArray();
-        for (const QJsonValue &v : support) {
-            const QJsonObject o = v.toObject();
-            const QString name = o.value(QStringLiteral("new_description")).toString();
-            if (!name.isEmpty())
-                labels.insert(o.value(QStringLiteral("quality")).toInt(), name);
-        }
+        // 画质名：统一走静态纯标签表（qualityLabel），不用 API 的 new_description
+        // ——它会随运营口径变化（「720P 高清 / 720P 准高清」），修饰词没有信息量
 
         QVariantList options;
         QString videoUrl;
@@ -2682,7 +2677,7 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                 QVariantMap option;
                 option.insert(QStringLiteral("qn"), id);
                 option.insert(QStringLiteral("name"),
-                              labels.value(id, qualityLabel(id)));
+                              qualityLabel(id));
                 options.append(option);
             }
 
@@ -2742,16 +2737,11 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
 
                 const QJsonArray qualities =
                         data.value(QStringLiteral("accept_quality")).toArray();
-                const QJsonArray descriptions =
-                        data.value(QStringLiteral("accept_description")).toArray();
                 for (int i = 0; i < qualities.size(); ++i) {
                     QVariantMap option;
                     option.insert(QStringLiteral("qn"), qualities.at(i).toInt());
-                    const QString fallback = i < descriptions.size()
-                                                 ? descriptions.at(i).toString()
-                                                 : qualityLabel(qualities.at(i).toInt());
                     option.insert(QStringLiteral("name"),
-                                  labels.value(qualities.at(i).toInt(), fallback));
+                                  qualityLabel(qualities.at(i).toInt()));
                     options.append(option);
                 }
                 // 单文件流没有 720P 以上档位，把常见高画质补进弹窗；
@@ -2769,7 +2759,7 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                         QVariantMap option;
                         option.insert(QStringLiteral("qn"), q);
                         option.insert(QStringLiteral("name"),
-                                      labels.value(q, qualityLabel(q)));
+                                      qualityLabel(q));
                         options.append(option);
                     }
                 }
