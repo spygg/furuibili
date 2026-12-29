@@ -50,6 +50,7 @@ class BiliClient : public QObject
     Q_PROPERTY(QVariantList qualityOptions READ qualityOptions NOTIFY qualityOptionsChanged)
 
     Q_PROPERTY(bool homeLoading READ homeLoading NOTIFY homeLoadingChanged)
+    Q_PROPERTY(bool rankingLoading READ rankingLoading NOTIFY rankingLoadingChanged)
     Q_PROPERTY(bool videoLoading READ videoLoading NOTIFY videoLoadingChanged)
     Q_PROPERTY(bool searchLoading READ searchLoading NOTIFY searchLoadingChanged)
     Q_PROPERTY(bool playLoading READ playLoading NOTIFY playLoadingChanged)
@@ -111,6 +112,7 @@ public:
     QVariantList qualityOptions() const { return m_qualityOptions; }
 
     bool homeLoading() const { return m_homeLoading; }
+    bool rankingLoading() const { return m_rankingLoading; }
     bool videoLoading() const { return m_videoLoading; }
     bool searchLoading() const { return m_searchLoading; }
     bool playLoading() const { return m_playLoading; }
@@ -202,7 +204,7 @@ public:
 
     // 云端收藏夹：所有请求走共享 Cookie 罐，登录后自动带 SESSDATA。
     Q_INVOKABLE void refreshFavorites();     // 拉收藏夹列表并加载第一个
-    Q_INVOKABLE void loadFavoriteFolder(qint64 fid, int page = 1);
+    Q_INVOKABLE void loadFavoriteFolder(qint64 fid, int page = 1, bool force = false);
     Q_INVOKABLE void loadMoreFavoriteVideos();
     // 「视频」视图：一次拉全部收藏夹（type=1），按收藏时间倒序，支持翻页
     Q_INVOKABLE void refreshAllFavorites();
@@ -223,6 +225,7 @@ signals:
     void bannersChanged();
     void qualityOptionsChanged();
     void homeLoadingChanged();
+    void rankingLoadingChanged();
     void videoLoadingChanged();
     void searchLoadingChanged();
     void playLoadingChanged();
@@ -254,10 +257,11 @@ signals:
 
     void videoReady(const QVariantMap &info);
     void playResolved(const QVariantMap &result);
+    void playFailed(const QString &message);
     // 投屏专用：单文件（MP4）地址，已经过 MediaProxy 转成局域网可访问地址。
     // DLNA 的 AVTransport 只接受一个 URI，DASH 的音画双轨没法同步推给电视。
     void castUrlResolved(const QString &url);
-    void danmakuReady(const QVariantList &items);
+    void danmakuReady(qint64 cid, const QVariantList &items);
     void searchFinished(int page);
     void errorOccurred(const QString &message);
 
@@ -292,6 +296,7 @@ private:
     void requestFavoriteVideos(qint64 fid, int page);
     void requestAllFavoriteVideos(int page);
     void setFavoriteLoading(bool on);
+    void setRankingLoading(bool on);
     void setFavoriteError(const QString &message);
     void setAllFavoritesLoading(bool on);
     void setAllFavoritesError(const QString &message);
@@ -358,9 +363,19 @@ private:
     bool m_searchHasMore = false;
 
     bool m_homeLoading = false;
+    bool m_rankingLoading = false;
+    int m_rankSeq = 0;
+    int m_danmakuSeq = 0;
+    qint64 m_commentsAid = 0;
+    int m_commentsSort = 0;
+    int m_commentsGen = 0;
+    int m_favSeq = 0;
+    int m_allFavSeq = 0;
+    qint64 m_allFavMediaId = 0;
     bool m_videoLoading = false;
     bool m_searchLoading = false;
     bool m_playLoading = false;
+    qint64 m_playSeq = 0;
 
     bool m_favoriteLoading = false;
     QString m_favoriteError;

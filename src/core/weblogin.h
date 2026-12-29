@@ -33,6 +33,8 @@ public:
     // 同步返回该 URL 可用的完整 Cookie 串（"name=value; name2=value2"）。
     // 平台不支持或后端未就绪时返回空串；调用频率由 QML 定时器控制。
     Q_INVOKABLE QString cookiesForUrl(const QString &url);
+    // 退出登录时清理平台原生 WebView CookieManager 里的 Cookie（含持久化磁盘 Cookie）
+    Q_INVOKABLE void clearWebCookies();
 
 private:
     explicit WebLoginBridge(QObject *parent = nullptr);

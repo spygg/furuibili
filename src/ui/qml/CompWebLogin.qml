@@ -22,15 +22,37 @@ Item {
     signal finished()
     signal closed()
 
+    property string lastInFlightCookie: ""
+    property string failedCookie: ""
+    property double lastFailAt: 0
+
     function pollCookies() {
+        if (root.lastInFlightCookie !== "")
+            return
         const cookies = WebLogin.cookiesForUrl(root.pollUrl)
-        if (cookies.length === 0)
+        if (cookies.length === 0 || cookies.indexOf("SESSDATA=") < 0)
             return
-        if (cookies.indexOf("SESSDATA=") < 0)
+        const m = /(?:^|;\s*)SESSDATA=([^;]+)/.exec(cookies)
+        if (!m || m[1].length < 8)
             return
-        pollTimer.stop()
+        if (cookies === root.failedCookie && Date.now() - root.lastFailAt < 8000)
+            return
+        root.lastInFlightCookie = cookies
+        // 不在此处立即 root.finished()：等 Account 写罐后请求 nav 确认 isLogin 再关闭
         Account.importWebCookies(cookies)
-        root.finished()
+    }
+
+    Connections {
+        target: Account
+        function onWebLoginImportFailed(message) {
+            root.failedCookie = root.lastInFlightCookie
+            root.lastFailAt = Date.now()
+            root.lastInFlightCookie = ""
+        }
+        function onLoginSucceeded() {
+            pollTimer.stop()
+            root.finished()
+        }
     }
 
     Rectangle {
@@ -92,7 +114,8 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: Theme.px(14)
             anchors.verticalCenter: parent.verticalCenter
-            text: web.loading ? qsTr("加载中…") : qsTr("完成登录后自动返回")
+            text: web.loading ? qsTr("加载中…")
+                           : (Account.busy ? qsTr("正在验证登录状态…") : qsTr("完成登录后自动返回"))
             color: Theme.sub
             font.pixelSize: Theme.px(11)
         }

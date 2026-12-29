@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QStandardPaths>
 #include <QSysInfo>
+#include <QTemporaryFile>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -32,21 +33,11 @@ constexpr const char *kFeedbackEmail = "justrock@outlook.com";
 // 日志附件上限：512KB 足够还原崩溃前的上下文，又不会把邮件撑爆
 constexpr qint64 kLogTailBytes = 512 * 1024;
 
-// 靠魔数认图片格式：图库里的图不一定是 jpg（png/webp 常见），
-// 统一存成 .jpg 会让部分邮件客户端预览不出来
-QString detectImageExt(const QByteArray &bytes)
+bool isAppOwnedPhoto(const QString &path, const QString &ownedDir)
 {
-    if (bytes.startsWith("\xFF\xD8\xFF"))
-        return QStringLiteral("jpg");
-    if (bytes.startsWith("\x89PNG\r\n\x1a\n"))
-        return QStringLiteral("png");
-    if (bytes.startsWith("GIF87a") || bytes.startsWith("GIF89a"))
-        return QStringLiteral("gif");
-    if (bytes.size() > 12 && bytes.startsWith("RIFF") && bytes.mid(8, 4) == "WEBP")
-        return QStringLiteral("webp");
-    if (bytes.startsWith("BM"))
-        return QStringLiteral("bmp");
-    return QStringLiteral("jpg");
+    // 只有位于本应用 feedback 目录下的文件才是本程序创建的副本；
+    // 桌面端原图路径绝不能因为用户点了「移除」就被删掉。
+    return QFileInfo(path).absolutePath() == QDir(ownedDir).absolutePath();
 }
 }
 
@@ -116,7 +107,8 @@ void FeedbackManager::pickPhotos()
         return;
     }
     QJniObject::callStaticMethod<void>(
-        kHelperClass, "pickPhotos", "(Landroid/content/Context;)V", context.object());
+        kHelperClass, "pickPhotos", "(Landroid/content/Context;Ljava/lang/String;)V",
+        context.object(), QJniObject::fromString(ensurePhotoDir()).object<jstring>());
     Logger::write(QStringLiteral("I"), QStringLiteral("[feedback] 已调起选图 Intent"));
 #elif !defined(Q_OS_IOS)
     const QStringList files = QFileDialog::getOpenFileNames(
@@ -131,7 +123,8 @@ void FeedbackManager::removePhoto(int index)
     if (index < 0 || index >= m_photos.size())
         return;
     const QString path = m_photos.takeAt(index);
-    QFile::remove(path);
+    if (isAppOwnedPhoto(path, ensurePhotoDir()))
+        QFile::remove(path);
     emit photosChanged();
     emit statusMessage(QStringLiteral("已删除 1 张照片，还剩 %1 张").arg(m_photos.size()));
 }
@@ -140,8 +133,10 @@ void FeedbackManager::clearPhotos()
 {
     if (m_photos.isEmpty())
         return;
-    for (const QString &path : m_photos)
-        QFile::remove(path);
+    for (const QString &path : m_photos) {
+        if (isAppOwnedPhoto(path, ensurePhotoDir()))
+            QFile::remove(path);
+    }
     m_photos.clear();
     emit photosChanged();
 }
@@ -182,13 +177,16 @@ QString FeedbackManager::prepareLog() const
     if (tail.trimmed().isEmpty())
         return QString();
 
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-                         + QStringLiteral("/furui-feedback-log.txt");
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    QTemporaryFile tmp(QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                       + QStringLiteral("/furui-feedback-log-XXXXXX.txt"));
+    tmp.setAutoRemove(false);
+    if (!tmp.open() || tmp.write(tail) != tail.size())
         return QString();
-    f.write(tail);
-    f.close();
+    tmp.close();
+    const QString path = tmp.fileName();
+    if (!m_logFile.isEmpty() && m_logFile != path)
+        QFile::remove(m_logFile);
+    m_logFile = path;
     return path;
 }
 
@@ -288,49 +286,20 @@ bool FeedbackManager::send(const QString &body, bool includeLog)
 }
 
 #ifdef Q_OS_ANDROID
-void FeedbackManager::onPhotosPicked(const QStringList &uris)
+void FeedbackManager::onPhotosPicked(const QStringList &paths)
 {
-    const QJniObject context = QNativeInterface::QAndroidApplication::context();
-    if (!context.isValid() || uris.isEmpty()) {
-        emit statusMessage(QStringLiteral("没有选择照片"));
+    // 参数是 Java 侧已在后台流式写入 ensurePhotoDir() 的本地副本路径，不再是 content:// URI。
+    if (paths.isEmpty()) {
+        emit statusMessage(QStringLiteral("照片读取失败或超过 16MB 限制，请换一张试试"));
         return;
     }
-
-    const QString dir = ensurePhotoDir();
-    QStringList added;
-    int i = 0;
-    for (const QString &uri : uris) {
-        // Java 侧读 content:// 并 Base64 回传，避开 JNI 数组/流的往返
-        const QJniObject b64 = QJniObject::callStaticObjectMethod(
-            kHelperClass, "readBase64",
-            "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-            context.object(), QJniObject::fromString(uri).object<jstring>());
-        const QByteArray bytes = QByteArray::fromBase64(b64.toString().toUtf8());
-        ++i;
-        if (bytes.isEmpty())
-            continue;
-        const QString path = dir + QStringLiteral("/photo-%1-%2.%3")
-                                       .arg(QDateTime::currentMSecsSinceEpoch())
-                                       .arg(i)
-                                       .arg(detectImageExt(bytes));
-        QFile f(path);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            continue;
-        f.write(bytes);
-        f.close();
-        added.append(path);
-    }
-    if (added.isEmpty()) {
-        emit statusMessage(QStringLiteral("照片读取失败，请换一张试试"));
-        return;
-    }
-    onPhotosReady(added);
+    onPhotosReady(paths);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_cn_furui_bilibili_FeedbackHelper_onPhotosPicked(JNIEnv *env, jclass, jobjectArray array)
 {
-    QStringList uris;
+    QStringList paths;
     if (!array)
         return;
     const jsize n = env->GetArrayLength(array);
@@ -340,13 +309,13 @@ Java_cn_furui_bilibili_FeedbackHelper_onPhotosPicked(JNIEnv *env, jclass, jobjec
             continue;
         const char *chars = env->GetStringUTFChars(item, nullptr);
         if (chars) {
-            uris.append(QString::fromUtf8(chars));
+            paths.append(QString::fromUtf8(chars));
             env->ReleaseStringUTFChars(item, chars);
         }
         env->DeleteLocalRef(item);
     }
     FeedbackManager *manager = FeedbackManager::instance();
-    QMetaObject::invokeMethod(manager, [manager, uris] { manager->onPhotosPicked(uris); },
+    QMetaObject::invokeMethod(manager, [manager, paths] { manager->onPhotosPicked(paths); },
                               Qt::QueuedConnection);
 }
 #endif

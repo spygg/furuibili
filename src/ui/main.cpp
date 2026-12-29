@@ -197,14 +197,17 @@ int main(int argc, char *argv[])
     engine.addImageProvider(QStringLiteral("bili"), new ThumbProvider());
     engine.addImageProvider(QStringLiteral("qr"), new QrProvider());
 
-    // 开放 API：默认监听局域网（QHostAddress::Any），端口跟随设置，令牌可选
+    // 开放 API：默认关闭且只绑回环；--api-port 显式指定非零端口时启用
     OpenApiServer *api = OpenApiServer::instance();
     api->init(&client, &account, &settings, &download);
     if (parser.isSet(apiTokenOption))
         settings.setApiToken(parser.value(apiTokenOption));
     const int cliPort = parser.value(apiPortOption).toInt();
-    if (parser.isSet(apiPortOption))
+    if (parser.isSet(apiPortOption)) {
         settings.setApiPort(cliPort);
+        if (cliPort > 0)
+            settings.setApiEnabled(true);
+    }
     if (parser.isSet(apiPortOption) && cliPort == 0)
         settings.setApiEnabled(false);
     QObject::connect(&settings, &AppSettings::apiChanged, api, &OpenApiServer::applyConfig);
@@ -312,8 +315,9 @@ int main(int argc, char *argv[])
                      root, [root] { QMetaObject::invokeMethod(root, "toggleCurrentPlayback"); });
 
     if (parser.isSet(pwdOption)) {
-        const QStringList cred = parser.value(pwdOption).split(QLatin1Char(':'), Qt::KeepEmptyParts);
-        if (cred.size() == 2) {
+        const QString rawCred = parser.value(pwdOption);
+        const int colon = rawCred.indexOf(QLatin1Char(':'));
+        if (colon > 0) {
             QObject::connect(&account, &AccountManager::loginSucceeded, &app, [] {
                 Logger::write(QStringLiteral("I"), QStringLiteral("命令行密码登录成功"));
             });
@@ -322,8 +326,8 @@ int main(int argc, char *argv[])
                     Logger::write(QStringLiteral("W"),
                                   QStringLiteral("命令行密码登录失败：") + account.loginError());
             });
-            QTimer::singleShot(1500, &account, [&account, cred] {
-                account.loginWithPassword(cred.at(0), cred.at(1));
+            QTimer::singleShot(1500, &account, [&account, rawCred, colon] {
+                account.loginWithPassword(rawCred.left(colon), rawCred.mid(colon + 1));
             });
         }
     }

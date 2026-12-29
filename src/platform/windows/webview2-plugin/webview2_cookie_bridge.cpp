@@ -19,6 +19,7 @@
 #include <QString>
 #include <QtGlobal>
 #include <QTimer>
+#include <QHash>
 
 #include <windows.h>
 
@@ -51,7 +52,9 @@ int g_veilModeCount = 0;
 // 福瑞哔哩密码登录必崩，最小 QML WebView 复现不了，是应用侧的轮询竞争）。
 // 异步 + 缓存把轮询路径变成零阻塞，Cookie 最多滞后一轮（1 秒），足够。
 std::mutex g_cookieCacheMutex;
-QString g_cookieCache;
+QHash<QString, QString> g_cookieCaches;   // key = 规范化后的 URL，避免跨 URL 串缓存
+QHash<QString, bool> g_cookieInFlight;    // 上一次 GetCookies 未完成就不再发新请求
+int g_cookieClearGeneration = 0;          // 清空 Cookie 后丢弃清空前发出的迟到回调
 
 // 白纱脚本：文档创建时（页面任何脚本之前）执行，把整页盖成白底 + 全透明，
 // 只剩「登录区」裁剪完成后才掀开。id 与 QML 侧注入的一致，掀纱时都能被移除。
@@ -145,7 +148,9 @@ void FuruiRegisterCookieManager(ICoreWebView2CookieManager *manager)
     g_manager = manager;
     // 换了 WebView 实例就作废旧缓存，避免读到上一个账号的登录态
     std::lock_guard<std::mutex> cacheLock(g_cookieCacheMutex);
-    g_cookieCache.clear();
+    g_cookieCaches.clear();
+    g_cookieInFlight.clear();
+    ++g_cookieClearGeneration;
 }
 
 void FuruiRegisterWebViewController(ICoreWebView2Controller *controller, HWND parent)
@@ -292,35 +297,63 @@ int furui_webview2_cookies(const wchar_t *url, wchar_t *out, int outChars)
     if (!manager)
         return -1;
 
-    // 异步取数 + 缓存（见 g_cookieCacheMutex 处的说明）：
-    // 这里只发一次 GetCookies 请求、立即返回缓存值，不等待回调。
-    // 回调把最新结果写进缓存，下一次轮询就能读到（滞后一轮）。
-    // 多个在途请求没有危害：回调只是覆盖缓存，且各自独立。
-    const HRESULT hr = manager->GetCookies(
-            url,
-            Microsoft::WRL::Callback<ICoreWebView2GetCookiesCompletedHandler>(
-                    [](HRESULT errorCode, ICoreWebView2CookieList *list) -> HRESULT {
-                        // 回调在 WebView2 自己的线程上，QString 局部构造无碍；
-                        // 覆盖缓存前先锁。
-                        const QString result = SUCCEEDED(errorCode)
-                                ? cookiesToString(list) : QString();
-                        std::lock_guard<std::mutex> lock(g_cookieCacheMutex);
-                        g_cookieCache = result;
-                        return S_OK;
-                    }).Get());
-    if (FAILED(hr))
-        return -1;
+    // 异步取数 + 按 URL 缓存 + 单在飞去重：绝不同步等待回调，也绝不并发乱序覆盖。
+    const QString key = QString::fromWCharArray(url);
+    {
+        std::lock_guard<std::mutex> lock(g_cookieCacheMutex);
+        if (!g_cookieInFlight.value(key, false)) {
+            g_cookieInFlight[key] = true;
+            const int clearGen = g_cookieClearGeneration;
+            const HRESULT hr = manager->GetCookies(
+                    url,
+                    Microsoft::WRL::Callback<ICoreWebView2GetCookiesCompletedHandler>(
+                            [key, clearGen](HRESULT errorCode, ICoreWebView2CookieList *list) -> HRESULT {
+                                const QString result = SUCCEEDED(errorCode)
+                                        ? cookiesToString(list) : QString();
+                                std::lock_guard<std::mutex> lock(g_cookieCacheMutex);
+                                g_cookieInFlight[key] = false;
+                                if (clearGen == g_cookieClearGeneration)
+                                    g_cookieCaches[key] = result;
+                                return S_OK;
+                            }).Get());
+            if (FAILED(hr)) {
+                g_cookieInFlight[key] = false;
+                return -1;
+            }
+        }
+    }
 
     QString result;
     {
         std::lock_guard<std::mutex> lock(g_cookieCacheMutex);
-        result = g_cookieCache;
+        result = g_cookieCaches.value(key);
     }
     if (result.isEmpty())
         return 0;
+    if (result.size() >= outChars)
+        return -1; // 拒绝截断半截 Cookie（半截 SESSDATA 可能被误判为已登录）
 
-    const int written = qMin(result.size(), outChars - 1);
-    std::memcpy(out, result.utf16(), static_cast<size_t>(written) * sizeof(wchar_t));
-    out[written] = L'\0';
-    return written;
+    std::memcpy(out, result.utf16(), static_cast<size_t>(result.size()) * sizeof(wchar_t));
+    out[result.size()] = L'\0';
+    return result.size();
+}
+
+extern "C" __declspec(dllexport)
+int furui_webview2_clear_cookies()
+{
+    Microsoft::WRL::ComPtr<ICoreWebView2CookieManager> manager;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        manager = g_manager;
+    }
+    if (!manager)
+        return -1;
+
+    {
+        std::lock_guard<std::mutex> lock(g_cookieCacheMutex);
+        ++g_cookieClearGeneration;
+        g_cookieCaches.clear();
+    }
+    const HRESULT hr = manager->DeleteAllCookies();
+    return SUCCEEDED(hr) ? 1 : -1;
 }

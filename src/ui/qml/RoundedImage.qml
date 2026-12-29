@@ -40,9 +40,8 @@ Item {
         visible: root.rounded && img.status === Image.Ready
         maskEnabled: true
         maskSource: mask
-        // 缓存遮罩结果：列表静止时直接复用纹理，播放页弹幕动画逐帧重绘窗口时
-        // 不必每帧重新跑一次遮罩 shader（封面/头像数量多时 CPU/GPU 开销明显）。
-        layer.enabled: true
+        // 注意不在 MultiEffect 自身再开 layer.enabled：它本身是着色节点，再开 layer
+        // 会强制每张封面多渲染到一张离屏 FBO 纹理再贴图，多一倍显存与渲染 pass。
     }
 
     Rectangle {

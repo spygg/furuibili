@@ -125,8 +125,8 @@ Item {
 
                 CompLoading {
                     width: parent.width
-                    running: Bili.ranking.count === 0
-                    visible: Bili.ranking.count === 0
+                    running: Bili.rankingLoading
+                    visible: Bili.rankingLoading && Bili.ranking.count === 0
                     text: qsTr("正在加载榜单")
                 }
             }

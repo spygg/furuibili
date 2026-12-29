@@ -2,6 +2,7 @@
 
 #include "biliclient.h"
 #include "logger.h"
+#include "weblogin.h"
 #include "rsa.h"
 
 #include <QJsonDocument>
@@ -138,6 +139,7 @@ void AccountManager::startQrLogin()
     if (!m_client)
         return;
 
+    ++m_authGeneration; // 作废可能还在途的密码登录 / 网页 Cookie 校验回调
     stopTimer();
     m_qrKey.clear();
     setLoginError(QString());
@@ -245,9 +247,14 @@ void AccountManager::pollOnce()
     QNetworkRequest request{url};
     m_client->prepareRequest(request);
     m_polling = true;
+    const int gen = m_qrGeneration;
+    const QString key = m_qrKey;
     QNetworkReply *reply = m_client->network()->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, key] {
         reply->deleteLater();
+        // 必须先比对代次与 qrcode_key，再动 m_polling：旧轮询晚到不能清掉新轮询的在途标志
+        if (gen != m_qrGeneration || key != m_qrKey)
+            return;
         m_polling = false;
 
         if (reply->error() != QNetworkReply::NoError) {
@@ -290,6 +297,12 @@ void AccountManager::pollOnce()
 void AccountManager::logout()
 {
     stopTimer();
+    ++m_qrGeneration;
+    ++m_authGeneration;
+    ++m_webImportSeq;
+    m_webImportInFlight = false;
+    // 平台 WebView 的 CookieManager 持久化独立于应用 Cookie 罐，退出登录必须一并清掉
+    WebLoginBridge::instance()->clearWebCookies();
 
     // 服务端登出失败也要清本地：留在罐子里的 SESSDATA 会让下次启动又是登录态
     const QString csrf = m_client ? m_client->cookieValue(QStringLiteral("bili_jct")) : QString();
@@ -351,24 +364,69 @@ void AccountManager::setLoginError(const QString &message)
 // 收藏夹同步 / 界面刷新流程。
 void AccountManager::importWebCookies(const QString &cookieString)
 {
-    if (!m_client || cookieString.trimmed().isEmpty())
+    if (!m_client || cookieString.trimmed().isEmpty() || m_webImportInFlight)
         return;
 
-    qInfo("[login] 收到网页登录 Cookie 串（长度 %d）", cookieString.size());
-    // 原生 CookieManager 可能只拿到无关 Cookie（比如只加载了页面但没登录），
-    // 没有 SESSDATA 就别报「登录成功」，否则界面会显示一个无效会话。
-    if (!cookieString.contains(QStringLiteral("SESSDATA="))) {
-        const QString message = tr("未读取到登录凭证（SESSDATA），请完成登录后重试");
+    QString sessdata;
+    for (const QString &part : cookieString.split(QLatin1Char(';'))) {
+        const QString item = part.trimmed();
+        if (item.startsWith(QStringLiteral("SESSDATA="))) {
+            sessdata = item.mid(9).trimmed();
+            break;
+        }
+    }
+    if (sessdata.size() < 8) {
+        const QString message = tr("未读取到有效的 SESSDATA 凭证，请确认网页已完成登录");
         setLoginError(message);
-        emit errorOccurred(message);
+        emit webLoginImportFailed(message);
         return;
     }
+
+    qInfo("[login] 收到网页登录 Cookie 串（长度 %d），写罐并请求 nav 校验", cookieString.size());
+    const int seq = ++m_webImportSeq;
+    const int authGen = m_authGeneration;
+    m_webImportInFlight = true;
+    setBusy(true);
+    setLoginError(QString());
     m_client->importWebCookies(cookieString);
-    afterLoginSuccess(QStringLiteral("网页"));
+
+    // 不凭「读到 SESSDATA」就报登录成功：必须服务端 nav 确认 isLogin=true。
+    QNetworkRequest request{QUrl(QString::fromLatin1(kNavPath))};
+    m_client->prepareRequest(request);
+    QNetworkReply *reply = m_client->network()->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, seq, authGen] {
+        reply->deleteLater();
+        if (seq != m_webImportSeq || authGen != m_authGeneration)
+            return; // 期间退出登录或开启了新的登录流程
+        m_webImportInFlight = false;
+        setBusy(false);
+
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString message = tr("网络异常，暂时无法确认登录状态：%1").arg(reply->errorString());
+            setLoginError(message);
+            emit webLoginImportFailed(message);
+            return;
+        }
+        const QJsonObject data = QJsonDocument::fromJson(reply->readAll())
+                                     .object().value(QStringLiteral("data")).toObject();
+        if (!data.value(QStringLiteral("isLogin")).toBool(false)) {
+            applyProfile(data, false);
+            const QString message = tr("网页凭证未通过服务端验证（可能已过期），请重新登录");
+            setLoginError(message);
+            emit webLoginImportFailed(message);
+            return;
+        }
+
+        applyProfile(data, true);
+        setLoginError(QString());
+        qInfo("[login] 网页登录 nav 校验通过 uname=%s", qUtf8Printable(m_userName));
+        emit loginSucceeded();
+    });
 }
 
 void AccountManager::afterLoginSuccess(const QString &source)
 {
+    ++m_authGeneration; // 一个流程登录成功后作废其余并行的登录在途回调
     qInfo("[login] %s登录成功，刷新账号信息", qUtf8Printable(source));
     setLoginError(QString());
     setBusy(false);
@@ -396,14 +454,19 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
 
     setLoginError(QString());
     setBusy(true);
+    const int authGen = ++m_authGeneration;
     qInfo("[login] 密码登录：账号 %s", qUtf8Printable(user.left(3) + QStringLiteral("***")));
 
-    m_client->ensureBuvid([this, user, password] {
+    m_client->ensureBuvid([this, user, password, authGen] {
+        if (authGen != m_authGeneration)
+            return;
         QNetworkRequest keyReq{QUrl(QString::fromLatin1(kPassport) + QString::fromLatin1(kKeyPath))};
         m_client->prepareRequest(keyReq);
         QNetworkReply *keyReply = m_client->network()->get(keyReq);
-        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, user, password] {
+        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, user, password, authGen] {
             keyReply->deleteLater();
+            if (authGen != m_authGeneration)
+                return;
             const QByteArray raw = keyReply->readAll();
             const QJsonObject doc = QJsonDocument::fromJson(raw).object();
             const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
@@ -444,8 +507,10 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
 
             QNetworkReply *reply = m_client->network()->post(
                 req, body.toString(QUrl::FullyEncoded).toUtf8());
-            connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            connect(reply, &QNetworkReply::finished, this, [this, reply, authGen] {
                 reply->deleteLater();
+                if (authGen != m_authGeneration)
+                    return;
                 const QByteArray rawReply = reply->readAll();
                 const QJsonObject res = QJsonDocument::fromJson(rawReply).object();
                 const int code = res.value(QStringLiteral("code")).toInt(-1);

@@ -149,6 +149,9 @@ void CastManager::startScan()
     if (m_socket.state() != QUdpSocket::BoundState) {
         if (!m_socket.bind(QHostAddress::AnyIPv4, 0, QUdpSocket::ShareAddress)) {
             emitStatus(QStringLiteral("无法绑定网络端口，投屏不可用"));
+#ifdef Q_OS_ANDROID
+            releaseAndroidMulticastLock();
+#endif
             m_scanning = false;
             emit scanningChanged();
             return;
@@ -161,14 +164,15 @@ void CastManager::startScan()
 
 void CastManager::stopScan()
 {
+    // 先释放组播锁（Java 侧未持有时为空操作），即使扫描因 bind 失败提前退出也不漏锁
+#ifdef Q_OS_ANDROID
+    releaseAndroidMulticastLock();
+#endif
     if (!m_scanning)
         return;
     m_scanning = false;
     m_scanTimer->stop();
     m_socket.leaveMulticastGroup(QHostAddress(QString::fromLatin1(kSsdpAddr)));
-#ifdef Q_OS_ANDROID
-    releaseAndroidMulticastLock();
-#endif
     emit scanningChanged();
     if (m_rawDevices.isEmpty())
         emitStatus(QStringLiteral("没找到可投屏设备，请确认电视与本机在同一 Wi-Fi"));
@@ -466,13 +470,26 @@ void CastManager::onSoapFinished(QNetworkReply *reply)
     const QString action = reply->property("castAction").toString();
     const QString next = reply->property("castNext").toString();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const auto netError = reply->error();
+    const QString errText = reply->errorString();
     const QByteArray bytes = reply->readAll();
     const QString body = QString::fromUtf8(bytes);
     reply->deleteLater();
 
-    if (status >= 400) {
-        emit errorOccurred(QStringLiteral("投屏指令被设备拒绝（HTTP %1）").arg(status));
-        return;
+    // 超时/断网时 status==0 且 HTTP 码为 0，原代码只查 status>=400 会把超时当成
+    // 推送成功并触发 next -> play()，弹出“正在播放”。
+    if (netError != QNetworkReply::NoError || status < 200 || status >= 300) {
+        qWarning("[cast] SOAP %s 失败 status=%d netErr=%d msg=%s",
+                 qUtf8Printable(action), status, int(netError), qUtf8Printable(errText));
+        if (action != QStringLiteral("GetTransportInfo")
+                && action != QStringLiteral("GetVolume")) {
+            if (status >= 400)
+                emit errorOccurred(QStringLiteral("投屏指令被设备拒绝（HTTP %1）").arg(status));
+            else
+                emit errorOccurred(QStringLiteral("投屏指令未完成：%1").arg(
+                    errText.isEmpty() ? QStringLiteral("设备无响应") : errText));
+        }
+        return; // 失败时不执行 next（不能把推送失败继续 play）
     }
     if (body.contains(QStringLiteral("<s:Fault"), Qt::CaseInsensitive)) {
         emit errorOccurred(QStringLiteral("设备拒绝了投屏指令（%1）").arg(action));

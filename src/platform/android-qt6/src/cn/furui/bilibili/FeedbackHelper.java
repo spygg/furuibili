@@ -6,13 +6,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
-import android.util.Base64;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -25,13 +24,14 @@ import java.util.ArrayList;
  *   · Android 7+ 跨应用传文件必须走 FileProvider，Java 侧一行就能转 content://；
  *   · mailto: 没有标准附件字段，只有 Intent 的 EXTRA_STREAM 才带得了照片和日志。
  *
- * C++ 侧（core/feedbackmanager.cpp）通过 JNI 调 pickPhotos / sendEmail / readBase64，
- * 照片选完由 native onPhotosPicked(String[]) 回传 content:// URI 列表。
+ * C++ 侧（core/feedbackmanager.cpp）通过 JNI 调 pickPhotos / sendEmail，
+ * 照片在 Java 后台线程流式复制到应用目录后，由 native onPhotosPicked(String[]) 回传本地路径。
  */
 public final class FeedbackHelper {
     private static final int REQ_PICK_PHOTOS = 9017;
     private static final String EMAIL = "justrock@outlook.com";
     private static final int MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+    private static volatile String sFeedbackDir = null;
 
     // C++ 侧 QNativeInterface::QAndroidApplication::context() 给的是 Application
     // Context，不是 Activity —— 直接 (Activity) ctx 强转会失败，startActivityForResult
@@ -63,7 +63,8 @@ public final class FeedbackHelper {
     }
 
     /** 打开系统相册（可多选），结果由 FuruiActivity.onActivityResult 转回来。 */
-    public static void pickPhotos(Context ctx) {
+    public static void pickPhotos(Context ctx, String feedbackDir) {
+        sFeedbackDir = feedbackDir;
         Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
         pick.setType("image/*");
         pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
@@ -101,36 +102,95 @@ public final class FeedbackHelper {
         } else if (data.getData() != null) {
             uris.add(data.getData().toString());
         }
-        onPhotosPicked(uris.toArray(new String[0]));
+        Activity act = sActivity.get();
+        if (act == null)
+            return;
+        copyPhotosAsync(act.getApplicationContext(), uris.toArray(new String[0]), sFeedbackDir);
     }
 
     /**
-     * 把 content:// 图片读成 Base64 交给 C++（C++ 侧写进 AppDataLocation/feedback）。
-     * 直接传 InputStream 给 JNI 太绕，Base64 只有一次内存拷贝且不会碰 JNI 数组类型。
+     * 在后台线程把 content:// 原图按 8KB 块流式写进应用 feedback 目录，完成后回传本地路径。
+     * 避免整张图在 Java byte[]、Base64、QString 之间多次复制导致的数百 MB 内存峰值。
      */
-    public static String readBase64(Context ctx, String uriText) {
+    private static void copyPhotosAsync(final Context ctx, final String[] uris, final String destDir) {
+        final String dirPath = (destDir != null && destDir.length() > 0)
+                ? destDir : new File(ctx.getFilesDir(), "feedback").getAbsolutePath();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File dir = new File(dirPath);
+                dir.mkdirs();
+                ArrayList<String> copied = new ArrayList<String>();
+                for (String u : uris) {
+                    String path = copyOnePhoto(ctx, u, dir);
+                    if (path != null)
+                        copied.add(path);
+                }
+                onPhotosPicked(copied.toArray(new String[0]));
+            }
+        }, "feedback-photo-copy").start();
+    }
+
+    private static String copyOnePhoto(Context ctx, String uriText, File dir) {
+        File tmp = null;
         InputStream in = null;
+        FileOutputStream out = null;
         try {
             in = ctx.getContentResolver().openInputStream(Uri.parse(uriText));
             if (in == null)
                 return null;
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            String ext = "jpg";
+            byte[] head = new byte[12];
+            int headLen = 0, n;
+            while (headLen < head.length) {
+                n = in.read(head, headLen, head.length - headLen);
+                if (n < 0) break;
+                headLen += n;
+            }
+            if (headLen >= 8 && (head[0] & 0xFF) == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G') {
+                ext = "png";
+            } else if (headLen >= 6 && head[0] == 'G' && head[1] == 'I' && head[2] == 'F') {
+                ext = "gif";
+            } else if (headLen >= 2 && head[0] == 'B' && head[1] == 'M') {
+                ext = "bmp";
+            } else if (headLen >= 12 && head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F'
+                    && head[8] == 'W' && head[9] == 'E' && head[10] == 'B' && head[11] == 'P') {
+                ext = "webp";
+            }
+
+            String base = "photo-" + System.currentTimeMillis() + "-" + System.nanoTime();
+            tmp = new File(dir, base + ".part");
+            File dst = new File(dir, base + "." + ext);
+            out = new FileOutputStream(tmp);
+            int total = headLen;
+            if (headLen > 0)
+                out.write(head, 0, headLen);
             byte[] buf = new byte[8192];
-            int total = 0, n;
             while ((n = in.read(buf)) != -1) {
                 total += n;
-                // 单张图上限 16MB：超出基本是误选的原图，硬塞进邮件只会失败
-                if (total > MAX_IMAGE_BYTES)
+                if (total > MAX_IMAGE_BYTES) {
+                    out.close();
+                    out = null;
+                    tmp.delete();
                     return null;
+                }
                 out.write(buf, 0, n);
             }
-            return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+            if (!tmp.renameTo(dst)) {
+                tmp.delete();
+                return null;
+            }
+            return dst.getAbsolutePath();
         } catch (Exception e) {
             return null;
         } finally {
-            if (in != null) {
-                try { in.close(); } catch (Exception ignored) {}
-            }
+            if (in != null) { try { in.close(); } catch (Exception ignored) {} }
+            if (out != null) { try { out.close(); } catch (Exception ignored) {} }
+            if (tmp != null && tmp.exists()) { try { tmp.delete(); } catch (Exception ignored) {} }
         }
     }
 

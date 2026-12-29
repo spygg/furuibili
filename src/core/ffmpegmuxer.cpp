@@ -10,7 +10,8 @@
 
 bool FfmpegMuxer::available() { return false; }
 
-FfmpegMuxer::Result FfmpegMuxer::merge(const QString &, const QString &, const QString &)
+FfmpegMuxer::Result FfmpegMuxer::merge(const QString &, const QString &, const QString &,
+                                       std::shared_ptr<std::atomic_bool>)
 {
     return {false, QStringLiteral("当前构建未内置 FFmpeg，无法合并 DASH 音轨")};
 }
@@ -56,57 +57,20 @@ void ensureInit()
 // 1. Windows 下 MinGW/FFmpeg 的 fopen 走 ANSI 代码页，中文路径会乱码；
 // 2. QFile 使用 Qt 的 UTF-16 路径转换，中文/空格/特殊字符都安全；
 // 3. mp4 muxer 需要可 seek 的输出，QFile 的 seek 正好满足。
-int readPacket(void *opaque, uint8_t *buf, int bufSize)
-{
-    auto *file = static_cast<QFile *>(opaque);
-    const qint64 n = file->read(reinterpret_cast<char *>(buf), bufSize);
-    if (n > 0)
-        return static_cast<int>(n);
-    if (n == 0)
-        return 0; // 文件读完，AVIO 约定返回 0
-    return AVERROR(EIO);
-}
+// 自定义 AVIOContext 没有公开 interrupt_callback 字段，FFmpeg 每次读写都会调
+// 这三个回调，因此取消标志直接放在回调里检查并返回 AVERROR_EXIT 立即中断。
+namespace {
 
-int writePacket(void *opaque, uint8_t *buf, int bufSize)
-{
-    auto *file = static_cast<QFile *>(opaque);
-    const char *p = reinterpret_cast<const char *>(buf);
-    int left = bufSize;
-    while (left > 0) {
-        const qint64 n = file->write(p, left);
-        if (n <= 0)
-            return AVERROR(EIO);
-        p += n;
-        left -= static_cast<int>(n);
-    }
-    return bufSize;
-}
+struct QFileIo;
 
-int64_t seekFile(void *opaque, int64_t offset, int whence)
-{
-    auto *file = static_cast<QFile *>(opaque);
-    const int w = whence & ~AVSEEK_FORCE;
-    if (w == AVSEEK_SIZE)
-        return static_cast<int64_t>(file->size());
-
-    qint64 target = offset;
-    if (w == SEEK_CUR)
-        target = file->pos() + offset;
-    else if (w == SEEK_END)
-        target = file->size() + offset;
-    else if (w != SEEK_SET)
-        return AVERROR(EINVAL);
-    if (target < 0)
-        return AVERROR(EINVAL);
-
-    if (!file->seek(target))
-        return AVERROR(EIO);
-    return static_cast<int64_t>(file->pos());
-}
+int readPacket(void *opaque, uint8_t *buf, int bufSize);
+int writePacket(void *opaque, uint8_t *buf, int bufSize);
+int64_t seekFile(void *opaque, int64_t offset, int whence);
 
 struct QFileIo {
     QFile file;
     AVIOContext *io = nullptr;
+    std::atomic_bool *cancelFlagPtr = nullptr;
 
     QFileIo() = default;
     QFileIo(const QFileIo &) = delete;
@@ -136,7 +100,7 @@ struct QFileIo {
             return false;
         }
 
-        io = avio_alloc_context(buffer, kIoBufferSize, write ? 1 : 0, &file,
+        io = avio_alloc_context(buffer, kIoBufferSize, write ? 1 : 0, this,
                                 write ? nullptr : readPacket,
                                 write ? writePacket : nullptr,
                                 seekFile);
@@ -151,6 +115,68 @@ struct QFileIo {
 
     int error() const { return io ? io->error : 0; }
 };
+
+bool cancelled(const QFileIo *c)
+{
+    return c->cancelFlagPtr && c->cancelFlagPtr->load(std::memory_order_relaxed);
+}
+
+int readPacket(void *opaque, uint8_t *buf, int bufSize)
+{
+    auto *ctx = static_cast<QFileIo *>(opaque);
+    if (cancelled(ctx))
+        return AVERROR_EXIT;
+    const qint64 n = ctx->file.read(reinterpret_cast<char *>(buf), bufSize);
+    if (n > 0)
+        return static_cast<int>(n);
+    if (n == 0)
+        return 0; // 文件读完，AVIO 约定返回 0
+    return AVERROR(EIO);
+}
+
+int writePacket(void *opaque, uint8_t *buf, int bufSize)
+{
+    auto *ctx = static_cast<QFileIo *>(opaque);
+    if (cancelled(ctx))
+        return AVERROR_EXIT;
+    const char *p = reinterpret_cast<const char *>(buf);
+    int left = bufSize;
+    while (left > 0) {
+        if (cancelled(ctx))
+            return AVERROR_EXIT;
+        const qint64 n = ctx->file.write(p, left);
+        if (n <= 0)
+            return AVERROR(EIO);
+        p += n;
+        left -= static_cast<int>(n);
+    }
+    return bufSize;
+}
+
+int64_t seekFile(void *opaque, int64_t offset, int whence)
+{
+    auto *ctx = static_cast<QFileIo *>(opaque);
+    QFile *file = &ctx->file;
+    const int w = whence & ~AVSEEK_FORCE;
+    if (w == AVSEEK_SIZE)
+        return static_cast<int64_t>(file->size());
+
+    qint64 target = offset;
+    if (w == SEEK_CUR)
+        target = file->pos() + offset;
+    else if (w == SEEK_END)
+        target = file->size() + offset;
+    else if (w != SEEK_SET)
+        return AVERROR(EINVAL);
+    if (target < 0)
+        return AVERROR(EINVAL);
+
+    if (!file->seek(target))
+        return AVERROR(EIO);
+    return static_cast<int64_t>(file->pos());
+}
+
+} // namespace
 
 struct Input {
     QFileIo io;
@@ -205,12 +231,20 @@ bool openInput(Input &in, const QString &path, AVMediaType type, QString *error)
 
     int ret = avformat_open_input(&in.ctx, nullptr, format, nullptr);
     if (ret < 0) {
+        if (in.io.cancelFlagPtr && in.io.cancelFlagPtr->load(std::memory_order_relaxed)) {
+            *error = QStringLiteral("已取消合并");
+            return false;
+        }
         *error = QStringLiteral("打开 %1 失败：%2")
                      .arg(QFileInfo(path).fileName(), ffError(ret));
         return false;
     }
     ret = avformat_find_stream_info(in.ctx, nullptr);
     if (ret < 0) {
+        if (in.io.cancelFlagPtr && in.io.cancelFlagPtr->load(std::memory_order_relaxed)) {
+            *error = QStringLiteral("已取消合并");
+            return false;
+        }
         *error = QStringLiteral("读取 %1 流信息失败：%2")
                      .arg(QFileInfo(path).fileName(), ffError(ret));
         return false;
@@ -244,31 +278,43 @@ int addOutputStream(AVFormatContext *out, const Input &in, int *outIndex)
     return 0;
 }
 
-// 把某一路 packet 从输入时间基换算到输出时间基后写出。
-int copyPackets(AVFormatContext *out, Input &in, int outIndex)
+int interruptCallback(void *opaque)
 {
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt)
-        return AVERROR(ENOMEM);
+    auto *flag = static_cast<std::atomic_bool *>(opaque);
+    return (flag && flag->load(std::memory_order_relaxed)) ? 1 : 0;
+}
 
+void attachCancel(AVFormatContext *ctx, AVIOContext *io, std::atomic_bool *flag)
+{
+    if (!flag)
+        return;
+    if (ctx)
+        ctx->interrupt_callback = {interruptCallback, flag};
+    (void)io; // 自定义 AVIOContext 的取消由 read/writePacket 回调直接检查 cancelFlagPtr
+}
+
+// 双输入交织读取：每路只预读一个 packet，每次挑 DTS 较小的一路写出。
+// 原实现先灌完整条视频再灌音频，FFmpeg 内部 interleave 队列会把几乎整条
+// 视频轨 packet 缓存在内存里（数百 MB～GB 级）；按 DTS 交错后队列只有极少量包。
+int readNextPacket(Input &in, AVPacket *pkt)
+{
     int ret = 0;
     while ((ret = av_read_frame(in.ctx, pkt)) >= 0) {
-        if (pkt->stream_index == in.stream) {
-            av_packet_rescale_ts(pkt, in.ctx->streams[in.stream]->time_base,
-                                 out->streams[outIndex]->time_base);
-            pkt->stream_index = outIndex;
-            int wr = av_interleaved_write_frame(out, pkt);
-            if (wr < 0) {
-                ret = wr;
-                break;
-            }
-        }
+        if (pkt->stream_index == in.stream)
+            return 1;
         av_packet_unref(pkt);
     }
-    av_packet_free(&pkt);
+    return (ret == AVERROR_EOF) ? 0 : ret;
+}
 
-    // 正常读完时 av_read_frame 返回 AVERROR_EOF，这里不算失败。
-    return ret == AVERROR_EOF ? 0 : ret;
+double packetTimeSec(const AVPacket *pkt, const AVStream *st)
+{
+    int64_t ts = pkt->dts;
+    if (ts == AV_NOPTS_VALUE)
+        ts = pkt->pts;
+    if (ts == AV_NOPTS_VALUE)
+        ts = 0;
+    return static_cast<double>(ts) * av_q2d(st->time_base);
 }
 
 } // namespace
@@ -276,7 +322,8 @@ int copyPackets(AVFormatContext *out, Input &in, int outIndex)
 bool FfmpegMuxer::available() { return true; }
 
 FfmpegMuxer::Result FfmpegMuxer::merge(const QString &video, const QString &audio,
-                                       const QString &output)
+                                       const QString &output,
+                                       std::shared_ptr<std::atomic_bool> cancelFlag)
 {
     ensureInit();
     Result result;
@@ -284,30 +331,49 @@ FfmpegMuxer::Result FfmpegMuxer::merge(const QString &video, const QString &audi
     Input vin;
     Input ain;
     QString error;
+    std::atomic_bool *cancelRaw = cancelFlag.get();
+    vin.io.cancelFlagPtr = cancelRaw;
+    ain.io.cancelFlagPtr = cancelRaw;
     if (!openInput(vin, video, AVMEDIA_TYPE_VIDEO, &error))
         return {false, error};
+    attachCancel(vin.ctx, vin.io.io, cancelRaw);
     if (!audio.isEmpty() && !openInput(ain, audio, AVMEDIA_TYPE_AUDIO, &error))
         return {false, error};
+    if (!audio.isEmpty())
+        attachCancel(ain.ctx, ain.io.io, cancelRaw);
 
     Output out;
+    out.io.cancelFlagPtr = cancelRaw;
     if (!out.io.open(output, QIODevice::ReadWrite | QIODevice::Truncate, true, &error))
         return {false, error};
+    attachCancel(nullptr, out.io.io, cancelRaw);
 
     int ret = avformat_alloc_output_context2(&out.ctx, nullptr, "mp4", nullptr);
-    if (ret < 0 || !out.ctx)
+    if (ret < 0 || !out.ctx) {
+        out.io.file.close();
+        QFile::remove(output);
         return {false, QStringLiteral("创建 MP4 输出失败：%1")
                            .arg(ffError(ret < 0 ? ret : AVERROR(ENOMEM)))};
+    }
     out.ctx->pb = out.io.io;
     out.ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    attachCancel(out.ctx, nullptr, cancelRaw);
 
     // 自定义 AVIO 不属于 AVFormatContext，释放前先 flush，但不调用 avio_closep。
     auto closeOutput = [&out] {
-        if (!out.ctx)
-            return;
-        if (out.ctx->pb)
-            avio_flush(out.ctx->pb);
-        avformat_free_context(out.ctx);
-        out.ctx = nullptr;
+        if (out.ctx) {
+            if (out.ctx->pb)
+                avio_flush(out.ctx->pb);
+            avformat_free_context(out.ctx);
+            out.ctx = nullptr;
+        }
+        // Windows 下必须先关闭 QFile 句柄再 remove，否则删除静默失败留下半截文件
+        out.io.file.close();
+    };
+    auto failClean = [&out, &closeOutput, &output](const QString &msg) -> FfmpegMuxer::Result {
+        closeOutput();
+        QFile::remove(output);
+        return {false, msg};
     };
 
     int videoOut = -1;
@@ -316,30 +382,83 @@ FfmpegMuxer::Result FfmpegMuxer::merge(const QString &video, const QString &audi
     if (ret >= 0 && !audio.isEmpty())
         ret = addOutputStream(out.ctx, ain, &audioOut);
     if (ret < 0) {
-        closeOutput();
-        return {false, QStringLiteral("准备输出流失败：%1").arg(ffError(ret))};
+        return failClean(QStringLiteral("准备输出流失败：%1").arg(ffError(ret)));
     }
 
     ret = avformat_write_header(out.ctx, nullptr);
     if (ret < 0) {
-        closeOutput();
-        return {false, QStringLiteral("写入 MP4 头失败：%1").arg(ffError(ret))};
+        return failClean(QStringLiteral("写入 MP4 头失败：%1").arg(ffError(ret)));
     }
 
-    ret = copyPackets(out.ctx, vin, videoOut);
-    if (ret >= 0 && !audio.isEmpty())
-        ret = copyPackets(out.ctx, ain, audioOut);
-    if (ret < 0) {
-        av_write_trailer(out.ctx); // 尽量收尾，避免留下半截不可读的文件
-        closeOutput();
-        return {false, QStringLiteral("合并数据失败：%1").arg(ffError(ret))};
+    AVPacket *pv = av_packet_alloc();
+    AVPacket *pa = audio.isEmpty() ? nullptr : av_packet_alloc();
+    if (!pv || (!audio.isEmpty() && !pa)) {
+        av_packet_free(&pv);
+        av_packet_free(&pa);
+        return failClean(QStringLiteral("分配合并包缓冲失败"));
+    }
+
+    bool hv = false, ha = false, ev = false, ea = audio.isEmpty();
+    auto pumpNext = [](Input &in, AVPacket *pkt, bool &has, bool &eof) -> int {
+        while (!has && !eof) {
+            const int r = readNextPacket(in, pkt);
+            if (r < 0)
+                return r;
+            if (r == 0) {
+                eof = true;
+                return 0;
+            }
+            has = true;
+        }
+        return 0;
+    };
+
+    ret = pumpNext(vin, pv, hv, ev);
+    if (ret >= 0 && !ea)
+        ret = pumpNext(ain, pa, ha, ea);
+    while (ret >= 0 && (hv || ha)) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            ret = AVERROR_EXIT;
+            break;
+        }
+        const bool pickVideo = hv
+            && (!ha || packetTimeSec(pv, vin.ctx->streams[vin.stream])
+                       <= packetTimeSec(pa, ain.ctx->streams[ain.stream]));
+        Input &cur = pickVideo ? vin : ain;
+        AVPacket *pkt = pickVideo ? pv : pa;
+        const int outIdx = pickVideo ? videoOut : audioOut;
+        av_packet_rescale_ts(pkt, cur.ctx->streams[cur.stream]->time_base,
+                             out.ctx->streams[outIdx]->time_base);
+        pkt->stream_index = outIdx;
+        pkt->pos = -1;
+        const int wr = av_interleaved_write_frame(out.ctx, pkt);
+        av_packet_unref(pkt);
+        if (pickVideo)
+            hv = false;
+        else
+            ha = false;
+        if (wr < 0) {
+            ret = wr;
+            break;
+        }
+        ret = pickVideo ? pumpNext(vin, pv, hv, ev) : pumpNext(ain, pa, ha, ea);
+    }
+    av_packet_free(&pv);
+    av_packet_free(&pa);
+
+    const bool cancelled = cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+    if (ret < 0 || cancelled) {
+        return failClean(cancelled ? QStringLiteral("合并已取消")
+                                   : QStringLiteral("合并数据失败：%1").arg(ffError(ret)));
     }
 
     ret = av_write_trailer(out.ctx);
     closeOutput();
-    if (ret < 0 || out.io.error() < 0)
+    if (ret < 0 || out.io.error() < 0) {
+        QFile::remove(output); // closeOutput 已关闭文件句柄
         return {false, QStringLiteral("写入 MP4 尾失败：%1")
                            .arg(ffError(ret < 0 ? ret : out.io.error()))};
+    }
 
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[ffmpeg] 合并完成：%1（%2 + %3）")

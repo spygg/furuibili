@@ -2,8 +2,12 @@
 
 #include <QHash>
 #include <QObject>
+#include <QThreadPool>
 #include <QStringList>
 #include <QVector>
+
+#include <atomic>
+#include <memory>
 
 #include "variantlistmodel.h"
 
@@ -126,6 +130,7 @@ private:
         QVector<qint64> segSizes;
         int segIndex = 0;
         bool codeChecked = false;
+        bool merging = false;           // 合并线程正在跑：此时禁止并发续传，输出先落 .merge.tmp
 
         bool dash = false;          // 是否走 DASH 双轨
         QString audioUrl;           // DASH 音频轨直链
@@ -160,7 +165,8 @@ private:
     void save() const;
     void load();
     void applyHeaders(QNetworkRequest &request) const;
-    QString uniqueFilePath(const QString &dir, const QString &base) const;
+    QString uniqueFilePath(const QString &dir, const QString &base,
+                           const QString &excludeId = QString()) const;
     static QString sanitize(const QString &name);
 
     BiliClient *m_client = nullptr;
@@ -172,6 +178,8 @@ private:
     QVector<Task> m_cachedItems; // 已缓存：state == done
     QHash<QString, QNetworkReply *> m_replies;
     QHash<QString, QFile *> m_files;
+    QHash<QString, std::shared_ptr<std::atomic_bool>> m_mergeCancels;
+    QThreadPool m_mergePool;
 
     QString m_saveDir;
     int m_maxConcurrent = 3;

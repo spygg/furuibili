@@ -175,7 +175,11 @@ if(ANDROID)
         list(APPEND BILI_FFMPEG_TARGETS bili_avutil)
         add_library(bili_ffmpeg_sys INTERFACE IMPORTED)
         set_target_properties(bili_ffmpeg_sys PROPERTIES
-            INTERFACE_LINK_LIBRARIES "m;z;${CMAKE_DL_LIBS}")
+            INTERFACE_LINK_LIBRARIES "m;z;${CMAKE_DL_LIBS}"
+            # Qt 播放器自带 FFmpeg 7.x 的 libavformat/libavcodec/libavutil 共享库；
+            # 静态链入 6.1.2 的 .a 时必须把符号封为本 so 内部私有，避免导出后
+            # 参与全局符号抢占导致两套 FFmpeg ABI 混用。
+            INTERFACE_LINK_OPTIONS "LINKER:--exclude-libs,libavformat.a:libavcodec.a:libavutil.a")
         list(APPEND BILI_FFMPEG_TARGETS bili_ffmpeg_sys)
         set(BILI_HAVE_FFMPEG ON)
         set(BILI_FFMPEG_INCLUDE "${_bili_ff_inc}")

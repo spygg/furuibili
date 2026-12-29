@@ -22,6 +22,12 @@ public final class CastHelper {
                                     .getSystemService(Context.WIFI_SERVICE);
             if (wifi == null)
                 return;
+            if (sLock != null) {
+                // 已有实例直接复用，避免覆盖静态引用后旧锁永远无法 release
+                if (!sLock.isHeld())
+                    sLock.acquire();
+                return;
+            }
             sLock = wifi.createMulticastLock("furui-cast");
             sLock.setReferenceCounted(true);
             sLock.acquire();

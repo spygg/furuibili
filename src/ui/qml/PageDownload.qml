@@ -32,7 +32,9 @@ Item {
         return state
     }
 
-    function detailText(state, speed, eta, received, total, error) {
+    function detailText(state, speed, eta, received, total, error, merging) {
+        if (merging)
+            return qsTr("正在合并音视频…")
         if (state === "error")
             return error || qsTr("下载失败")
         if (state === "paused")
@@ -394,7 +396,7 @@ Item {
                 Text {
                     width: parent.width
                     text: page.detailText(card.state, model.speedText, model.etaText,
-                                          model.sizeText, model.totalText, model.error)
+                                          model.sizeText, model.totalText, model.error, model.merging)
                     color: card.state === "error" ? Theme.danger : Theme.sub
                     font.pixelSize: Theme.px(10)
                     elide: Text.ElideRight

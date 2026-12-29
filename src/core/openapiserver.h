@@ -4,10 +4,10 @@
 // 本机 HTTP/JSON 服务，供第三方脚本 / 工具 / 网页读取状态、日志与列表，
 // 也能触发导航（打开视频、切标签、加入下载）。
 //
-// 安全策略（v1.3.14 起简化）：
-//   - 默认监听所有网卡（QHostAddress::Any），局域网设备可直接访问
-//   - 访问令牌可选：设了令牌时非本机来源必须携带，未设则不鉴权（局域网工具场景）
-//   - 控制类端点拒绝跨站 Origin/Referer；CORS 只回显本机来源
+// 安全策略：
+//   - 默认关闭，开启后默认只监听 127.0.0.1；显式开启 apiLanAccess 才监听所有网卡
+//   - 局域网模式下强制非空访问令牌，非回环来源必须携带
+//   - 校验 Host 头防 DNS rebinding；拒绝跨站 Sec-Fetch-Site / 不可信 Origin 请求
 #include <QHash>
 #include <QObject>
 #include <QString>
@@ -77,4 +77,6 @@ private:
     QObject *m_uiRoot = nullptr;
 
     int m_port = 23330;
+    bool m_lanBound = false;
+    bool m_starting = false;
 };

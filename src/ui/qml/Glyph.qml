@@ -32,7 +32,6 @@ Item {
         colorizationColor: glyph.color
         opacity: glyph.opacity
         visible: glyph.source !== ""
-        // 图标内容静态，缓存着色结果，避免每帧重跑着色 shader
-        layer.enabled: true
+        // MultiEffect 自身即着色节点，不再额外 layer.enabled（每图标省一张离屏 FBO）
     }
 }

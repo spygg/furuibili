@@ -13,7 +13,6 @@
 #include <QUuid>
 
 #include <algorithm>
-#include <memory>
 
 // 与取流接口使用同一个 UA，否则 CDN 会返回 403
 static const char *kUA =
@@ -25,6 +24,123 @@ QByteArray MediaProxy::userAgent()
     return QByteArray(kUA);
 }
 
+// 单个播放器 HTTP 连接对应的代理会话状态：
+// 跨多次上游重试累计 totalSent，从而在上游断流时按字节位置无缝续传。
+struct MediaProxySession {
+    QPointer<QTcpSocket> sock;
+    QPointer<MediaProxy> proxy;
+    QStringList candidates;      // [主地址, 备用地址1, ...]，非空
+    int urlCursor = 0;
+    QByteArray method = "GET";
+    QByteArray origRange;
+    bool isHead = false;
+    bool suffixRange = false;    // bytes=-N 后缀范围不做中途偏移续传
+    qint64 startOffset = 0;      // 响应体第 0 字节对应的远端文件偏移
+    qint64 endOffset = -1;       // 客户端 Range 的闭区间终点（-1 表示开放）
+    qint64 totalSent = 0;        // 已写给客户端的响应体字节数（跨所有尝试累计）
+    qint64 lastRetrySent = -1;   // 上一次触发重试时的 totalSent，用于统计「零推进连续失败」
+    qint64 expectedBody = -1;    // 整个响应体预期字节数（首个 2xx 响应的 Content-Length）
+    bool headSent = false;
+    bool done = false;
+    bool paused = false;         // 下游背压暂停读取上游中
+    int attemptNo = 1;           // 代次：作废旧上游 reply 的迟到信号
+    int retryCount = 0;
+    QPointer<QNetworkReply> reply;
+    QTimer *stallTimer = nullptr;
+    QTimer *retryTimer = nullptr;
+    QMetaObject::Connection readyConn;
+    QMetaObject::Connection bytesConn;
+    QByteArray buf = QByteArray(65536, Qt::Uninitialized);
+};
+
+namespace {
+
+struct ParsedRange {
+    qint64 start = 0;
+    qint64 end = -1;
+    bool startValid = false;
+    bool suffix = false;
+};
+
+ParsedRange parseRangeHeader(const QByteArray &range)
+{
+    ParsedRange r;
+    QByteArray v = range.trimmed();
+    if (!v.toLower().startsWith("bytes="))
+        return r;
+    v = v.mid(6).trimmed();
+    if (v.contains(','))
+        return r; // 多段范围不做断点续传对齐
+    const int dash = v.indexOf('-');
+    if (dash < 0)
+        return r;
+    const QByteArray a = v.left(dash).trimmed();
+    const QByteArray b = v.mid(dash + 1).trimmed();
+    if (a.isEmpty()) {
+        r.suffix = !b.isEmpty();
+        return r;
+    }
+    bool ok = false;
+    const qint64 s = a.toLongLong(&ok);
+    if (!ok || s < 0)
+        return r;
+    r.start = s;
+    r.startValid = true;
+    if (!b.isEmpty()) {
+        bool okEnd = false;
+        const qint64 e = b.toLongLong(&okEnd);
+        if (okEnd && e >= s)
+            r.end = e;
+    }
+    return r;
+}
+
+qint64 contentRangeStart(const QByteArray &cr)
+{
+    QByteArray v = cr.trimmed();
+    const int sp = v.indexOf(' ');
+    if (sp >= 0)
+        v = v.mid(sp + 1);
+    const int dash = v.indexOf('-');
+    if (dash <= 0)
+        return -1;
+    bool ok = false;
+    const qint64 s = v.left(dash).toLongLong(&ok);
+    return ok ? s : -1;
+}
+
+// 作废并释放当前 attempt 的上游 reply，同时递增代次使旧信号 handler 立即失效。
+// 注意先断开信号再 abort：abort 可能同步发出 finished，绝不能再触发一次重试。
+void detachAttemptReply(MediaProxy *self, const std::shared_ptr<MediaProxySession> &s)
+{
+    QObject::disconnect(s->readyConn);
+    if (s->stallTimer)
+        s->stallTimer->stop();
+    ++s->attemptNo;
+    s->paused = false;
+    QNetworkReply *old = s->reply;
+    s->reply = nullptr;
+    if (old) {
+        old->disconnect(self);
+        if (old->isRunning())
+            old->abort();
+        old->deleteLater();
+    }
+}
+
+QStringList cleanBackups(const QString &primary, const QStringList &backups)
+{
+    QStringList out;
+    for (const QString &b : backups) {
+        const QString t = b.trimmed();
+        if (!t.isEmpty() && t != primary && !out.contains(t))
+            out.append(t);
+    }
+    return out;
+}
+
+} // namespace
+
 MediaProxy::MediaProxy(QObject *parent)
     : QObject(parent)
 {
@@ -33,11 +149,23 @@ MediaProxy::MediaProxy(QObject *parent)
         m_port = m_server.serverPort();
 
     connect(&m_server, &QTcpServer::newConnection, this, &MediaProxy::onNewConnection);
+    m_lanIdleTimer.setSingleShot(true);
+    m_lanIdleTimer.setInterval(30000);
+    connect(&m_lanIdleTimer, &QTimer::timeout, this, [this] {
+        if (m_lanMode && m_lanClients <= 0)
+            disableLanMode();
+    });
 }
 
 MediaProxy::~MediaProxy()
 {
     m_server.close();
+}
+
+void MediaProxy::setTimeoutsForTest(int headerMs, int stallMs)
+{
+    m_headerTimeoutMs = headerMs;
+    m_stallTimeoutMs = stallMs;
 }
 
 QString MediaProxy::localIpAddress()
@@ -75,8 +203,27 @@ bool MediaProxy::enableLanMode()
     }
     m_port = m_server.serverPort();
     m_lanMode = true;
+    m_lanIdleTimer.stop();
     qInfo("[cast] 媒体代理已开放局域网 %s:%d", qUtf8Printable(localIpAddress()), m_port);
     return true;
+}
+
+void MediaProxy::disableLanMode()
+{
+    m_lanIdleTimer.stop();
+    if (!m_lanMode)
+        return;
+    const int port = m_port;
+    m_server.close();
+    if (!m_server.listen(QHostAddress::LocalHost, port)) {
+        // 退回失败也不能把已有本地播放能力弄丢，恢复 Any 并保留当前状态
+        if (m_server.listen(QHostAddress::AnyIPv4, port))
+            m_port = m_server.serverPort();
+        return;
+    }
+    m_port = m_server.serverPort();
+    m_lanMode = false;
+    qInfo("[proxy] 局域网投屏空闲，媒体代理已收回仅监听本机");
 }
 
 QString MediaProxy::lanAddress() const
@@ -84,7 +231,26 @@ QString MediaProxy::lanAddress() const
     return localIpAddress();
 }
 
-QString MediaProxy::lanUrl(const QString &remoteUrl)
+QString MediaProxy::tokenForUrl(const QString &remoteUrl, const QStringList &backups)
+{
+    auto it = m_reverse.constFind(remoteUrl);
+    if (it != m_reverse.constEnd()) {
+        if (!backups.isEmpty())
+            m_backups.insert(it.value(), cleanBackups(remoteUrl, backups));
+        return it.value();
+    }
+
+    // 投屏与本地共用同一 token 池：用 UUID 防止局域网随便扫到递增 id。
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_urls.insert(token, remoteUrl);
+    m_backups.insert(token, cleanBackups(remoteUrl, backups));
+    m_reverse.insert(remoteUrl, token);
+    m_tokenOrder.append(token);
+    pruneTokens();
+    return token;
+}
+
+QString MediaProxy::lanUrl(const QString &remoteUrl, const QStringList &backups)
 {
     if (remoteUrl.isEmpty() || m_port == 0)
         return remoteUrl;
@@ -94,34 +260,15 @@ QString MediaProxy::lanUrl(const QString &remoteUrl)
     if (!enableLanMode())
         return QString();
 
-    auto it = m_reverse.constFind(remoteUrl);
-    if (it != m_reverse.constEnd())
-        return QStringLiteral("http://%1:%2/m/%3").arg(ip).arg(m_port).arg(it.value());
-
-    // 投屏专用 token 用 UUID：局域网里随便扫端口就能拿到递增数字，
-    // 那样等于把本机的代理开放给了整段 Wi-Fi。
-    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_urls.insert(token, remoteUrl);
-    m_reverse.insert(remoteUrl, token);
-    m_tokenOrder.append(token);
-    pruneTokens();
+    const QString token = tokenForUrl(remoteUrl, backups);
     return QStringLiteral("http://%1:%2/m/%3").arg(ip).arg(m_port).arg(token);
 }
 
-QString MediaProxy::localUrl(const QString &remoteUrl)
+QString MediaProxy::localUrl(const QString &remoteUrl, const QStringList &backups)
 {
     if (remoteUrl.isEmpty() || m_port == 0)
         return remoteUrl;
-
-    auto it = m_reverse.constFind(remoteUrl);
-    if (it != m_reverse.constEnd())
-        return QStringLiteral("http://127.0.0.1:%1/m/%2").arg(m_port).arg(it.value());
-
-    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_urls.insert(token, remoteUrl);
-    m_reverse.insert(remoteUrl, token);
-    m_tokenOrder.append(token);
-    pruneTokens();
+    const QString token = tokenForUrl(remoteUrl, backups);
     return QStringLiteral("http://127.0.0.1:%1/m/%2").arg(m_port).arg(token);
 }
 
@@ -138,6 +285,7 @@ void MediaProxy::pruneTokens()
     for (int i = 0; i < drop; ++i) {
         const QString key = m_tokenOrder.takeFirst();
         const QString url = m_urls.take(key);
+        m_backups.remove(key);
         if (!url.isEmpty())
             m_reverse.remove(url);
     }
@@ -147,10 +295,18 @@ void MediaProxy::onNewConnection()
 {
     while (QTcpSocket *socket = m_server.nextPendingConnection()) {
         socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+        socket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
         // 播放流是连续大块数据，给足发送缓冲，减少小块 write 带来的系统调用次数
         socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 256 * 1024);
         connect(socket, &QTcpSocket::readyRead, this, &MediaProxy::onReadyRead);
         connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        // 未完成 HTTP 请求头的连接 15s 后回收，防慢连接耗尽 fd
+        QTimer::singleShot(15000, socket, [socket] {
+            if (socket->state() == QAbstractSocket::ConnectedState
+                && !socket->property("headDone").toBool()) {
+                socket->abort();
+            }
+        });
     }
 }
 
@@ -160,6 +316,8 @@ void MediaProxy::onReadyRead()
     if (!socket)
         return;
 
+    if (socket->property("headDone").toBool())
+        return;
     QByteArray buffer = socket->property("buffer").toByteArray();
     buffer += socket->readAll();
 
@@ -172,12 +330,29 @@ void MediaProxy::onReadyRead()
         return;
     }
 
+    socket->setProperty("headDone", true);
     socket->setProperty("buffer", QByteArray());
+    disconnect(socket, &QTcpSocket::readyRead, this, &MediaProxy::onReadyRead);
     handleRequest(socket, buffer.left(end));
 }
 
 void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
 {
+    // 统计正在服务的局域网流：最后一路投屏断开 30s 后收回 0.0.0.0 监听
+    if (!socket->peerAddress().isLoopback() && !socket->property("lanCounted").toBool()) {
+        socket->setProperty("lanCounted", true);
+        ++m_lanClients;
+        m_lanIdleTimer.stop();
+        connect(socket, &QTcpSocket::disconnected, this, [this] {
+            --m_lanClients;
+            if (m_lanClients <= 0) {
+                m_lanClients = 0;
+                if (m_lanMode)
+                    m_lanIdleTimer.start();
+            }
+        });
+    }
+
     const QList<QByteArray> lines = head.split('\n');
     if (lines.isEmpty()) {
         socket->abort();
@@ -206,167 +381,366 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         token = token.left(query);
     token = token.mid(token.lastIndexOf('/') + 1);
 
-    const QString remote = m_urls.value(QString::fromLatin1(token));
+    const QString tokenKey = QString::fromLatin1(token);
+    const QString remote = m_urls.value(tokenKey);
     if (remote.isEmpty()) {
         socket->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         socket->disconnectFromHost();
         return;
     }
 
-    QNetworkRequest request{QUrl(remote)};
+    auto s = std::make_shared<MediaProxySession>();
+    s->sock = socket;
+    s->proxy = this;
+    s->method = method;
+    s->isHead = (method == "HEAD");
+    s->origRange = range;
+    const ParsedRange pr = parseRangeHeader(range);
+    s->startOffset = pr.startValid ? pr.start : 0;
+    s->endOffset = pr.end;
+    s->suffixRange = pr.suffix || (!pr.startValid && !range.isEmpty());
+    s->candidates.append(remote);
+    const QStringList extras = m_backups.value(tokenKey);
+    for (const QString &b : extras) {
+        if (b != remote && !s->candidates.contains(b))
+            s->candidates.append(b);
+    }
+
+    s->stallTimer = new QTimer(this);
+    s->stallTimer->setSingleShot(true);
+    connect(s->stallTimer, &QTimer::timeout, this, [this, s] {
+        if (s->done || s->paused)
+            return;
+        onProxyAttemptFailed(s, s->attemptNo,
+                             QStringLiteral("上游静默超时（%1ms 无数据）").arg(m_stallTimeoutMs));
+    });
+
+    s->retryTimer = new QTimer(this);
+    s->retryTimer->setSingleShot(true);
+    connect(s->retryTimer, &QTimer::timeout, this, [this, s] {
+        if (!s->done && s->proxy)
+            s->proxy->startProxyAttempt(s);
+    });
+
+    // 下游主动断开：立即终止会话并释放上游连接与定时器
+    connect(socket, &QTcpSocket::disconnected, this, [this, s] {
+        cleanupProxySession(s, false);
+    });
+
+    s->bytesConn = connect(socket, &QTcpSocket::bytesWritten, this,
+                           [this, s](qint64) {
+        if (s->done || !s->paused || !s->sock || !s->reply)
+            return;
+        if (s->sock->bytesToWrite() < 512 * 1024) {
+            s->paused = false;
+            if (s->stallTimer)
+                s->stallTimer->start(m_stallTimeoutMs);
+            if (s->reply) {
+                s->readyConn = connect(s->reply, &QNetworkReply::readyRead, this,
+                                       [this, s] { pumpProxySession(s, true); });
+            }
+            pumpProxySession(s, true);
+        }
+    });
+
+    startProxyAttempt(s);
+}
+
+void MediaProxy::pumpProxySession(const std::shared_ptr<MediaProxySession> &s,
+                                  bool respectBackpressure)
+{
+    if (s->done || !s->sock || !s->reply)
+        return;
+    while (s->reply && s->reply->bytesAvailable() > 0) {
+        const qint64 n = s->reply->read(s->buf.data(), s->buf.size());
+        if (n <= 0)
+            break;
+
+        // 确保本批读出的 n 个字节全部进入 QTcpSocket 写队列（不能因短写丢字节导致续传错位）
+        qint64 offset = 0;
+        while (offset < n) {
+            const qint64 w = s->sock->write(s->buf.constData() + offset, n - offset);
+            if (w <= 0) {
+                // QTcpSocket::write 失败代表下游连接已坏；直接关闭会话，绝不跳过未写字节继续读
+                if (s->proxy)
+                    s->proxy->cleanupProxySession(s, false);
+                return;
+            }
+            offset += w;
+            s->totalSent += w;
+        }
+        if (s->stallTimer && !s->paused)
+            s->stallTimer->start(m_stallTimeoutMs);
+        if (s->sock->bytesToWrite() > 256 * 1024)
+            s->sock->flush();
+
+        if (respectBackpressure && s->sock->bytesToWrite() > 2 * 1024 * 1024) {
+            s->paused = true;
+            QObject::disconnect(s->readyConn);
+            // 是我们主动限流停读上游，不是 CDN 卡死；暂停期间不计静默超时。
+            if (s->stallTimer)
+                s->stallTimer->stop();
+            break;
+        }
+    }
+}
+
+void MediaProxy::startProxyAttempt(const std::shared_ptr<MediaProxySession> &s)
+{
+    if (s->done || !s->proxy || !s->sock
+            || s->sock->state() != QAbstractSocket::ConnectedState) {
+        cleanupProxySession(s, false);
+        return;
+    }
+
+    if (s->reply)
+        detachAttemptReply(this, s);
+
+    const QString urlStr = s->candidates.at(s->urlCursor % s->candidates.size());
+    QNetworkRequest request{QUrl(urlStr)};
     request.setRawHeader("User-Agent", kUA);
     request.setRawHeader("Referer", "https://www.bilibili.com/");
     request.setRawHeader("Origin", "https://www.bilibili.com");
     request.setRawHeader("Accept", "*/*");
     request.setRawHeader("Accept-Encoding", "identity");
-    if (!range.isEmpty())
-        request.setRawHeader("Range", range);
     // 禁止 QNAM 复用 Keep-Alive 连接：CDN 静默掐断后旧连接可能仍在 QNAM 连接池里，
-    // 重载时复用它会反复拿到坏 socket，表现为「重连了还是卡住」。
+    // 重试时复用它会反复拿到坏 socket，表现为「重连了还是卡住」。
     request.setRawHeader("Connection", "close");
+
+    if (!s->isHead) {
+        if (s->totalSent == 0) {
+            if (!s->origRange.isEmpty())
+                request.setRawHeader("Range", s->origRange);
+        } else if (s->startOffset >= 0 && !s->suffixRange) {
+            const qint64 nextByte = s->startOffset + s->totalSent;
+            QByteArray r = "bytes=" + QByteArray::number(nextByte) + "-";
+            if (s->endOffset >= nextByte)
+                r += QByteArray::number(s->endOffset);
+            request.setRawHeader("Range", r);
+        }
+    }
+
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
                          QNetworkRequest::AlwaysNetwork);
 
-    QNetworkReply *reply = (method == "HEAD") ? m_nam.head(request) : m_nam.get(request);
-    reply->setProperty("socket", QVariant::fromValue<QObject *>(socket));
+    QNetworkReply *reply = s->isHead ? m_nam.head(request) : m_nam.get(request);
+    // 限制 QNAM 内部用户态读缓冲，配合背压防止上游把数据无限堆进内存。
+    reply->setReadBufferSize(2 * 1024 * 1024);
+    s->reply = reply;
 
-    // socket 在断开时会被 deleteLater；reply 的信号以 MediaProxy 为接收者，
-    // socket 销毁后连接仍存在，必须用 QPointer 防止悬空指针写入。
-    QPointer<QTcpSocket> sock = socket;
-    auto headSent = std::make_shared<bool>(false);
+    const int myAttempt = s->attemptNo;
+    if (s->stallTimer)
+        s->stallTimer->start(m_headerTimeoutMs);
 
-    connect(reply, &QNetworkReply::metaDataChanged, this, [reply, sock, headSent] {
-        if (!sock || *headSent)
+    s->readyConn = connect(reply, &QNetworkReply::readyRead, this,
+                           [this, s] { pumpProxySession(s, true); });
+    connect(reply, &QNetworkReply::metaDataChanged, this, [this, s, myAttempt] {
+        if (s->done || myAttempt != s->attemptNo || !s->reply || !s->sock)
             return;
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QNetworkReply *rep = s->reply;
+        const int status = rep->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status >= 300 && status < 400)
-            return; // 重定向中间态
+            return; // QNAM 跟随重定向的中间响应
 
-        QByteArray out;
-        if (status == 0) {
-            out = "HTTP/1.1 200 OK\r\n";
-        } else {
-            out = "HTTP/1.1 " + QByteArray::number(status) + ' '
-                  + reply->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toByteArray()
-                  + "\r\n";
+        if (status < 200 || status >= 300) {
+            // 403（签名过期/节点风控）、416、5xx 等：在尚未发头时直接换线路透明重试，
+            // 客户端播放器完全看不到这次失败。
+            onProxyAttemptFailed(s, myAttempt,
+                                 QStringLiteral("HTTP %1").arg(status));
+            return;
         }
 
-        const auto copy = [&out, reply](const char *name) {
-            const QByteArray value = reply->rawHeader(name);
-            if (!value.isEmpty())
-                out += QByteArray(name) + ": " + value + "\r\n";
-        };
-        copy("Content-Type");
-        copy("Content-Length");
-        copy("Content-Range");
-        copy("Accept-Ranges");
-        copy("Last-Modified");
-        copy("ETag");
-        out += "Access-Control-Allow-Origin: *\r\n";
-        out += "Connection: close\r\n\r\n";
-        sock->write(out);
-        sock->flush();
-        *headSent = true;
-    });
+        const QByteArray clRaw = rep->rawHeader("Content-Length");
+        bool clOk = false;
+        const qint64 cl = clRaw.isEmpty() ? -1 : clRaw.toLongLong(&clOk);
+        const qint64 contentLen = (clOk && cl >= 0) ? cl : -1;
+        const qint64 crStart = contentRangeStart(rep->rawHeader("Content-Range"));
 
-    // 上游 inactivity 超时：CDN 半死连接（既不返回数据也不报错）会让 reply
-    // 永远挂着，下游 socket 跟着一直开着，FFmpeg 阻塞读、画面冻结且不会自愈。
-    // 15 秒没有任何数据就主动 abort，让播放器尽快走连接重建。
-    QPointer<QNetworkReply> qreply = reply;
-    QPointer<QTimer> qstallTimer = new QTimer(this);
-    qstallTimer->setSingleShot(true);
-    qstallTimer->setInterval(15000);
-    connect(qstallTimer, &QTimer::timeout, this, [qreply, sock] {
-        qWarning("[proxy] 上游 15s 无数据，中断连接以便重建 %s",
-                 qreply ? qUtf8Printable(qreply->url().host()) : "");
-        if (qreply && qreply->isRunning())
-            qreply->abort();
-    });
-    auto kickStallTimer = [qstallTimer] {
-        if (qstallTimer)
-            qstallTimer->start();
-    };
-    kickStallTimer();
-
-    // 固定 64KB 缓冲转发：readAll() 每个 readyRead 都会分配一个堆 QByteArray，
-    // 高码率流整场播放会产生数千次小分配；同时及时 flush，避免数据全堆在
-    // QTcpSocket 写缓冲里让内存随播放时长持续上涨。
-    // 背压：下游写缓冲超过 2MB 时暂停读取上游（内核接收窗口反向压住 CDN），
-    // 等 bytesWritten 排空后恢复。绝不 abort() 或关闭下游——RST 会让 FFmpeg
-    // 陷入 -5 I/O error 循环，关下游再重连则形成「刷屏断流 + 卡死」死循环。
-    auto buffer = std::make_shared<QByteArray>(65536, Qt::Uninitialized);
-    auto readyConn = std::make_shared<QMetaObject::Connection>();
-    auto paused = std::make_shared<bool>(false);
-    auto pump = [qreply, sock, buffer, kickStallTimer, readyConn, paused]
-                (bool respectBackpressure = true) {
-        if (!sock || !qreply)
-            return;
-        while (qreply->bytesAvailable() > 0) {
-            const qint64 n = qreply->read(buffer->data(), buffer->size());
-            if (n <= 0)
-                break;
-            kickStallTimer();
-            if (sock->write(buffer->constData(), n) < n
-                || sock->bytesToWrite() > 256 * 1024)
-                sock->flush();
-            if (respectBackpressure && sock->bytesToWrite() > 2 * 1024 * 1024) {
-                *paused = true;
-                QObject::disconnect(*readyConn);
-                break;
+        if (s->headSent) {
+            // 续传请求必须返回 206，且从当前字节位置精确衔接，剩余字节数一致。
+            // 否则若直接写入客户端会造成重复字节或跳字节、编码流损坏。
+            const qint64 nextExpectedByte = s->startOffset + s->totalSent;
+            if (status != 206 || crStart != nextExpectedByte) {
+                onProxyAttemptFailed(s, myAttempt,
+                                     QStringLiteral("续传起点不一致(status=%1, crStart=%2, expect=%3)")
+                                         .arg(status).arg(crStart).arg(nextExpectedByte));
+                return;
             }
-        }
-    };
+            const qint64 expectedRemaining = s->endOffset >= 0
+                ? (s->endOffset + 1 - nextExpectedByte)
+                : (s->expectedBody - s->totalSent);
+            if (contentLen >= 0 && expectedRemaining >= 0 && contentLen != expectedRemaining) {
+                onProxyAttemptFailed(s, myAttempt,
+                                     QStringLiteral("续传剩余长度不一致(%1 != %2)")
+                                         .arg(contentLen).arg(expectedRemaining));
+                return;
+            }
+        } else {
+            // 首次响应：记录真实字节起点与响应体总长度，并一次性下发响应头。
+            s->startOffset = (status == 206 && crStart >= 0) ? crStart : 0;
+            s->expectedBody = s->isHead ? 0 : contentLen;
+            QByteArray out;
+            if (status == 0)
+                out = "HTTP/1.1 200 OK\r\n";
+            else
+                out = "HTTP/1.1 " + QByteArray::number(status) + ' '
+                      + rep->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toByteArray()
+                      + "\r\n";
 
-    *readyConn = connect(reply, &QNetworkReply::readyRead, this, [pump] { pump(); });
-    connect(reply, &QNetworkReply::metaDataChanged, this, kickStallTimer);
-    connect(socket, &QTcpSocket::bytesWritten, this,
-            [this, pump, sock, readyConn, paused, qstallTimer, qreply] {
-        if (!*paused || !sock || !qreply)
-            return;
-        if (sock->bytesToWrite() < 512 * 1024) {
-            *paused = false;
-            *readyConn = connect(qreply, &QNetworkReply::readyRead, this, [pump] { pump(); });
-            if (qstallTimer)
-                qstallTimer->start();
-            pump();
+            const auto copy = [&out, rep](const char *name) {
+                const QByteArray value = rep->rawHeader(name);
+                if (!value.isEmpty())
+                    out += QByteArray(name) + ": " + value + "\r\n";
+            };
+            copy("Content-Type");
+            copy("Content-Length");
+            copy("Content-Range");
+            copy("Accept-Ranges");
+            copy("Last-Modified");
+            copy("ETag");
+            out += "Access-Control-Allow-Origin: *\r\n";
+            out += "Connection: close\r\n\r\n";
+            s->sock->write(out);
+            s->sock->flush();
+            s->headSent = true;
         }
+
+        if (s->stallTimer && !s->paused)
+            s->stallTimer->start(m_stallTimeoutMs);
     });
 
-    connect(reply, &QNetworkReply::finished, this,
-            [reply, sock, headSent, pump, readyConn, paused, qstallTimer] {
-        if (!sock)
+    connect(reply, &QNetworkReply::finished, this, [this, s, myAttempt] {
+        if (s->done || myAttempt != s->attemptNo)
             return;
-        *paused = false;
-        QObject::disconnect(*readyConn);
-        if (qstallTimer)
-            qstallTimer->stop();
-        if (reply->error() != QNetworkReply::NoError)
-            qWarning("[proxy] 上游中断 error=%d %s", int(reply->error()),
-                     qUtf8Printable(reply->errorString()));
-        // 上游已结束：把剩余缓冲全部排给下游，不再受背压阈值限制
-        pump(false);
+        QObject::disconnect(s->readyConn);
+        if (s->stallTimer)
+            s->stallTimer->stop();
 
-        if (!*headSent) {
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const QString reason = reply->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
-            const QByteArray body = "proxy error";
-            QByteArray out = "HTTP/1.1 " + QByteArray::number(status > 0 ? status : 502) + ' '
-                             + (reason.isEmpty() ? QByteArray("Bad Gateway") : reason.toUtf8())
+        const QNetworkReply::NetworkError err = s->reply ? s->reply->error()
+                                                        : QNetworkReply::UnknownNetworkError;
+        // 把本次上游剩余缓冲全部排给下游（这里不再因背压中断收尾读取）
+        pumpProxySession(s, false);
+
+        if (s->done)
+            return;
+
+        // 成功完结判定：无网络错误，且已写出的响应体字节数与 Content-Length 完全一致
+        // （Content-Length 未知/chunked 时以 NoError 为准；HEAD 无响应体）。
+        const bool bodyComplete = s->isHead || s->expectedBody < 0
+                                  || s->totalSent == s->expectedBody;
+        const int status = s->reply
+            ? s->reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
+        const bool statusOk = (status >= 200 && status < 300) || status == 0;
+
+        if (err == QNetworkReply::NoError && bodyComplete && statusOk) {
+            if (!s->headSent && s->sock) {
+                // 理论少见：metaDataChanged 未触发但正常结束（如极短缓存响应）
+                QByteArray out = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: "
+                                 + QByteArray::number(s->totalSent)
+                                 + "\r\nConnection: close\r\n\r\n";
+                s->sock->write(out);
+                s->headSent = true;
+            }
+            cleanupProxySession(s, true);
+            return;
+        }
+
+        onProxyAttemptFailed(s, myAttempt,
+                             err != QNetworkReply::NoError
+                                 ? QStringLiteral("上游网络错误 %1：%2").arg(int(err)).arg(s->reply->errorString())
+                                 : QStringLiteral("上游提前 EOF（已收 %1 / 预期 %2）")
+                                       .arg(s->totalSent).arg(s->expectedBody));
+    });
+}
+
+void MediaProxy::onProxyAttemptFailed(const std::shared_ptr<MediaProxySession> &s,
+                                      int myAttempt, const QString &reason)
+{
+    if (s->done || myAttempt != s->attemptNo)
+        return;
+
+    int lastHttpStatus = 0;
+    QString lastHttpReason;
+    if (s->reply) {
+        lastHttpStatus = s->reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        lastHttpReason = s->reply->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
+    }
+
+    // 检查客户端是否还连着
+    if (!s->sock || s->sock->state() != QAbstractSocket::ConnectedState) {
+        cleanupProxySession(s, false);
+        return;
+    }
+
+    // 连续零推进失败计数：如果上次失败后实际又发出了新字节，说明链路在恢复推进，重置预算。
+    // 只有「连续毫无推进」失败达到 8 次才放弃，防止单 token 无限死循环；
+    // 但长视频播放几小时中偶发的断流（每次都有数据推进）可以无限自动恢复。
+    if (s->totalSent > s->lastRetrySent) {
+        s->retryCount = 0;
+        s->lastRetrySent = s->totalSent;
+    }
+
+    const bool canResume = !s->headSent
+        || (!s->suffixRange && s->startOffset >= 0 && s->expectedBody >= 0);
+    constexpr int kMaxConsecutiveZeroProgressFails = 8;
+
+    if (!canResume || s->retryCount >= kMaxConsecutiveZeroProgressFails) {
+        qWarning("[proxy] 放弃恢复（%s，已发 %lld 字节，连续重试 %d 次）",
+                 qUtf8Printable(reason), static_cast<long long>(s->totalSent), s->retryCount);
+        if (!s->headSent && s->sock) {
+            const int code = lastHttpStatus > 0 ? lastHttpStatus : 502;
+            QByteArray reasonBytes = lastHttpReason.isEmpty() ? QByteArray("Bad Gateway")
+                                                             : lastHttpReason.toUtf8();
+            const QByteArray body = "proxy upstream failed";
+            QByteArray out = "HTTP/1.1 " + QByteArray::number(code) + ' ' + reasonBytes
                              + "\r\nContent-Type: text/plain\r\nContent-Length: "
                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            sock->write(out);
+            s->sock->write(out);
         }
-        sock->flush();
-        sock->disconnectFromHost();
-        if (qstallTimer)
-            qstallTimer->deleteLater();
-        reply->deleteLater();
-    });
+        cleanupProxySession(s, true);
+        return;
+    }
 
-    connect(socket, &QTcpSocket::disconnected, reply, [reply] {
-        if (reply->isRunning())
-            reply->abort();
-    });
+    const int backoffMs = (s->retryCount == 0) ? 0 : qMin(2000, 250 * s->retryCount);
+    const int thisRetryNo = ++s->retryCount;
+    s->urlCursor = (s->urlCursor + 1) % s->candidates.size();
+    qInfo("[proxy] 上游中断（%s），第 %d 次无缝恢复，已发 %lld 字节，切换候选 #%d",
+          qUtf8Printable(reason), thisRetryNo, static_cast<long long>(s->totalSent),
+          s->urlCursor);
+
+    detachAttemptReply(this, s); // 递增 attemptNo、停 stall 定时器、释放旧 reply
+    if (s->retryTimer)
+        s->retryTimer->start(backoffMs);
+}
+
+void MediaProxy::cleanupProxySession(const std::shared_ptr<MediaProxySession> &s, bool gracefulClose)
+{
+    if (s->done)
+        return;
+    s->done = true;
+    if (s->stallTimer)
+        s->stallTimer->stop();
+    if (s->retryTimer)
+        s->retryTimer->stop();
+    QObject::disconnect(s->bytesConn);
+
+    detachAttemptReply(this, s);
+
+    if (s->stallTimer) {
+        s->stallTimer->deleteLater();
+        s->stallTimer = nullptr;
+    }
+    if (s->retryTimer) {
+        s->retryTimer->deleteLater();
+        s->retryTimer = nullptr;
+    }
+
+    if (s->sock && gracefulClose) {
+        s->sock->flush();
+        // disconnectFromHost 会等 QTcpSocket 写队列排空后再优雅 FIN，
+        // 不会发 RST，客户端收到的字节流是完整连续的。
+        s->sock->disconnectFromHost();
+    }
 }

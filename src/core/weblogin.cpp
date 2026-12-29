@@ -51,6 +51,18 @@ QString androidCookies(const QString &url)
             jUrl.object<jstring>());
     return cookies.isValid() ? cookies.toString() : QString();
 }
+
+void clearAndroidCookies()
+{
+    const QJniObject manager = QJniObject::callStaticObjectMethod(
+            "android/webkit/CookieManager", "getInstance",
+            "()Landroid/webkit/CookieManager;");
+    if (!manager.isValid())
+        return;
+    manager.callMethod<void>("removeAllCookies", "(Landroid/webkit/ValueCallback;)V",
+                             static_cast<jobject>(nullptr));
+    manager.callMethod<void>("flush", "()V");
+}
 #endif
 
 #if defined(Q_OS_WIN)
@@ -62,30 +74,51 @@ QString pluginPath()
 
 // 自编译后端与 Qt 自带的同名插件二选一；Qt 加载插件时该 DLL 已在进程内，
 // QLibrary::resolve 拿到的是同一个 HMODULE，不会重复加载。
+// QLibrary 与解析出的导出地址缓存一次即可；原实现每秒 load/resolve/unload，
+// 反复增删 DLL 引用计数并分配临时缓冲。PreventUnloadPolicy 保证退出前不卸载插件 DLL。
+struct WinCookieApi {
+    QLibrary lib;
+    int (*cookies)(const wchar_t *, wchar_t *, int) = nullptr;
+    int (*clearAll)() = nullptr;
+
+    WinCookieApi() : lib(pluginPath())
+    {
+        lib.setLoadHints(QLibrary::PreventUnloadHint);
+        if (QFileInfo::exists(lib.fileName()) && lib.load()) {
+            cookies = reinterpret_cast<int (*)(const wchar_t *, wchar_t *, int)>(
+                lib.resolve("furui_webview2_cookies"));
+            clearAll = reinterpret_cast<int (*)()>(
+                lib.resolve("furui_webview2_clear_cookies"));
+        }
+    }
+};
+
 QString windowsCookies(const QString &url)
 {
-    const QString plugin = pluginPath();
-    if (!QFileInfo::exists(plugin))
+    static WinCookieApi api;
+    if (!api.cookies)
         return QString();
 
-    QLibrary lib(plugin);
-    if (!lib.load())
-        return QString();
-
-    using CookieFn = int (*)(const wchar_t *, wchar_t *, int);
-    auto fn = reinterpret_cast<CookieFn>(lib.resolve("furui_webview2_cookies"));
-    if (!fn)
-        return QString();
-
-    QVector<wchar_t> buffer(32768);
+    wchar_t buffer[65536] = {};
     const QString target = normalizeUrl(url);
-    const int written = fn(reinterpret_cast<const wchar_t *>(target.utf16()),
-                           buffer.data(), buffer.size());
-    // 插件若返回超出缓冲区的长度，必须拒绝，避免越界读
-    if (written <= 0 || written > buffer.size())
+    const int written = api.cookies(reinterpret_cast<const wchar_t *>(target.utf16()),
+                                    buffer, 65536);
+    // 插件返回负数（含缓冲不足拒绝截断）或超界都视为失败
+    if (written <= 0 || written >= 65536)
         return QString();
-    return QString::fromWCharArray(buffer.constData(), written);
+    return QString::fromWCharArray(buffer, written);
 }
+
+void clearWindowsCookies()
+{
+    static WinCookieApi api;
+    if (api.clearAll)
+        api.clearAll();
+}
+#endif
+
+#if !defined(Q_OS_WIN)
+void clearWindowsCookies() {}
 #endif
 
 } // namespace
@@ -132,5 +165,14 @@ QString WebLoginBridge::cookiesForUrl(const QString &url)
 #else
     Q_UNUSED(url)
     return QString();
+#endif
+}
+
+void WebLoginBridge::clearWebCookies()
+{
+#if defined(Q_OS_ANDROID)
+    clearAndroidCookies();
+#elif defined(Q_OS_WIN)
+    clearWindowsCookies();
 #endif
 }

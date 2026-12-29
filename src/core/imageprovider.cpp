@@ -94,12 +94,13 @@ class ThumbResponse : public QQuickImageResponse
     Q_OBJECT
 
 public:
-    explicit ThumbResponse(const QString &url)
+    explicit ThumbResponse(const QString &url, const QSize &requestedSize)
         : QQuickImageResponse()
         , m_url(url)
+        , m_requestedSize(requestedSize)
     {
         QMutexLocker locker(&g_memoryMutex);
-        if (QImage *cached = g_memory.object(m_url)) {
+        if (QImage *cached = g_memory.object(memKey())) {
             m_image = *cached;
             if (!m_image.isNull()) {
                 QTimer::singleShot(0, this, [this] { emit finished(); });
@@ -143,6 +144,35 @@ public:
     }
 
 private:
+    // 目标解码尺寸：用请求方尺寸把超大原图缩到纹理所需的量级，缓存 key 带上尺寸，
+    // 避免「小尺寸请求污染大尺寸缓存」或「全尺寸纹理每卡占几 MB 显存」。
+    QSize targetSize() const
+    {
+        if (m_requestedSize.width() <= 0 || m_requestedSize.height() <= 0)
+            return QSize();
+        QSize t = m_requestedSize;
+        t.scale(1280, 1280, Qt::KeepAspectRatio);
+        return t;
+    }
+
+    QString memKey() const
+    {
+        const QSize t = targetSize();
+        if (t.isEmpty())
+            return m_url;
+        return m_url + QLatin1Char('@') + QString::number(t.width())
+                + QLatin1Char('x') + QString::number(t.height());
+    }
+
+    QImage scaledForDisplay(const QImage &src) const
+    {
+        const QSize t = targetSize();
+        if (src.isNull() || t.isEmpty()
+                || (src.width() <= t.width() && src.height() <= t.height()))
+            return src;
+        return src.scaled(t, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+
     QString cacheFile() const
     {
         const QString key = QString::fromLatin1(
@@ -152,10 +182,10 @@ private:
 
     void finishWith(const QImage &image)
     {
-        m_image = image;
+        m_image = scaledForDisplay(image);
         if (!m_image.isNull()) {
             QMutexLocker locker(&g_memoryMutex);
-            g_memory.insert(m_url, new QImage(m_image), int(m_image.sizeInBytes()));
+            g_memory.insert(memKey(), new QImage(m_image), int(m_image.sizeInBytes()));
         }
         emit finished();
     }
@@ -166,6 +196,15 @@ private:
         if (QFile::exists(file)) {
             QImage image;
             if (image.load(file)) {
+                // 磁盘缓存命中也更新最近使用时间（节流 24h 一次，避免每次滚动刷 IO），
+                // 否则 pruneDiskCache 按 lastModified 淘汰时会把热门封面当旧文件删掉。
+                const QFileInfo fi(file);
+                if (fi.lastModified() < QDateTime::currentDateTime().addDays(-1)) {
+                    QFile touch(file);
+                    if (touch.open(QIODevice::ReadWrite))
+                        touch.setFileTime(QDateTime::currentDateTime(), QFileDevice::FileModificationTime);
+                }
+                pruneDiskCache();
                 QTimer::singleShot(0, this, [this, image] { finishWith(image); });
                 return;
             }
@@ -235,6 +274,7 @@ private:
     }
 
     QString m_url;
+    QSize m_requestedSize;
     QNetworkReply *m_reply = nullptr;
     QImage m_image;
     bool m_cancelled = false;
@@ -242,7 +282,7 @@ private:
 
 ThumbProvider::ThumbProvider() = default;
 
-QQuickImageResponse *ThumbProvider::requestImageResponse(const QString &id, const QSize &)
+QQuickImageResponse *ThumbProvider::requestImageResponse(const QString &id, const QSize &requestedSize)
 {
     QByteArray raw = id.toLatin1();
     raw.replace('-', '+').replace('_', '/');
@@ -251,7 +291,7 @@ QQuickImageResponse *ThumbProvider::requestImageResponse(const QString &id, cons
     if (url.isEmpty())
         qWarning("[img] provider 收到无法解码的 id：%s", qUtf8Printable(id.left(80)));
     // 封面请求量很大，成功路径不再逐张打日志，避免滚动列表时刷屏、拖慢主线程
-    return new ThumbResponse(url);
+    return new ThumbResponse(url, requestedSize);
 }
 
 // ---------------------------------------------------------------- QR code ----

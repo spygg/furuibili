@@ -314,6 +314,11 @@ void MediaSession::onCoverFinished(QNetworkReply *reply)
         f.write(data);
         f.close();
         m_coverLocal = local;
+        // 封面缓存目录封顶 40 张（按修改时间保留最新），避免长期刷视频无限占盘
+        const QFileInfoList covers = QDir(dir).entryInfoList(
+            QStringList{QStringLiteral("cover_*.img")}, QDir::Files, QDir::Time);
+        for (int i = 40; i < covers.size(); ++i)
+            QFile::remove(covers.at(i).absoluteFilePath());
         pushMetadata();
     }
 #else

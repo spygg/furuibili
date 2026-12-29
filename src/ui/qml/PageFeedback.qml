@@ -206,6 +206,7 @@ Item {
                                     anchors.fill: parent
                                     anchors.margins: Theme.px(2)
                                     source: page.photoUrl(modelData)
+                                    sourceSize: Qt.size(Theme.px(160), Theme.px(160))
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     smooth: true

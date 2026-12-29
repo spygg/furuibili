@@ -48,6 +48,7 @@ public class SystemUi {
     private static WeakReference<Activity> sBarsActivity = new WeakReference<>(null);
     private static boolean sHasBarsState = false;
     private static boolean sLastLight = true;
+    private static volatile int sOrientationSeq = 0;
     private static int sBarsBg = 0;
     private static WeakReference<Activity> sKeepActivity = new WeakReference<>(null);
     private static volatile int sKeepState = -1;
@@ -380,6 +381,7 @@ public class SystemUi {
                         ? sensorLandscape
                         : (portraitOnExit ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                                           : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                final int seq = ++sOrientationSeq;
                 applyOrientation(activity, want);
                 Log.i(TAG, "setOrientation landscape=" + landscape
                         + " portraitOnExit=" + portraitOnExit + " want=" + want);
@@ -388,6 +390,7 @@ public class SystemUi {
                 activity.getWindow().getDecorView().postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        if (seq != sOrientationSeq) return;
                         final View decor = activity.getWindow().getDecorView();
                         final boolean isLandscape = decor.getWidth() > decor.getHeight();
                         if (landscape) {
@@ -408,6 +411,7 @@ public class SystemUi {
                 activity.getWindow().getDecorView().postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        if (seq != sOrientationSeq) return;
                         applyEdgeToEdge(activity);
                         applySystemBars(activity, sLastLight);
                     }
@@ -415,6 +419,7 @@ public class SystemUi {
                 activity.getWindow().getDecorView().postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        if (seq != sOrientationSeq) return;
                         applyEdgeToEdge(activity);
                         applySystemBars(activity, sLastLight);
                     }

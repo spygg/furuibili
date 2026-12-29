@@ -56,5 +56,5 @@ private:
     QString envBlock() const;
 
     QStringList m_photos;
-    QString m_logFile;
+    mutable QString m_logFile;
 };

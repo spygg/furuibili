@@ -24,8 +24,11 @@ public class MediaButtonReceiver extends BroadcastReceiver {
                 || (key.getAction() != KeyEvent.ACTION_DOWN
                     && key.getAction() != KeyEvent.ACTION_UP))
             return;
-        // 全系统广播：别的 App 正在放歌时不要跟着切
-        if (!MediaSessionService.hasAudioFocus())
+        // 全系统广播：别的 App 正在放歌时不要跟着切。
+        // 本应用的焦点实际由 AudioFocusHelper（AudioGate）持有，C++ 侧不调
+        // MediaSessionService.acquireFocus —— 只查后者 sFocused 会恒为 false，
+        // 车机/蓝牙耳机按键永远失效。两处持有任一焦点都接受本应用的按键。
+        if (!MediaSessionService.hasAudioFocus() && !AudioFocusHelper.hasAudioFocus())
             return;
         MediaSessionService.handleMediaKey(key.getKeyCode());
     }

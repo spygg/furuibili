@@ -33,21 +33,24 @@ Rectangle {
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton
         property bool manualMove: false
-        property point pressPos
+        property point pressGlobal
         property point windowPos
 
         onPressed: function (mouse) {
             if (!root.win)
                 return
             manualMove = !Platform.startSystemMove(root.win)
-            pressPos = Qt.point(mouse.x, mouse.y)
+            // 用屏幕全局坐标：mouse.x 是相对窗口内的局部坐标，窗口移动后局部坐标
+            // 同步减小，用 windowPos + (mouse.x - pressPos) 会让窗口原地打转/回弹。
+            pressGlobal = dragArea.mapToGlobal(Qt.point(mouse.x, mouse.y))
             windowPos = Qt.point(root.win.x, root.win.y)
         }
         onPositionChanged: function (mouse) {
             if (!pressed || !manualMove || !root.win)
                 return
-            root.win.x = windowPos.x + (mouse.x - pressPos.x)
-            root.win.y = windowPos.y + (mouse.y - pressPos.y)
+            const g = dragArea.mapToGlobal(Qt.point(mouse.x, mouse.y))
+            root.win.x = windowPos.x + (g.x - pressGlobal.x)
+            root.win.y = windowPos.y + (g.y - pressGlobal.y)
         }
         onDoubleClicked: {
             if (root.win)

@@ -1,4 +1,6 @@
 #include "biliclient.h"
+#include <QPointer>
+#include <QThreadPool>
 
 #include "danmaku.h"
 #include "logger.h"
@@ -88,6 +90,28 @@ QString dashStreamUrl(const QJsonObject &stream)
         }
     }
     return {};
+}
+
+// 备用 CDN 节点列表：baseUrl 节点拥塞/断流/403 时代理自动切换它们无缝续传
+QStringList dashBackupUrls(const QJsonObject &stream)
+{
+    QStringList out;
+    for (const auto &key : { QStringLiteral("backupUrl"), QStringLiteral("backup_url") }) {
+        const QJsonValue v = stream.value(key);
+        if (v.isArray()) {
+            const QJsonArray arr = v.toArray();
+            for (const QJsonValue &item : arr) {
+                const QString u = item.toString();
+                if (!u.isEmpty() && !out.contains(u))
+                    out.append(u);
+            }
+        } else if (v.isString() && !v.toString().isEmpty()) {
+            const QString u = v.toString();
+            if (!out.contains(u))
+                out.append(u);
+        }
+    }
+    return out;
 }
 
 // qn -> 显示名。纯分辨率标签（不带「高清 / 超清」这类修饰词），API 的
@@ -325,6 +349,7 @@ BiliClient::BiliClient(MediaProxy *proxy, QObject *parent)
     m_userVideos.setMaxItems(300);
     m_messages.setMaxItems(300);
     m_comments.setMaxItems(300);
+    m_allFavorites.setMaxItems(2000);
 
     qInfo("[net] User-Agent: %s", qUtf8Printable(MediaProxy::userAgent()));
     qInfo("[net] 已加载 %d 条 Cookie，buvid3=%s", jar->count(),
@@ -648,20 +673,27 @@ void BiliClient::toggleVideoLike(const QString &bvid)
 
     setInteractionBusy(true);
     ensureBuvid([this, bvid] {
+        if (bvid != m_interactionBvid) {
+            setInteractionBusy(false);
+            return;
+        }
         QUrlQuery body;
         body.addQueryItem(QStringLiteral("bvid"), bvid);
         body.addQueryItem(QStringLiteral("like"), QStringLiteral("1"));
         const QString referer = QStringLiteral("https://www.bilibili.com/video/%1").arg(bvid);
         postForm(QStringLiteral("%1%2").arg(kApiHome, kLikeActionPath), body,
-                 [this](const QJsonObject &) {
-                     m_videoLiked = true;
+                 [this, bvid](const QJsonObject &) {
                      setInteractionBusy(false);
+                     if (bvid != m_interactionBvid)
+                         return; // 期间已切到别的视频
+                     m_videoLiked = true;
                      emit interactionChanged();
                      qInfo("[like] 已点赞");
                  },
-                 [this](const QString &message) {
+                 [this, bvid](const QString &message) {
                      setInteractionBusy(false);
-                     setError(QStringLiteral("点赞失败：%1").arg(message));
+                     if (bvid == m_interactionBvid)
+                         setError(QStringLiteral("点赞失败：%1").arg(message));
                  },
                  referer);
     });
@@ -735,6 +767,10 @@ void BiliClient::toggleUpFollow(qint64 upMid)
 
     setInteractionBusy(true);
     ensureBuvid([this, upMid, target] {
+        if (upMid != m_interactionUpMid) {
+            setInteractionBusy(false);
+            return;
+        }
         QUrlQuery body;
         body.addQueryItem(QStringLiteral("fid"), QString::number(upMid));
         body.addQueryItem(QStringLiteral("act"), target ? QStringLiteral("1")
@@ -743,15 +779,18 @@ void BiliClient::toggleUpFollow(qint64 upMid)
         const QString referer =
             QStringLiteral("https://space.bilibili.com/%1").arg(QString::number(upMid));
         postForm(QStringLiteral("%1%2").arg(kApiHome, kRelationModifyPath), body,
-                 [this, target](const QJsonObject &) {
-                     m_upFollowed = target;
+                 [this, upMid, target](const QJsonObject &) {
                      setInteractionBusy(false);
+                     if (upMid != m_interactionUpMid)
+                         return; // 期间已切到别的视频/UP
+                     m_upFollowed = target;
                      emit interactionChanged();
                      qInfo("[follow] %s", target ? "已关注" : "已取消关注");
                  },
-                 [this](const QString &message) {
+                 [this, upMid](const QString &message) {
                      setInteractionBusy(false);
-                     setError(QStringLiteral("关注失败：%1").arg(message));
+                     if (upMid == m_interactionUpMid)
+                         setError(QStringLiteral("关注失败：%1").arg(message));
                  },
                  referer);
     });
@@ -896,6 +935,14 @@ QVariantMap BiliClient::videoCardFromFavorite(const QJsonObject &obj) const
     return card;
 }
 
+void BiliClient::setRankingLoading(bool on)
+{
+    if (m_rankingLoading == on)
+        return;
+    m_rankingLoading = on;
+    emit rankingLoadingChanged();
+}
+
 void BiliClient::setFavoriteLoading(bool on)
 {
     if (m_favoriteLoading == on)
@@ -930,14 +977,23 @@ void BiliClient::setAllFavoritesError(const QString &message)
 
 void BiliClient::clearFavorites()
 {
+    ++m_favSeq;
+    ++m_allFavSeq;
+    m_allFavMediaId = 0;
+    setFavoriteLoading(false);
+    setAllFavoritesLoading(false);
     m_favoriteFolders.clear();
     m_favoriteVideos.clear();
+    m_allFavorites.clear();
     m_currentFavoriteId = 0;
     m_favoritePage = 0;
+    m_allFavPage = 0;
     m_favoriteHasMore = false;
+    m_allFavoritesHasMore = false;
     setFavoriteError(QString());
     emit currentFavoriteIdChanged();
     emit favoriteHasMoreChanged();
+    emit allFavoritesHasMoreChanged();
 }
 
 bool BiliClient::isFavoriteVideo(const QString &bvid) const
@@ -1081,12 +1137,17 @@ void BiliClient::requestFavoriteFolders()
     });
 }
 
+
 void BiliClient::requestFavoriteVideos(qint64 fid, int page)
 {
     if (fid <= 0)
         return;
 
-    ensureWbi([this, fid, page] {
+    // 第 1 页开启新的浏览代次，使旧收藏夹/旧强刷的在途回调失效；翻页沿用当前代次
+    const int seq = page <= 1 ? ++m_favSeq : m_favSeq;
+    ensureWbi([this, fid, page, seq] {
+        if (seq != m_favSeq)
+            return;
         QUrlQuery params;
         params.addQueryItem(QStringLiteral("media_id"), QString::number(fid));
         params.addQueryItem(QStringLiteral("pn"), QString::number(page));
@@ -1100,7 +1161,9 @@ void BiliClient::requestFavoriteVideos(qint64 fid, int page)
         setFavoriteLoading(true);
         getJson(
             url,
-            [this, fid, page](const QJsonObject &doc) {
+            [this, fid, page, seq](const QJsonObject &doc) {
+                if (seq != m_favSeq)
+                    return; // 迟到回包不能改写当前打开的收藏夹
                 const int code = doc.value(QStringLiteral("code")).toInt(-1);
                 if (code == -101) {
                     setFavoriteLoading(false);
@@ -1129,16 +1192,19 @@ void BiliClient::requestFavoriteVideos(qint64 fid, int page)
                 qInfo("[fav] 收藏夹 %lld 第 %d 页就绪：%d 条",
                       static_cast<long long>(fid), page, int(videos.size()));
             },
-            [this](const QString &message) {
+            [this, seq](const QString &message) {
+                if (seq != m_favSeq)
+                    return;
                 setFavoriteLoading(false);
                 setFavoriteError(QStringLiteral("收藏夹视频加载失败：%1").arg(message));
             });
     });
 }
 
-void BiliClient::loadFavoriteFolder(qint64 fid, int page)
+void BiliClient::loadFavoriteFolder(qint64 fid, int page, bool force)
 {
-    if (fid <= 0 || (fid == m_currentFavoriteId && page == 1 && m_favoriteVideos.count() > 0))
+    if (fid <= 0 || (!force && fid == m_currentFavoriteId && page <= 1
+                     && m_favoriteVideos.count() > 0))
         return;
     requestFavoriteVideos(fid, page > 0 ? page : 1);
 }
@@ -1175,24 +1241,32 @@ void BiliClient::loadMoreAllFavorites()
     requestAllFavoriteVideos(m_allFavPage + 1);
 }
 
+
 void BiliClient::requestAllFavoriteVideos(int page)
 {
-    // type=1 时 media_id 只用来定位「谁的收藏」，传当前夹或第一个夹即可
-    qint64 mediaId = m_currentFavoriteId;
-    if (mediaId <= 0 && m_favoriteFolders.count() > 0)
-        mediaId = m_favoriteFolders.get(0).value(QStringLiteral("fid")).toLongLong();
+    // type=1 时 media_id 只用来定位「谁的收藏」，优先用自己收藏夹列表里的第一个夹，
+    // 避免 m_currentFavoriteId 恰好是别人主页打开的收藏夹时传错 media_id。
+    const bool first = page <= 1;
+    qint64 mediaId = m_allFavMediaId;
+    if (first || mediaId <= 0) {
+        mediaId = 0;
+        if (m_favoriteFolders.count() > 0)
+            mediaId = m_favoriteFolders.get(0).value(QStringLiteral("fid")).toLongLong();
+        if (mediaId <= 0)
+            mediaId = m_currentFavoriteId;
+    }
     if (mediaId <= 0) {
         setAllFavoritesError(QStringLiteral("还没读到收藏夹列表，请先刷新收藏夹"));
         return;
     }
 
-    const bool first = page <= 1;
-    if (first) {
-        m_allFavorites.clear();
-        m_allFavPage = 0;
-    }
+    const int seq = first ? ++m_allFavSeq : m_allFavSeq;
+    if (first)
+        m_allFavMediaId = mediaId;
 
-    ensureWbi([this, mediaId, page, first] {
+    ensureWbi([this, mediaId, page, first, seq] {
+        if (seq != m_allFavSeq)
+            return;
         QUrlQuery params;
         params.addQueryItem(QStringLiteral("media_id"), QString::number(mediaId));
         params.addQueryItem(QStringLiteral("pn"), QString::number(page));
@@ -1209,7 +1283,9 @@ void BiliClient::requestAllFavoriteVideos(int page)
         setAllFavoritesLoading(true);
         getJson(
             url,
-            [this, page, first](const QJsonObject &doc) {
+            [this, mediaId, page, first, seq](const QJsonObject &doc) {
+                if (seq != m_allFavSeq || mediaId != m_allFavMediaId)
+                    return;
                 if (doc.value(QStringLiteral("code")).toInt(-1) == -101) {
                     setAllFavoritesLoading(false);
                     setAllFavoritesError(QStringLiteral("登录已失效，请重新登录"));
@@ -1235,7 +1311,9 @@ void BiliClient::requestAllFavoriteVideos(int page)
                 setAllFavoritesError(QString());
                 qInfo("[fav] 全部收藏第 %d 页就绪：%d 条", page, int(videos.size()));
             },
-            [this](const QString &message) {
+            [this, seq](const QString &message) {
+                if (seq != m_allFavSeq)
+                    return;
                 setAllFavoritesLoading(false);
                 setAllFavoritesError(QStringLiteral("全部收藏加载失败：%1").arg(message));
             });
@@ -2231,12 +2309,18 @@ void BiliClient::finishHome()
     emit homeLoadingChanged();
 }
 
+
 void BiliClient::loadRanking(const QString &rid)
 {
+    const int seq = ++m_rankSeq;
+    setRankingLoading(true);
+
     if (rid.isEmpty() || rid == QLatin1String("0")) {
         // 全站：热门列表（游客可用，可分页）
         const QString url = QStringLiteral("%1%2?ps=20&pn=1").arg(kApiHome, kPopularPath);
-        getJson(url, [this](const QJsonObject &doc) {
+        getJson(url, [this, seq](const QJsonObject &doc) {
+            if (seq != m_rankSeq)
+                return;
             const QJsonArray list = doc.value(QStringLiteral("data"))
                                         .toObject()
                                         .value(QStringLiteral("list"))
@@ -2246,6 +2330,12 @@ void BiliClient::loadRanking(const QString &rid)
             for (const QJsonValue &value : list)
                 videos.append(videoCardFromArchive(value.toObject()));
             m_ranking.setItems(videos);
+            setRankingLoading(false);
+        }, [this, seq](const QString &message) {
+            if (seq != m_rankSeq)
+                return;
+            setRankingLoading(false);
+            setError(message);
         });
         return;
     }
@@ -2253,7 +2343,9 @@ void BiliClient::loadRanking(const QString &rid)
     // 分区：分区排行榜（TOP10）
     const QString url = QStringLiteral("%1/x/web-interface/ranking/region?rid=%2&day=3")
                             .arg(kApiHome, rid);
-    getJson(url, [this](const QJsonObject &doc) {
+    getJson(url, [this, seq](const QJsonObject &doc) {
+        if (seq != m_rankSeq)
+            return;
         const QJsonArray list = doc.value(QStringLiteral("data")).toArray();
         QVariantList videos;
         videos.reserve(list.size());
@@ -2275,6 +2367,12 @@ void BiliClient::loadRanking(const QString &rid)
             videos.append(card);
         }
         m_ranking.setItems(videos);
+        setRankingLoading(false);
+    }, [this, seq](const QString &message) {
+        if (seq != m_rankSeq)
+            return;
+        setRankingLoading(false);
+        setError(message);
     });
 }
 
@@ -2630,6 +2728,7 @@ void BiliClient::resolveCastUrl(const QString &bvid, qint64 cid)
 
 void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
 {
+    const qint64 seq = ++m_playSeq;
     m_playLoading = true;
     emit playLoadingChanged();
 
@@ -2639,23 +2738,31 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
     // 实测 fnval=1 的 accept_quality 恒为 [64,16]，无论是否登录。
     const bool wantDash = requestQn > 64;
 
-    const auto fail = [this](const QString &message) {
+    const auto fail = [this, seq](const QString &message) {
+        if (seq != m_playSeq)
+            return;
         m_playLoading = false;
         emit playLoadingChanged();
+        emit playFailed(message);
         setError(QStringLiteral("取流失败：%1").arg(message));
     };
 
     // 解析 playurl 的 data 并发出 playResolved。
     // DASH 模式：url = 视频轨（无音轨）、audioUrl = 音频轨，QML 双播放器同步；
     // 单文件模式：audioUrl 为空，音轨在 mp4 容器里。
-    const auto parseAndEmit = [this, bvid, cid, requestQn]
+    const auto parseAndEmit = [this, bvid, cid, requestQn, seq]
             (const QJsonObject &data, bool allowFallback) {
+        Q_UNUSED(allowFallback)
+        if (seq != m_playSeq)
+            return;
         // 画质名：统一走静态纯标签表（qualityLabel），不用 API 的 new_description
         // ——它会随运营口径变化（「720P 高清 / 720P 准高清」），修饰词没有信息量
 
         QVariantList options;
         QString videoUrl;
         QString audioUrl;
+        QStringList videoBackups;
+        QStringList audioBackups;
         int actualQn = 0;
         qint64 size = 0;
         const qint64 length = data.value(QStringLiteral("timelength")).toVariant().toLongLong();
@@ -2719,9 +2826,12 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
 
             if (!bestVideo.isEmpty()) {
                 videoUrl = dashStreamUrl(bestVideo);
+                videoBackups = dashBackupUrls(bestVideo);
                 actualQn = bestId;
-                if (!bestAudio.isEmpty())
+                if (!bestAudio.isEmpty()) {
                     audioUrl = dashStreamUrl(bestAudio);
+                    audioBackups = dashBackupUrls(bestAudio);
+                }
             }
         }
 
@@ -2731,6 +2841,7 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
             if (!durl.isEmpty()) {
                 const QJsonObject first = durl.first().toObject();
                 videoUrl = first.value(QStringLiteral("url")).toString();
+                videoBackups = dashBackupUrls(first);
                 size = first.value(QStringLiteral("size")).toVariant().toLongLong();
                 audioUrl.clear();
                 actualQn = data.value(QStringLiteral("quality")).toInt(requestQn);
@@ -2767,9 +2878,10 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
         }
 
         if (videoUrl.isEmpty()) {
-            setError(QStringLiteral("取流失败：接口没有返回可播放的流"));
             m_playLoading = false;
             emit playLoadingChanged();
+            emit playFailed(QStringLiteral("接口没有返回可播放的流"));
+            setError(QStringLiteral("取流失败：接口没有返回可播放的流"));
             return;
         }
 
@@ -2780,11 +2892,13 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
 
         QVariantMap result;
         result.insert(QStringLiteral("bvid"), bvid);
+        result.insert(QStringLiteral("cid"), cid);
+        result.insert(QStringLiteral("seq"), seq);
         result.insert(QStringLiteral("url"),
-                      m_proxy ? m_proxy->localUrl(videoUrl) : videoUrl);
+                      m_proxy ? m_proxy->localUrl(videoUrl, videoBackups) : videoUrl);
         result.insert(QStringLiteral("audioUrl"), audioUrl.isEmpty()
                           ? QString()
-                          : (m_proxy ? m_proxy->localUrl(audioUrl) : audioUrl));
+                          : (m_proxy ? m_proxy->localUrl(audioUrl, audioBackups) : audioUrl));
         result.insert(QStringLiteral("qn"), actualQn);
         result.insert(QStringLiteral("length"), length);
         result.insert(QStringLiteral("size"), size);
@@ -2812,7 +2926,9 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                             .arg(kApiHome)
                             .arg(kPlayUrlPath, params.toString(QUrl::FullyEncoded));
 
-    getJson(url, [this, bvid, cid, requestQn, parseAndEmit](const QJsonObject &doc) {
+    getJson(url, [this, bvid, cid, requestQn, seq, parseAndEmit](const QJsonObject &doc) {
+        if (seq != m_playSeq)
+            return;
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         // fnval=16 却没有 dash（部分老视频只有单文件流）：换 fnval=1 再试一次
         if (data.value(QStringLiteral("dash")).toObject()
@@ -2830,13 +2946,18 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                                          .arg(kPlayUrlPath,
                                               retry.toString(QUrl::FullyEncoded));
             getJson(retryUrl,
-                    [this, parseAndEmit](const QJsonObject &doc2) {
+                    [this, seq, parseAndEmit](const QJsonObject &doc2) {
+                        if (seq != m_playSeq)
+                            return;
                         parseAndEmit(doc2.value(QStringLiteral("data")).toObject(),
                                      false);
                     },
-                    [this](const QString &message) {
+                    [this, seq](const QString &message) {
+                        if (seq != m_playSeq)
+                            return;
                         m_playLoading = false;
                         emit playLoadingChanged();
+                        emit playFailed(message);
                         setError(QStringLiteral("取流失败：%1").arg(message));
                     });
             return;
@@ -2845,10 +2966,17 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
     }, fail);
 }
 
+
 void BiliClient::loadComments(qint64 aid, int page, int sort)
 {
     if (aid <= 0)
         return;
+
+    if (aid != m_commentsAid || sort != m_commentsSort || page <= 1)
+        ++m_commentsGen;
+    m_commentsAid = aid;
+    m_commentsSort = sort;
+    const int gen = m_commentsGen;
 
     QUrlQuery params;
     params.addQueryItem(QStringLiteral("type"), QStringLiteral("1"));
@@ -2861,7 +2989,9 @@ void BiliClient::loadComments(qint64 aid, int page, int sort)
     const QString url = QStringLiteral("%1%2?%3")
                             .arg(kApiHome, kReplyPath, params.toString(QUrl::FullyEncoded));
 
-    getJson(url, [this, page](const QJsonObject &doc) {
+    getJson(url, [this, aid, sort, page, gen](const QJsonObject &doc) {
+        if (gen != m_commentsGen || aid != m_commentsAid || sort != m_commentsSort)
+            return; // 已切到别的视频或排序，旧评论丢弃
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         const QJsonArray replies = data.value(QStringLiteral("replies")).toArray();
 
@@ -2888,19 +3018,46 @@ void BiliClient::loadComments(qint64 aid, int page, int sort)
             m_comments.setItems(items);
         else
             m_comments.appendItems(items);
+    }, [this, gen](const QString &message) {
+        if (gen == m_commentsGen)
+            setError(QStringLiteral("评论加载失败：%1").arg(message));
     });
 }
 
 void BiliClient::loadDanmaku(qint64 cid)
 {
-    if (cid <= 0)
+    const int seq = ++m_danmakuSeq;
+    if (cid <= 0) {
+        emit danmakuReady(cid, QVariantList());
         return;
+    }
 
     const QString url = QStringLiteral("%1%2?oid=%3").arg(kApiHome).arg(kDanmakuPath).arg(cid);
-    getBinary(url, [this](const QByteArray &data) {
-        const QByteArray xml = Danmaku::inflateAuto(data);
-        emit danmakuReady(Danmaku::parseXml(xml));
-    });
+    QPointer<BiliClient> guard(this);
+    getBinary(url,
+        [guard, cid, seq](const QByteArray &data) {
+            // 解压与 XML 解析放到线程池：几十万个弹幕在 GUI 线程解析会卡死滑动与播放进度条
+            QRunnable *job = QRunnable::create([guard, cid, seq, data]() {
+                const QByteArray xml = Danmaku::inflateAuto(data);
+                const QVariantList items = Danmaku::parseXml(xml);
+                if (!guard)
+                    return;
+                QMetaObject::invokeMethod(guard.data(), [guard, cid, seq, items]() {
+                    if (guard && seq == guard->m_danmakuSeq)
+                        emit guard->danmakuReady(cid, items);
+                }, Qt::QueuedConnection);
+            });
+            job->setAutoDelete(true);
+            QThreadPool::globalInstance()->start(job);
+        },
+        [this, cid, seq](const QString &message) {
+            if (seq != m_danmakuSeq)
+                return;
+            // 失败也通知 QML 清空上一 P 的弹幕，避免「新 P 配旧弹幕」
+            qInfo("[danmaku] 加载失败 cid=%lld：%s", static_cast<long long>(cid),
+                  qUtf8Printable(message));
+            emit danmakuReady(cid, QVariantList());
+        });
 }
 
 // ---------------------------------------------------------------- 账号共享 ----

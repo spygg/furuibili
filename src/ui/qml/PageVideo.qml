@@ -25,6 +25,13 @@ Item {
     property bool favorite: false
     property bool descExpanded: false
     property real pendingSeek: -1
+    // 断流自愈状态：expectPlaying 区分「用户/系统主动暂停」与「异常掉线停播」
+    property bool expectPlaying: false
+    property bool recovering: false
+    property int recoverAttempts: 0
+    property real lastRecoverAt: 0
+    property real lastAudioPlayAttemptAt: 0
+    property int stoppedStuckMs: 0
     // 左右滑动调节进度的预览状态（参照 B 站官方手势）
     property bool swipeActive: false
     property real swipePreviewMs: 0
@@ -71,6 +78,8 @@ Item {
                                          : Math.min(Math.round(playerWidth * 9 / 16),
                                                     wide ? height - Theme.px(20) : Math.round(height * 0.6))
     readonly property var currentPage: (pages && pages.length > pageIndex) ? pages[pageIndex] : null
+    property real lastAudioSyncAt: 0
+    property bool audioSeekPending: false
 
     onBvidChanged: if (bvid !== "") Bili.loadVideo(bvid)
 
@@ -120,13 +129,17 @@ Item {
         // 音频轨跟随主播放器的状态走（play / pause / stop 全在这联动）
         onPlaybackStateChanged: {
             if (playbackState === MediaPlayer.PlayingState) {
+                page.expectPlaying = true
+                recoverResetTimer.restart()
                 if (page.dashAudio && audioPlayer.source.toString() !== "")
                     audioPlayer.play()
                 page.pokeControls()
             } else if (playbackState === MediaPlayer.PausedState) {
+                recoverResetTimer.stop()
                 if (audioPlayer.playbackState === MediaPlayer.PlayingState)
                     audioPlayer.pause()
             } else if (playbackState === MediaPlayer.StoppedState) {
+                recoverResetTimer.stop()
                 audioPlayer.stop()
             }
             // 播放时向系统申请音频焦点，暂停时释放：申请到之后别的应用出声
@@ -144,19 +157,26 @@ Item {
 
         onMediaStatusChanged: {
             if (mediaStatus === MediaPlayer.LoadedMedia) {
-                var resumed = page.pendingSeek > 0
+                var resumed = page.pendingSeek >= 0
                 if (resumed) {
                     player.setPosition(page.pendingSeek)
                     page.pendingSeek = -1
                 }
-                if (Settings.autoPlay || page.posMs > 0 || resumed)
+                page.recovering = false
+                recoverGuardTimer.stop()
+                stallWatchdog.stuckMs = 0
+                stallWatchdog.lastPos = page.posMs
+                stallWatchdog.stallLevel = 0
+                var shouldPlay = Settings.autoPlay || page.posMs > 0 || resumed
+                page.expectPlaying = shouldPlay
+                if (shouldPlay)
                     player.play()
             } else if (mediaStatus === MediaPlayer.EndOfMedia) {
                 page.onPlaybackEnded()
             }
         }
 
-        onErrorOccurred: (error, errorString) => console.log("[player]", errorString)
+        onErrorOccurred: (error, errorString) => page.onPlayerStreamError("video", errorString)
     }
 
     // DASH 音频轨播放器：只出声不渲染画面，与主播放器共用倍速，
@@ -166,7 +186,16 @@ Item {
         audioOutput: AudioOutput { id: auxAudio; volume: 1.0 }
         playbackRate: page.playbackRate
 
-        onErrorOccurred: (error, errorString) => console.log("[audio]", errorString)
+        onErrorOccurred: (error, errorString) => page.onPlayerStreamError("audio", errorString)
+        onMediaStatusChanged: {
+            // 初次装载（含续播/切集后）只按当前视频位置对齐一次；此处 seek 完成后
+            // 会再触发一次 LoadedMedia，靠清掉 audioSeekPending 保证不会自我递归。
+            if (mediaStatus === MediaPlayer.LoadedMedia && page.audioSeekPending) {
+                page.audioSeekPending = false
+                page.lastAudioSyncAt = Date.now()
+                audioPlayer.setPosition(Math.max(0, player.position))
+            }
+        }
     }
 
     // 音频焦点 / 耳机断开：系统说「该让出去了」就暂停。
@@ -176,6 +205,7 @@ Item {
         target: (typeof Audio !== "undefined") ? Audio : null
 
         function onInterrupted(reason) {
+            page.expectPlaying = false
             if (player.playbackState === MediaPlayer.PlayingState) {
                 player.pause()
                 if (page.dashAudio)
@@ -314,6 +344,9 @@ Item {
         function onPlayResolved(result) {
             if (result.bvid && result.bvid !== page.bvid)
                 return
+            if (result.cid !== undefined && page.currentPage
+                    && Number(result.cid) !== Number(page.currentPage.cid))
+                return
             var qn = result.qn
             var name = ""
             var list = result.qualities || []
@@ -330,10 +363,13 @@ Item {
             // DASH：视频轨静音渲染 + 音频轨单独播；单文件：一条流带音轨
             page.dashAudio = result.audioUrl !== undefined
                     && String(result.audioUrl || "").length > 0
+            page.audioSeekPending = page.dashAudio
             audioPlayer.stop()
             audioPlayer.source = page.dashAudio ? String(result.audioUrl) : ""
             // 是否起播由 onMediaStatusChanged 依据 Settings.autoPlay 决定；
             // 这里无条件 play() 会让「进入视频自动播放」开关形同虚设。
+            if (page.recovering)
+                recoverGuardTimer.restart()
             player.source = result.url
         }
 
@@ -347,12 +383,33 @@ Item {
             Cast.cast(url, title)
         }
 
-        function onDanmakuReady(items) {
+        function onDanmakuReady(cid, items) {
+            if (page.currentPage && Number(cid) !== Number(page.currentPage.cid))
+                return
             page.danmakuItems = items
         }
 
         function onErrorOccurred(message) {
+            // 自动恢复与退避重试期间，网络错误只记日志不反复弹错误 toast，
+            // 避免断网几十秒内每 3 秒弹一次报错遮挡画面（恢复 toast 已单独提示）。
+            if (page.expectPlaying && page.localFile === ""
+                    && (page.recovering || recoverRetryTimer.running)) {
+                console.warn("[player] 恢复期间取流报错（继续自动重试）：" + message)
+                return
+            }
             page.showToast(message)
+        }
+        function onPlayFailed(message) {
+            if (page.localFile !== "")
+                return
+            console.warn("[player] resolvePlay 失败：" + message
+                         + " expect=" + page.expectPlaying + " recovering=" + page.recovering)
+            // 取流失败原实现只弹 toast 就停在原地；用户期望播放时自动退避重试
+            if (!page.expectPlaying && !page.recovering)
+                return
+            page.recovering = false
+            recoverGuardTimer.stop()
+            page.schedulePlayUrlRetry()
         }
     }
 
@@ -385,6 +442,10 @@ Item {
         posMs = resumeMs > 0 ? resumeMs : 0
         durMs = 0
         pendingSeek = resumeMs > 0 ? resumeMs : -1
+        page.recovering = false
+        recoverGuardTimer.stop()
+        page.recoverAttempts = 0
+        page.expectPlaying = (Settings.autoPlay || resumeMs > 0)
         danmakuItems = []
         dashAudio = false
         player.stop()
@@ -396,6 +457,7 @@ Item {
         if (page.localFile !== "") {
             page.qualityName = qsTr("本地")
             player.source = page.localFile
+            page.expectPlaying = true
             player.play()
             return
         }
@@ -450,6 +512,7 @@ Item {
     }
 
     function onPlaybackEnded() {
+        page.expectPlaying = false
         // 先按「已看完」上报当前这一集（官方 progress=-1），再决定下一集。
         // EndOfMedia 之后 posMs 可能已被重置，用 durMs 作为进度更稳。
         reportFinished()
@@ -524,6 +587,7 @@ Item {
     // 单集循环：视频/音频两条轨都从 0 重播（EndOfMedia 下 play() 本身会重头，
     // 但音频轨要显式对齐，避免偶尔从中间接着响）
     function replayCurrent() {
+        page.expectPlaying = true
         player.setPosition(0)
         player.play()
         posMs = 0
@@ -545,10 +609,12 @@ Item {
 
     function togglePlay() {
         if (player.playbackState === MediaPlayer.PlayingState) {
+            page.expectPlaying = false
             player.pause()
             if (dashAudio)
                 audioPlayer.pause()
         } else {
+            page.expectPlaying = true
             player.play()
             if (dashAudio)
                 audioPlayer.play()
@@ -556,19 +622,37 @@ Item {
         pokeControls()
     }
 
-    // 音画同步：DASH 分离播放时音频轨可能漂移（网络抖动 / 各自缓冲），
-    // 偏差超过 300ms 就硬拉齐。onPositionChanged 里每次都会调，代价可忽略。
+    // 音画同步：DASH 分离播放时音频轨可能漂移（网络抖动 / 各自缓冲）。
+    // 只在音频未在缓冲时纠偏，且带 2s 冷却，绝不对仍在 BufferingMedia 的音轨反复 seek。
     function syncAudio() {
         if (!dashAudio || audioPlayer.source.toString() === "")
             return
         if (player.playbackState !== MediaPlayer.PlayingState)
             return
+        if (audioPlayer.mediaStatus === MediaPlayer.LoadingMedia
+                || audioPlayer.mediaStatus === MediaPlayer.BufferingMedia
+                || audioPlayer.mediaStatus === MediaPlayer.StalledMedia)
+            return
         if (audioPlayer.playbackState !== MediaPlayer.PlayingState) {
-            audioPlayer.setPosition(Math.max(0, player.position))
+            if (audioPlayer.mediaStatus === MediaPlayer.InvalidMedia) {
+                page.onPlayerStreamError("audio-invalid", "DASH 音轨进入 InvalidMedia")
+                return
+            }
+            // 音轨短暂停顿时加冷却重启，避免每次位置回调（近每帧）反复 play()
+            const nowMs = Date.now()
+            if (nowMs - lastAudioPlayAttemptAt >= 2000) {
+                lastAudioPlayAttemptAt = nowMs
+                audioPlayer.play()
+            }
             return
         }
-        if (Math.abs(audioPlayer.position - player.position) > 300)
-            audioPlayer.setPosition(Math.max(0, player.position))
+        if (Math.abs(audioPlayer.position - player.position) <= 350)
+            return
+        var now = Date.now()
+        if (now - lastAudioSyncAt < 2000)
+            return
+        lastAudioSyncAt = now
+        audioPlayer.setPosition(Math.max(0, player.position))
     }
 
     // 蓝牙音频输出变化：Android 不会把已建立的输出重路由到新设备。
@@ -646,6 +730,7 @@ Item {
     }
 
     function pausePlayback() {
+        page.expectPlaying = false
         if (player.playbackState === MediaPlayer.PlayingState) {
             player.pause()
             if (dashAudio)
@@ -2033,6 +2118,9 @@ Item {
                             if (oldPos > 2000)
                                 page.pendingSeek = oldPos
                             page.posMs = 0
+                            page.recovering = false
+                            page.expectPlaying = true
+                            recoverGuardTimer.stop()
                             player.stop()
                             audioPlayer.stop()
                             audioPlayer.source = ""
@@ -2939,16 +3027,14 @@ Item {
         }
     }
 
-    // 流卡死看门狗：车机网络抖动时媒体代理的上游连接可能被 CDN 掐断
-    // （日志证据：QSslSocket device not open → 缓冲耗尽 → FFmpeg demuxer
-    // 陷入 -5 I/O error 死循环数百次），此时状态仍是播放中、画面冻结、
-    // 进度不再前进且永不自愈。检测「播放中但位置持续不动」分级自救：
-    //   1) 连续 8 秒不动 → seek 到当前位置，强制 FFmpeg 以 Range 重建连接；
-    //   2) 再等 8 秒仍不动 → 重设 source 全量重载，从卡住点回退 1 秒续播。
-    // 初次加载的慢缓冲不会误伤：LoadingMedia 状态不满足触发条件。
-    // 不绑定 mediaStatus：上游半死连接时 Qt 可能停在 LoadingMedia 而不进入
-    // BufferedMedia/StalledMedia，绑定枚举会导致看门狗根本不跑；状态抖动还会
-    // 反复重置计数。改为常驻轮询，只在真正「播放中且位置不动」时累加。
+    // 流卡死看门狗：代理层已先做「上游 12s 静默检测 + 备用 CDN / Range 无缝续传」，
+    // 因此播放器层把首次干预放宽到 18s（给代理自愈留出窗口，避免 seek 抢跑打断它）。
+    // 另外补齐两类原看门狗盲区：
+    //   A. FFmpeg 报错后 playbackState 掉到 StoppedState（非 EndOfMedia）——原看门狗
+    //      只在 PlayingState 工作，掉出播放态后永远不再救，只能用户手动重连；
+    //   B. DASH 音轨独自死掉——主视频位置仍在前进，由 audio 错误回调与音轨状态恢复接管。
+    // 所有自动恢复都以 page.expectPlaying 为前提，主动暂停/切后台最小化暂停/音频焦点
+    // 丢失/耳机拔出暂停均不会误触发重连。
     Timer {
         id: stallWatchdog
         interval: 2000
@@ -2958,65 +3044,148 @@ Item {
         property int lastPos: 0
         property int stallLevel: 0
         onTriggered: {
-            if (player.playbackState !== MediaPlayer.PlayingState
-                    || page.durMs <= 0 || page.posMs <= 0) {
+            if (page.recovering) {
                 stuckMs = 0
                 lastPos = page.posMs
                 stallLevel = 0
+                page.stoppedStuckMs = 0
                 return
             }
-            if (page.posMs !== lastPos) {
+            if (player.playbackState !== MediaPlayer.PlayingState) {
+                stuckMs = 0
+                lastPos = page.posMs
+                stallLevel = 0
+                if (page.expectPlaying && page.localFile === ""
+                        && page.durMs > 0 && page.bvid !== ""
+                        && player.mediaStatus !== MediaPlayer.EndOfMedia) {
+                    page.stoppedStuckMs += interval
+                    if (page.stoppedStuckMs >= 3000) {
+                        page.stoppedStuckMs = 0
+                        page.startRecoverCycle("unexpected-stopped:" + player.mediaStatus)
+                    }
+                } else {
+                    page.stoppedStuckMs = 0
+                }
+                return
+            }
+            page.stoppedStuckMs = 0
+            const posMoved = (page.posMs !== lastPos)
+            if (page.durMs <= 0 || page.posMs <= 0 || posMoved) {
                 lastPos = page.posMs
                 stuckMs = 0
-                stallLevel = 0
+                if (posMoved)
+                    stallLevel = 0
                 return
             }
             stuckMs += interval
-            const threshold = stallLevel === 0 ? 8000 : (stallLevel === 1 ? 8000 : 12000)
+            const threshold = (stallLevel === 0) ? 12000 : 10000
             if (stuckMs < threshold)
                 return
             stuckMs = 0
             stallLevel++
-            console.log("[player] 流停滞自救 level=" + stallLevel
-                        + " status=" + player.mediaStatus
-                        + " @" + Math.round(page.posMs / 1000) + "s")
+            console.warn("[player] 流停滞自救 level=" + stallLevel
+                         + " status=" + player.mediaStatus
+                         + " @" + Math.round(page.posMs / 1000) + "s")
             if (stallLevel === 1) {
                 player.setPosition(page.posMs)
                 if (page.dashAudio && audioPlayer.source.toString() !== "")
                     audioPlayer.setPosition(page.posMs)
-            } else if (stallLevel === 2) {
-                page.reloadFromStall()
             } else {
-                page.reloadPlayUrlFromStall()
-                stallLevel = 1 // 换新直链后给新一轮自救机会
+                stallLevel = 0
+                page.startRecoverCycle("stall-timeout")
             }
         }
     }
 
-    // 卡死自愈：demuxer 已陷入 I/O 错误时 seek 救不回来（上游连接已死），
-    // 重设 source 让 FFmpeg 用全新连接重新拉流。pendingSeek 驱动续播点。
-    function reloadFromStall() {
-        console.log("[player] seek 自救无效，重载续播 @" + Math.round(posMs / 1000) + "s")
-        showToast(qsTr("网络中断，正在重新连接…"))
-        const vsrc = player.source
-        const asrc = dashAudio ? audioPlayer.source.toString() : ""
-        const resume = Math.max(0, posMs - 1000) // 回退 1 秒衔接断点
-        player.stop()
-        player.source = ""
-        audioPlayer.stop()
-        audioPlayer.source = ""
-        posMs = resume
-        pendingSeek = resume
-        reloadTimer.vsrc = String(vsrc)
-        reloadTimer.asrc = asrc
-        reloadTimer.restart()
+    Timer {
+        id: recoverGuardTimer
+        interval: 25000
+        repeat: false
+        onTriggered: {
+            if (!page.recovering)
+                return
+            console.warn("[player] 恢复装载超时，继续重试")
+            page.recovering = false
+            page.startRecoverCycle("recover-timeout")
+        }
     }
 
-    // 重载仍不动：可能是 CDN 节点或直链本身失效，重新向 B 站解析最新播放地址
+    Timer {
+        id: recoverRetryTimer
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (page.expectPlaying && !page.recovering && page.localFile === "")
+                page.startRecoverCycle("retry-timer")
+        }
+    }
+
+    Timer {
+        id: recoverResetTimer
+        interval: 20000
+        repeat: false
+        onTriggered: page.recoverAttempts = 0
+    }
+
+    function schedulePlayUrlRetry() {
+        if (page.localFile !== "" || !page.expectPlaying)
+            return
+        recoverRetryTimer.interval = 3000
+        recoverRetryTimer.restart()
+    }
+
+    function startRecoverCycle(reasonText) {
+        if (page.localFile !== "" || page.recovering)
+            return
+        // 前 6 次尝试用 >=3s 的紧凑间隔；仍失败（例如断网持续数十秒/数分钟）
+        // 绝不关闭 expectPlaying 放弃（否则网络恢复后也必须手动点播放），
+        // 而是降为 15s 一次的慢速守候重试，直到网络恢复自动续播。
+        // 稳定播放 20s 后由 recoverResetTimer 清零计数，重新回到紧凑档。
+        const slowMode = page.recoverAttempts >= 6
+        const minGapMs = slowMode ? 15000 : 3000
+        const now = Date.now()
+        if (now - page.lastRecoverAt < minGapMs) {
+            recoverRetryTimer.interval = Math.max(500, minGapMs - (now - page.lastRecoverAt))
+            recoverRetryTimer.restart()
+            return
+        }
+        page.lastRecoverAt = now
+        page.recoverAttempts++
+        page.recovering = true
+        recoverGuardTimer.restart()
+        console.warn("[player] 触发断流自动恢复 #" + page.recoverAttempts
+                     + (slowMode ? "（慢速守候，不放弃）" : "") + "：" + reasonText)
+        reloadPlayUrlFromStall()
+    }
+
+    function onPlayerStreamError(kind, errorString) {
+        console.warn("[player]", kind, "流错误:", errorString,
+                     "state=", player.playbackState, "expect=", page.expectPlaying)
+        // 主动暂停 / 切集清空 source / 本地文件播放时不做网络重连
+        if (page.localFile !== "" || !page.expectPlaying)
+            return
+        if (String(player.source).length === 0 && !page.recovering)
+            return
+        startRecoverCycle(kind + ":" + errorString)
+    }
+
+    function reloadFromStall() {
+        if (page.localFile !== "") {
+            if (page.expectPlaying)
+                player.play()
+            return
+        }
+        reloadPlayUrlFromStall()
+    }
+
+    // 重解析最新播放地址（同时让代理拿到新的主/备 CDN 列表），从断点续播。
     function reloadPlayUrlFromStall() {
-        console.log("[player] 重载仍停滞，重新解析播放地址 @" + Math.round(posMs / 1000) + "s")
-        showToast(qsTr("网络中断，正在重新连接…"))
-        const resume = Math.max(0, posMs - 1000)
+        console.warn("[player] 重解析播放地址续播 @" + Math.round(posMs / 1000) + "s")
+        showToast(qsTr("网络中断，正在自动恢复…"))
+        const resume = Math.max(0, posMs - 1000) // 回退 1 秒衔接断点
+        page.recovering = true
+        page.expectPlaying = true
+        recoverGuardTimer.restart()
         player.stop()
         player.source = ""
         audioPlayer.stop()
@@ -3025,20 +3194,9 @@ Item {
         pendingSeek = resume
         if (localFile === "" && info && pages && pages.length > 0)
             Bili.resolvePlay(bvid, pages[pageIndex].cid, Settings.quality)
-        else
-            reloadFromStall()
-    }
-
-    Timer {
-        id: reloadTimer
-        interval: 50
-        property string vsrc: ""
-        property string asrc: ""
-        onTriggered: {
-            // 拆开等一拍再挂回去：同源赋值不会触发重载，必须先清空
-            player.source = vsrc
-            if (asrc !== "")
-                audioPlayer.source = asrc
+        else {
+            page.recovering = false
+            recoverGuardTimer.stop()
         }
     }
 

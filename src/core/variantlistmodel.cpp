@@ -52,9 +52,31 @@ void VariantListModel::updateItem(int row, const QVariantMap &patch)
     if (!changed)
         return;
 
+    QVariantList one;
+    one.append(patch);
+    bool newRoles = false;
+    for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
+        if (!m_roleIds.contains(it.key().toUtf8())) {
+            newRoles = true;
+            break;
+        }
+    }
+
+    if (newRoles) {
+        // 新出现的 key 必须先更新 roleNames 再做模型 reset：
+        // QML 委托在创建时按 roleNames 建属性，layoutChanged / dataChanged 不会重建它们
+        beginResetModel();
+        mergeRoles(one);
+        m_items[row] = map;
+        endResetModel();
+        return;
+    }
+
+    QVector<int> roles;
+    for (auto it = patch.constBegin(); it != patch.constEnd(); ++it)
+        roles.append(m_roleIds.value(it.key().toUtf8()));
     m_items[row] = map;
-    // roles 传空 QVector 表示"所有 role 都可能变"，QML 会重新读取当前可见项
-    emit dataChanged(index(row), index(row), {});
+    emit dataChanged(index(row), index(row), roles);
 }
 
 void VariantListModel::clear()
@@ -83,13 +105,30 @@ void VariantListModel::appendItems(const QVariantList &items)
 {
     if (items.isEmpty())
         return;
-    // 角色表变了（例如后面几行才带上 speed / eta 这类字段）必须让视图重新绑定：
-    // QML 的委托在创建时就把 model.xxx 映射成固定的 role id，光加 roleNames
-    // 不会让已经存在的委托看见新字段，表现为「新字段永远是 undefined」。
-    // layoutChanged 是 Qt 认可的重取数据信号，代价比整表 reset 小得多。
-    if (mergeRoles(items)) {
-        emit layoutAboutToBeChanged();
-        emit layoutChanged();
+    bool newRoles = false;
+    for (const QVariant &value : items) {
+        const QVariantMap map = value.toMap();
+        for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+            if (!m_roleIds.contains(it.key().toUtf8())) {
+                newRoles = true;
+                break;
+            }
+        }
+        if (newRoles)
+            break;
+    }
+    if (newRoles) {
+        // 角色表变了（例如后面几行才带上新字段）必须让视图重新绑定：QML 委托在创建时
+        // 把 model.xxx 映射成固定 role id，实测 layoutChanged 不会让它看到新角色，
+        // 只有 modelReset 才会重建 roleNames。保留已有数据原地 reset 即可。
+        beginResetModel();
+        mergeRoles(items);
+        m_items.append(items);
+        if (m_maxItems > 0 && m_items.size() > m_maxItems)
+            m_items.remove(0, m_items.size() - m_maxItems);
+        endResetModel();
+        emit countChanged();
+        return;
     }
 
     beginInsertRows(QModelIndex(), m_items.size(), m_items.size() + items.size() - 1);

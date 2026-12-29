@@ -43,7 +43,9 @@ AppSettings::AppSettings(QObject *parent)
     }
 
     m_logToFile = s.value(QStringLiteral("log/toFile"), false).toBool();
-    m_apiEnabled = s.value(QStringLiteral("api/enabled"), true).toBool();
+    // 安全默认：OpenAPI 默认关闭、只绑回环，局域网访问需显式开启并强制非空令牌
+    m_apiEnabled = s.value(QStringLiteral("api/enabled"), false).toBool();
+    m_apiLanAccess = s.value(QStringLiteral("api/lanAccess"), false).toBool();
     m_apiPort = s.value(QStringLiteral("api/port"), 23330).toInt();
     m_apiToken = s.value(QStringLiteral("api/token")).toString();
 
@@ -71,9 +73,15 @@ void AppSettings::flushPendingJson()
         m_flushTimer->stop();
     const QHash<QString, QString> pending = m_pendingJson;
     m_pendingJson.clear();
+    const QHash<QString, QVariantList> pendingLists = m_pendingLists;
+    m_pendingLists.clear();
     QSettings s;
     for (auto it = pending.constBegin(); it != pending.constEnd(); ++it)
         s.setValue(it.key(), it.value());
+    for (auto it = pendingLists.constBegin(); it != pendingLists.constEnd(); ++it) {
+        s.setValue(it.key(), QString::fromUtf8(
+            QJsonDocument(QJsonArray::fromVariantList(it.value())).toJson(QJsonDocument::Compact)));
+    }
 }
 
 void AppSettings::setAutoCheckUpdate(bool on)
@@ -109,6 +117,15 @@ void AppSettings::setApiEnabled(bool on)
         return;
     m_apiEnabled = on;
     QSettings().setValue(QStringLiteral("api/enabled"), on);
+    emit apiChanged();
+}
+
+void AppSettings::setApiLanAccess(bool on)
+{
+    if (m_apiLanAccess == on)
+        return;
+    m_apiLanAccess = on;
+    QSettings().setValue(QStringLiteral("api/lanAccess"), on);
     emit apiChanged();
 }
 
@@ -569,8 +586,9 @@ void AppSettings::loadJsonList(const QString &key, QVariantList &target)
 
 void AppSettings::saveJsonList(const QString &key, const QVariantList &list)
 {
-    m_pendingJson.insert(key, QString::fromUtf8(
-        QJsonDocument(QJsonArray::fromVariantList(list)).toJson(QJsonDocument::Compact)));
+    // QVariantList 是隐式共享容器，拷贝进哈希是 O(1) 引用计数操作；真正的 JSON
+    // 序列化挪到 800ms 防抖定时器触发时做，避免每 15s 进度保存都在 GUI 线程全量序列化。
+    m_pendingLists.insert(key, list);
     if (m_flushTimer && !m_flushTimer->isActive())
         m_flushTimer->start();
 }

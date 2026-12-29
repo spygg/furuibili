@@ -65,6 +65,8 @@ Item {
             return
         if (view === 1)
             Bili.refreshAllFavorites()
+        else if (openFolderId > 0)
+            Bili.loadFavoriteFolder(openFolderId, 1, true)
         else
             Bili.refreshFavorites()
     }

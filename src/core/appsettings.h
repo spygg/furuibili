@@ -37,6 +37,7 @@ class AppSettings : public QObject
     Q_PROPERTY(bool logToFile READ logToFile WRITE setLogToFile NOTIFY logToFileChanged)
     // 开放 API（本机 HTTP/JSON 服务）
     Q_PROPERTY(bool apiEnabled READ apiEnabled WRITE setApiEnabled NOTIFY apiChanged)
+    Q_PROPERTY(bool apiLanAccess READ apiLanAccess WRITE setApiLanAccess NOTIFY apiChanged)
     Q_PROPERTY(int apiPort READ apiPort WRITE setApiPort NOTIFY apiChanged)
     Q_PROPERTY(QString apiToken READ apiToken WRITE setApiToken NOTIFY apiChanged)
 
@@ -108,6 +109,8 @@ public:
     void setLogToFile(bool on);
     bool apiEnabled() const { return m_apiEnabled; }
     void setApiEnabled(bool on);
+    bool apiLanAccess() const { return m_apiLanAccess; }
+    void setApiLanAccess(bool on);
     int apiPort() const { return m_apiPort; }
     void setApiPort(int port);
     QString apiToken() const { return m_apiToken; }
@@ -159,12 +162,14 @@ private:
     QVariantList m_favorites;
     QStringList m_searchHistory;
     bool m_logToFile = false;
-    bool m_apiEnabled = true;
+    bool m_apiEnabled = false;
+    bool m_apiLanAccess = false;
     int m_apiPort = 23330;
     QString m_apiToken;
     bool m_autoCheckUpdate = true;
     QString m_lastCheckAt;
     QHash<QString, qreal> m_videoRates; // "bvid:cid" -> playbackRate
     QHash<QString, QString> m_pendingJson;
+    QHash<QString, QVariantList> m_pendingLists; // 防抖窗口内只保存列表副本，落盘前才序列化
     QTimer *m_flushTimer = nullptr;
 };

@@ -170,6 +170,9 @@ public final class AudioFocusHelper {
         Log.i(TAG, "init: bluetooth audio output = " + sBtAudioOn);
     }
 
+    /** 当前是否持有音频焦点（与 request/abandon/焦点回调同步维护）。 */
+    public static synchronized boolean hasAudioFocus() { return sFocused; }
+
     /** C++/QML 查询当前蓝牙音频输出状态。 */
     public static boolean isBluetoothAudioOn() {
         return sBtAudioOn;

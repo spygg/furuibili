@@ -35,6 +35,9 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
 
         char buffer[32768];
         int ret = Z_OK;
+        // 解压上限 16MB：异常/构造的压缩包（zip bomb）不能把内存打爆
+        constexpr qint64 kMaxXmlBytes = 16LL * 1024 * 1024;
+        bool overLimit = false;
         while (ret == Z_OK) {
             stream.next_out = reinterpret_cast<Bytef *>(buffer);
             stream.avail_out = sizeof(buffer);
@@ -42,10 +45,16 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
             if (ret != Z_OK && ret != Z_STREAM_END)
                 break;
             out.append(buffer, static_cast<int>(sizeof(buffer) - stream.avail_out));
+            if (out.size() > kMaxXmlBytes) {
+                overLimit = true;
+                break;
+            }
             if (ret == Z_STREAM_END)
                 break;
         }
         inflateEnd(&stream);
+        if (overLimit)
+            return QByteArray();
 
         if (ret == Z_STREAM_END && out.contains("<d p="))
             return out;
@@ -55,9 +64,22 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
 
 QVariantList Danmaku::parseXml(const QByteArray &xml)
 {
-    QVariantList items;
-    QXmlStreamReader reader(xml);
+    if (xml.isEmpty())
+        return QVariantList();
 
+    // 先存轻量结构而不是每条都构造 QVariantMap（一段弹幕可能有几十万条，最终只取 4000 条，
+    // 全量转 QVariantMap 再排序会浪费大量堆分配与 CPU；且本函数已放到后台线程执行）。
+    struct Entry {
+        double time;
+        int mode;
+        int size;
+        int color;
+        QString text;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(std::min<size_t>(50000, std::max<size_t>(64, size_t(xml.size()) / 64)));
+
+    QXmlStreamReader reader(xml);
     while (!reader.atEnd()) {
         reader.readNext();
         if (!reader.isStartElement() || reader.name() != QLatin1String("d"))
@@ -82,31 +104,28 @@ QVariantList Danmaku::parseXml(const QByteArray &xml)
             continue;
 
         const int colorValue = fields.at(3).toInt();
-        const QColor color(colorValue);
-        if (!color.isValid())
+        if (!QColor(colorValue).isValid())
             continue;
 
-        QVariantMap item;
-        item.insert(QStringLiteral("t"), time);
-        item.insert(QStringLiteral("mode"), mode);
-        item.insert(QStringLiteral("size"), fields.at(2).toInt());
-        item.insert(QStringLiteral("color"), color.name());
-        item.insert(QStringLiteral("text"), text);
-        items.append(item);
+        entries.push_back({time, mode, fields.at(2).toInt(), colorValue, text});
     }
 
-    // 先取出时间再排序：避免比较器里反复 toMap() 复制（最多 4000 条）
-    std::vector<std::pair<double, QVariant>> sorted;
-    sorted.reserve(items.size());
-    for (const QVariant &item : items)
-        sorted.emplace_back(item.toMap().value(QStringLiteral("t")).toDouble(), item);
-    std::sort(sorted.begin(), sorted.end(),
-              [](const auto &a, const auto &b) { return a.first < b.first; });
+    const size_t limit = std::min<size_t>(4000, entries.size());
+    // partial_sort 只把前 limit 名排好序，O(N log K)，不再全量排序
+    std::partial_sort(entries.begin(), entries.begin() + limit, entries.end(),
+                      [](const Entry &a, const Entry &b) { return a.time < b.time; });
 
     QVariantList result;
-    const int limit = qMin(4000, int(sorted.size()));
-    result.reserve(limit);
-    for (int i = 0; i < limit; ++i)
-        result.append(sorted.at(i).second);
+    result.reserve(int(limit));
+    for (size_t i = 0; i < limit; ++i) {
+        const Entry &e = entries[i];
+        QVariantMap item;
+        item.insert(QStringLiteral("t"), e.time);
+        item.insert(QStringLiteral("mode"), e.mode);
+        item.insert(QStringLiteral("size"), e.size);
+        item.insert(QStringLiteral("color"), QColor(e.color).name());
+        item.insert(QStringLiteral("text"), e.text);
+        result.append(item);
+    }
     return result;
 }

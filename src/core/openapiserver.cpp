@@ -10,6 +10,7 @@
 
 #include <QDateTime>
 #include <QHostAddress>
+#include <QRandomGenerator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,6 +18,7 @@
 #include <QSet>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVariant>
@@ -88,32 +90,61 @@ bool trustedOrigin(const QByteArray &value, const QByteArray &request)
     return sameHostAsRequest(value, request);
 }
 
-bool untrustedBrowserRequest(const QByteArray &request)
+bool untrustedBrowserRequest(const QByteArray &request, bool readOnlyGet)
 {
+    // 现代浏览器跨站 <img> / fetch 会带 Sec-Fetch-Site: cross-site，即使网页设了
+    // referrerpolicy="no-referrer" 让 Referer/Origin 都为空也拦得住。
+    const QByteArray fetchSite = headerValue(request, "Sec-Fetch-Site").trimmed().toLower();
+    if (fetchSite == "cross-site")
+        return true;
     const QByteArray origin = headerValue(request, "Origin");
     const QByteArray referer = headerValue(request, "Referer");
-    if (origin.isEmpty() && referer.isEmpty())
-        return false;
     if (!origin.isEmpty() && !trustedOrigin(origin, request))
         return true;
     if (!referer.isEmpty() && !trustedOrigin(referer, request))
         return true;
+    // 兼容不发 Sec-Fetch-Site 的旧浏览器：浏览器 UA 在状态变更请求上既无 Origin
+    // 也无 Referer 时视为不可信。只读 GET 响应受浏览器同源策略保护、<img> 跨站也读不到内容，
+    // 因此只读接口放行（避免误伤 Safari 地址栏直达控制台或 PowerShell 默认 Mozilla/ 前缀 UA）。
+    if (!readOnlyGet && origin.isEmpty() && referer.isEmpty() && fetchSite.isEmpty()
+        && headerValue(request, "User-Agent").toLower().contains("mozilla/"))
+        return true;
     return false;
 }
 
-bool isControlPath(const QString &path)
+bool validHostHeader(const QByteArray &request, bool allowLan)
 {
-    static const QSet<QString> controls {
-        QStringLiteral("/refresh"),   QStringLiteral("/open-video"),
-        QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
-        QStringLiteral("/select-tab"), QStringLiteral("/download"),
-        QStringLiteral("/search"),    QStringLiteral("/load-more"),
-        QStringLiteral("/sync-favorites"), QStringLiteral("/load-following"),
-        QStringLiteral("/load-more-following"), QStringLiteral("/load-more-user-videos"),
-        QStringLiteral("/load-messages"), QStringLiteral("/theme"),
-        QStringLiteral("/check-update"), QStringLiteral("/download-update")
-    };
-    return controls.contains(path);
+    const QByteArray raw = headerValue(request, "Host").trimmed();
+    if (raw.isEmpty())
+        return false;
+    QString host;
+    if (raw.startsWith('[')) {
+        const int close = raw.indexOf(']');
+        if (close < 0)
+            return false;
+        host = QString::fromLatin1(raw.mid(1, close - 1));
+    } else {
+        const int c = raw.indexOf(':');
+        host = QString::fromLatin1(c < 0 ? raw : raw.left(c));
+    }
+    if (host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
+        return true;
+    const QHostAddress addr(host);
+    if (addr.isNull())
+        return false;   // 拒绝攻击者域名（DNS rebinding 的 Host 就是 evil.example）
+    if (addr.isLoopback())
+        return true;
+    if (allowLan && QNetworkInterface::allAddresses().contains(addr))
+        return true;
+    return false;
+}
+
+QString generateApiToken()
+{
+    QByteArray hex;
+    for (int i = 0; i < 3; ++i)
+        hex += QByteArray::number(QRandomGenerator::global()->generate64(), 16).leftJustified(16, '0');
+    return QString::fromLatin1(hex.left(32));
 }
 
 bool isLoopbackPeer(QTcpSocket *socket)
@@ -221,25 +252,37 @@ QString OpenApiServer::address() const
 
 void OpenApiServer::start(int port)
 {
+    if (m_starting)
+        return;
     if (port <= 0)
         port = 23330;
-    if (running() && m_port == port)
+    const bool wantLan = m_settings && m_settings->apiLanAccess();
+    if (running() && m_port == port && m_lanBound == wantLan)
         return;
+    m_starting = true;
     stop();
+
+    if (wantLan && m_settings && m_settings->apiToken().trimmed().isEmpty())
+        m_settings->setApiToken(generateApiToken());
 
     if (!m_server) {
         m_server = new QTcpServer(this);
         connect(m_server, &QTcpServer::newConnection, this, &OpenApiServer::onNewConnection);
     }
     m_port = port;
-    // 默认监听所有网卡：局域网设备可直接访问（令牌可选，见handleRequest的鉴权段）
-    if (!m_server->listen(QHostAddress::Any, quint16(port))) {
+    m_lanBound = wantLan;
+    const QHostAddress bindAddr = wantLan ? QHostAddress(QHostAddress::Any)
+                                         : QHostAddress(QHostAddress::LocalHost);
+    const bool ok = m_server->listen(bindAddr, quint16(port));
+    m_starting = false;
+    if (!ok) {
         const QString message = QStringLiteral("开放 API 启动失败：%1").arg(m_server->errorString());
         qWarning("[api] %s", qUtf8Printable(message));
         emit logMessage(message);
         return;
     }
-    qInfo("[api] 已启动：%s（局域网可访问）", qUtf8Printable(address()));
+    qInfo("[api] 已启动：%s（%s）", qUtf8Printable(address()),
+          wantLan ? "局域网可访问，非回环来源强制令牌" : "仅本机回环");
     emit stateChanged();
 }
 
@@ -258,7 +301,7 @@ void OpenApiServer::stop()
 
 void OpenApiServer::applyConfig()
 {
-    if (!m_settings)
+    if (!m_settings || m_starting)
         return;
     const bool enabled = m_settings->apiEnabled();
     const int port = m_settings->apiPort();
@@ -268,7 +311,7 @@ void OpenApiServer::applyConfig()
         stop();
         return;
     }
-    if (running() && m_port == port)
+    if (running() && m_port == port && m_lanBound == m_settings->apiLanAccess())
         return;
     start(port);
 }
@@ -285,6 +328,13 @@ void OpenApiServer::onNewConnection()
             m_buffers.remove(socket);
             m_origins.remove(socket);
             socket->deleteLater();
+        });
+        // 15 秒内没发完请求头的空闲连接直接断开，防 Slowloris 占满句柄
+        QTimer::singleShot(15000, socket, [socket] {
+            if (socket->state() == QAbstractSocket::ConnectedState
+                && !socket->property("apiHeadDone").toBool()) {
+                socket->abort();
+            }
         });
     }
 }
@@ -303,6 +353,7 @@ void OpenApiServer::onReadyRead()
         return;
     }
     const QByteArray request = buf.left(end + 4);
+    socket->setProperty("apiHeadDone", true);
     m_buffers[socket].clear();
     m_origins.insert(socket, headerValue(request, "Origin"));
     handleRequest(socket, request);
@@ -355,7 +406,7 @@ QByteArray OpenApiServer::statusJson() const
     o.insert(QStringLiteral("openApi"), running());
     o.insert(QStringLiteral("address"), address());
     o.insert(QStringLiteral("port"), m_port);
-    o.insert(QStringLiteral("lan"), true);
+    o.insert(QStringLiteral("lan"), m_lanBound);
 
     if (m_account) {
         o.insert(QStringLiteral("loggedIn"), m_account->loggedIn());
@@ -588,28 +639,45 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
     const QString path = QStringLiteral("/") + url.path().section(QLatin1Char('/'), -1);
     const QUrlQuery query(url);
 
+    // 校验 Host：DNS rebinding 后浏览器仍以攻击者域名为 Host，回环免令牌不能放行它
+    if (!validHostHeader(request, m_lanBound)) {
+        respond(socket, 403, QStringLiteral("application/json; charset=utf-8"),
+                "{\"error\":\"forbidden host\"}");
+        return;
+    }
+    static const QSet<QString> readOnlyPaths = {
+        QStringLiteral("/"), QStringLiteral("/index.html"), QStringLiteral("/favicon.ico"),
+        QStringLiteral("/status"), QStringLiteral("/help"), QStringLiteral("/logs"),
+        QStringLiteral("/history"), QStringLiteral("/favorites"), QStringLiteral("/recommend"),
+        QStringLiteral("/ranking"), QStringLiteral("/search-results"), QStringLiteral("/related"),
+        QStringLiteral("/comments"), QStringLiteral("/popular"), QStringLiteral("/following"),
+        QStringLiteral("/favorite-folders"), QStringLiteral("/favorite-videos"),
+        QStringLiteral("/messages"), QStringLiteral("/downloads"), QStringLiteral("/update")
+    };
+    const bool readOnlyGet = (method == QLatin1String("GET") || method == QLatin1String("HEAD"))
+                             && readOnlyPaths.contains(path);
+    if (untrustedBrowserRequest(request, readOnlyGet)) {
+        respond(socket, 403, QStringLiteral("application/json; charset=utf-8"),
+                "{\"error\":\"cross-origin request rejected\"}");
+        return;
+    }
     if (method == QLatin1String("OPTIONS")) {
         respond(socket, 200, QStringLiteral("text/plain"), "OK");
         return;
     }
 
-    // 访问令牌可选：设了令牌时非本机来源必须携带；未设则不鉴权（局域网工具场景）
+    // 非回环来源强制校验令牌（局域网模式启动时已保证 token 非空）
     const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
-    if (!token.isEmpty() && !isLoopbackPeer(socket)) {
+    if (!isLoopbackPeer(socket)) {
         const QByteArray supplied = headerValue(request, "X-Furui-Token");
         const QString suppliedStr = supplied.isEmpty()
                                         ? query.queryItemValue(QStringLiteral("token"))
                                         : QString::fromUtf8(supplied);
-        if (suppliedStr != token) {
+        if (token.isEmpty() || suppliedStr != token) {
             respond(socket, 401, QStringLiteral("application/json; charset=utf-8"),
                     "{\"error\":\"unauthorized\"}");
             return;
         }
-    }
-    if (isControlPath(path) && untrustedBrowserRequest(request)) {
-        respond(socket, 403, QStringLiteral("application/json; charset=utf-8"),
-                "{\"error\":\"cross-origin control rejected\"}");
-        return;
     }
 
     if (path == QLatin1String("/") || path == QLatin1String("/index.html")) {

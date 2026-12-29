@@ -932,59 +932,81 @@ void UpdateChecker::probeAndDownload(const QStringList &candidates, quint64 gen)
         auto clock = std::make_shared<QElapsedTimer>();
         clock->start();
         QNetworkReply *reply = m_net->get(req);
+        // 关键背压：很多反代忽略 Range 直接回 200 整包。限制 QNAM 读缓冲为 16KB，
+        // 并在收够 1KB（已足够判 zip/ELF 魔数与状态码）后立即中止，既不把 30MB
+        // 整包吸进内存，也不白白把整包流量下完再丢弃。
+        reply->setReadBufferSize(16 * 1024);
         m_probeReplies.append(reply);
-        connect(reply, &QNetworkReply::finished, this,
-                [this, reply, state, urlString, clock, candidates, gen] {
-                    m_probeReplies.removeAll(reply);
-                    reply->deleteLater();
-                    if (gen != m_gen)
-                        return; // 已被「重新下载」作废
-                    ProbeState::Item item;
-                    item.url = urlString;
-                    // 与福瑞音乐一致：只认 HTTP 200/206 且响应头是 zip/ELF 的线路，
-                    // 反代返回的 HTML 错误页在这里就被挡掉。只读 2KB，服务器忽略
-                    // Range 返回整包时也不会读进内存。
-                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                    const QByteArray head = reply->read(2048);
-                    item.valid = reply->error() == QNetworkReply::NoError
-                                 && (status == 200 || status == 206)
-                                 && looksLikeAsset(head);
-                    item.elapsedMs = clock->elapsed();
-                    state->items.append(item);
-                    Logger::write(QStringLiteral("I"),
-                                  QStringLiteral("[update] 线路 %1 → %2（status=%3, %4ms）")
-                                      .arg(urlString, item.valid ? QStringLiteral("OK")
-                                                                 : QStringLiteral("不可用"))
-                                      .arg(status)
-                                      .arg(item.elapsedMs));
-                    if (--state->pending > 0)
-                        return;
 
-                    // 全部探测完：按耗时排序可用线路，失败时顺着队列回退。
-                    // 一条可用的都没有时退回原链硬试一次（探测失败不代表整包一定失败）
-                    QList<QPair<qint64, QString>> ranked;
-                    for (const ProbeState::Item &x : state->items) {
-                        if (x.valid)
-                            ranked.append(qMakePair(x.elapsedMs, x.url));
-                    }
-                    std::sort(ranked.begin(), ranked.end(),
-                              [](const QPair<qint64, QString> &a, const QPair<qint64, QString> &b) {
-                                  return a.first < b.first;
-                              });
-                    m_queue.clear();
-                    for (const QPair<qint64, QString> &x : ranked) {
-                        if (!m_queue.contains(x.second))
-                            m_queue << x.second;
-                    }
-                    if (m_queue.isEmpty())
-                        m_queue << (candidates.isEmpty() ? QString() : candidates.first());
+        auto finished = std::make_shared<bool>(false);
+        auto conclude = std::make_shared<std::function<void()>>([this, reply, state, urlString, clock,
+                                                               candidates, gen, finished] {
+            if (*finished)
+                return;
+            *finished = true;
+            m_probeReplies.removeAll(reply);
 
-                    Logger::write(QStringLiteral("I"),
-                                  QStringLiteral("[update] 线路优先级：%1")
-                                      .arg(m_queue.join(QStringLiteral(" | "))));
-                    m_queueIndex = 0;
-                    startDownload(m_queue.first(), gen);
-                });
+            if (gen != m_gen) {
+                reply->disconnect(this);
+                reply->abort();
+                reply->deleteLater();
+                return;
+            }
+
+            ProbeState::Item item;
+            item.url = urlString;
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray head = reply->read(2048);
+            const bool netOk = (reply->error() == QNetworkReply::NoError);
+            item.valid = netOk && (status == 200 || status == 206) && looksLikeAsset(head);
+            item.elapsedMs = clock->elapsed();
+
+            // 先断信号再 abort，防止 abort 同步发出 finished 二次进入
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+
+            state->items.append(item);
+            Logger::write(QStringLiteral("I"),
+                          QStringLiteral("[update] 线路 %1 → %2（status=%3, %4ms）")
+                              .arg(urlString, item.valid ? QStringLiteral("OK")
+                                                         : QStringLiteral("不可用"))
+                              .arg(status)
+                              .arg(item.elapsedMs));
+            if (--state->pending > 0)
+                return;
+
+            QList<QPair<qint64, QString>> ranked;
+            for (const ProbeState::Item &x : state->items) {
+                if (x.valid)
+                    ranked.append(qMakePair(x.elapsedMs, x.url));
+            }
+            std::sort(ranked.begin(), ranked.end(),
+                      [](const QPair<qint64, QString> &a, const QPair<qint64, QString> &b) {
+                          return a.first < b.first;
+                      });
+            m_queue.clear();
+            for (const QPair<qint64, QString> &x : ranked) {
+                if (!m_queue.contains(x.second))
+                    m_queue << x.second;
+            }
+            if (m_queue.isEmpty())
+                m_queue << (candidates.isEmpty() ? QString() : candidates.first());
+
+            Logger::write(QStringLiteral("I"),
+                          QStringLiteral("[update] 线路优先级：%1")
+                              .arg(m_queue.join(QStringLiteral(" | "))));
+            m_queueIndex = 0;
+            startDownload(m_queue.first(), gen);
+        });
+
+        connect(reply, &QNetworkReply::readyRead, this, [conclude, reply] {
+            if (reply->bytesAvailable() >= 1024)
+                (*conclude)();
+        });
+        connect(reply, &QNetworkReply::finished, this, [conclude] {
+            (*conclude)();
+        });
     }
 }
 
@@ -1214,7 +1236,10 @@ QString UpdateChecker::targetPath() const
         const QString fn = fi.fileName();
         if (fn == name)
             continue;
-        const bool temp = fn.contains(QLatin1String(".apk."));
+        const bool temp = fn.contains(QLatin1String(".apk."))
+                || fn.contains(QLatin1String(".zip."))
+                || fn.contains(QLatin1String(".AppImage."))
+                || (fi.size() == 0 && fn.startsWith(QLatin1String("FuruiBilibili-v")));
         if (temp || keptOld >= 1) {
             if (QFile::remove(fi.absoluteFilePath()))
                 Logger::write(QStringLiteral("I"),

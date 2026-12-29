@@ -726,7 +726,7 @@ Item {
                             spacing: Theme.px(3)
 
                             Text {
-                                text: qsTr("局域网 HTTP/JSON 服务")
+                                text: qsTr("HTTP/JSON 开放服务")
                                 color: Theme.text
                                 font.pixelSize: Theme.px(13)
                             }
@@ -780,7 +780,7 @@ Item {
                         Text {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            text: qsTr("修改后立即重启服务")
+                            text: qsTr("本机修改后立即生效")
                             color: Theme.faint
                             font.pixelSize: Theme.px(10)
                         }
@@ -830,7 +830,7 @@ Item {
                             font.pixelSize: Theme.px(12)
                             background: null
                             padding: 0
-                            placeholderText: qsTr("访问令牌（可选，X-Furui-Token）")
+                            placeholderText: qsTr("访问令牌（局域网模式必填，X-Furui-Token）")
                             placeholderTextColor: Theme.sub
                             verticalAlignment: TextInput.AlignVCenter
                             selectByMouse: true
@@ -839,10 +839,45 @@ Item {
                         }
                     }
 
+                    Item {
+                        width: parent.width
+                        height: Math.max(lanLabels.height, lanSwitch.height)
+                        visible: Settings.apiEnabled
+
+                        Column {
+                            id: lanLabels
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - Theme.px(70)
+                            spacing: Theme.px(3)
+
+                            Text {
+                                text: qsTr("允许局域网设备访问")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(13)
+                            }
+                            Text {
+                                width: parent.width
+                                text: qsTr("关闭时只监听 127.0.0.1；开启后监听所有网卡并要求非本机携带令牌")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        CompSwitch {
+                            id: lanSwitch
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: Settings.apiLanAccess
+                            onToggled: Settings.apiLanAccess = checked
+                        }
+                    }
+
                     Text {
                         width: parent.width
                         visible: Settings.apiEnabled
-                        text: qsTr("局域网设备可直接访问；令牌留空则不鉴权，设置后非本机访问需携带")
+                        text: qsTr("开启局域网后非本机访问必须携带令牌（留空会自动生成）；本机回环工具可直接调用")
                         color: Theme.faint
                         font.pixelSize: Theme.px(10)
                         wrapMode: Text.Wrap
