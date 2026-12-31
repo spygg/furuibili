@@ -51,10 +51,13 @@ public final class FeedbackHelper {
     /** 优先用登记的 Activity；拿不到再退到传入 Context 本身。 */
     private static Activity resolveActivity(Context ctx) {
         Activity a = sActivity.get();
-        if (a != null && !a.isFinishing())
+        if (a != null && !a.isFinishing() && !a.isDestroyed())
             return a;
-        if (ctx instanceof Activity)
-            return (Activity) ctx;
+        if (ctx instanceof Activity) {
+            Activity fromCtx = (Activity) ctx;
+            if (!fromCtx.isFinishing() && !fromCtx.isDestroyed())
+                return fromCtx;
+        }
         return null;
     }
 
@@ -64,6 +67,8 @@ public final class FeedbackHelper {
 
     /** 打开系统相册（可多选），结果由 FuruiActivity.onActivityResult 转回来。 */
     public static void pickPhotos(Context ctx, String feedbackDir) {
+        if (ctx == null)
+            return;
         sFeedbackDir = feedbackDir;
         Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
         pick.setType("image/*");
@@ -126,7 +131,11 @@ public final class FeedbackHelper {
                     if (path != null)
                         copied.add(path);
                 }
-                onPhotosPicked(copied.toArray(new String[0]));
+                try {
+                    onPhotosPicked(copied.toArray(new String[0]));
+                } catch (Throwable t) {
+                    android.util.Log.w("FeedbackHelper", "native onPhotosPicked failed", t);
+                }
             }
         }, "feedback-photo-copy").start();
     }
@@ -167,6 +176,8 @@ public final class FeedbackHelper {
                 out.write(head, 0, headLen);
             byte[] buf = new byte[8192];
             while ((n = in.read(buf)) != -1) {
+                if (n <= 0)
+                    continue;
                 total += n;
                 if (total > MAX_IMAGE_BYTES) {
                     out.close();
@@ -196,6 +207,8 @@ public final class FeedbackHelper {
 
     /** 把正文、收件人、照片/日志附件交给系统邮件应用，返回是否找到了可用应用。 */
     public static boolean sendEmail(Context ctx, String subject, String body, String[] paths) {
+        if (ctx == null)
+            return false;
         try {
             final String authority = ctx.getPackageName() + ".qtprovider";
             Intent intent = new Intent(Intent.ACTION_SEND_MULTIPLE);
@@ -215,7 +228,12 @@ public final class FeedbackHelper {
                     File file = new File(path);
                     if (!file.exists() || file.length() == 0)
                         continue;
-                    attachments.add(FileProvider.getUriForFile(ctx, authority, file));
+                    try {
+                        attachments.add(FileProvider.getUriForFile(ctx, authority, file));
+                    } catch (Exception e) {
+                        // 单个附件不在 FileProvider 根目录内时跳过它，不拖垮整封邮件
+                        android.util.Log.w("FeedbackHelper", "跳过无法共享的附件: " + path, e);
+                    }
                 }
             }
             if (!attachments.isEmpty())
@@ -232,6 +250,7 @@ public final class FeedbackHelper {
                 return false;
 
             Intent chooser = Intent.createChooser(intent, "选择邮件应用");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             Activity act = resolveActivity(ctx);
             if (act != null) {
                 act.startActivity(chooser);

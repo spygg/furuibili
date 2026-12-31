@@ -83,6 +83,24 @@ void TrayController::ensureTray()
 
     m_tray = new QSystemTrayIcon(makeTrayIcon(), this);
     m_tray->setContextMenu(m_menu);
+    // 静态单例不能把托盘菜单/QSystemTrayIcon 留到 QCoreApplication 销毁之后，
+    // 退出前主动释放并断开指针，避免托盘 QMenu 泄漏或析构顺序崩溃。
+    if (QCoreApplication::instance()) {
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this,
+                [this] {
+                    if (m_tray) {
+                        m_tray->hide();
+                        m_tray->setContextMenu(nullptr);
+                        delete m_tray;
+                        m_tray = nullptr;
+                    }
+                    delete m_menu;
+                    m_menu = nullptr;
+                    m_showAction = nullptr;
+                    m_toggleAction = nullptr;
+                },
+                Qt::DirectConnection);
+    }
     // 左键单击 = 显示主界面，与主流播放器一致
     connect(m_tray, &QSystemTrayIcon::activated, this,
             [this](QSystemTrayIcon::ActivationReason reason) {

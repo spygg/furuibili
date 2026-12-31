@@ -59,6 +59,17 @@ FeedbackManager::FeedbackManager(QObject *parent)
         for (const QString &name : stale)
             d.remove(name);
     }
+    // 上次进程留下的日志快照可能含隐私，启动时一并清掉
+    QDir temp(QStandardPaths::writableLocation(QStandardPaths::TempLocation));
+    for (const QString &name : temp.entryList(QStringList{QStringLiteral("furui-feedback-log-*.txt")},
+                                              QDir::Files))
+        temp.remove(name);
+}
+
+FeedbackManager::~FeedbackManager()
+{
+    if (!m_logFile.isEmpty())
+        QFile::remove(m_logFile);
 }
 
 QStringList FeedbackManager::photos() const
@@ -168,7 +179,7 @@ QString FeedbackManager::deviceLabel() const
     return QStringLiteral("%1 / %2").arg(QSysInfo::productType(), QSysInfo::productVersion());
 }
 
-QString FeedbackManager::prepareLog() const
+QString FeedbackManager::prepareLog()
 {
     Logger *log = Logger::instance();
     QByteArray tail = log->fileTail(kLogTailBytes);
@@ -227,7 +238,7 @@ bool FeedbackManager::send(const QString &body, bool includeLog)
         const QString logFile = prepareLog();
         if (!logFile.isEmpty()) {
             attachments.append(logFile);
-            fullText += QStringLiteral("\n附件：最近运行日志（furui-feedback-log.txt）");
+            fullText += QStringLiteral("\n附件：最近运行日志（%1）").arg(QFileInfo(logFile).fileName());
         } else {
             fullText += QStringLiteral("\n（当前没有可发送的日志）");
         }
@@ -243,8 +254,19 @@ bool FeedbackManager::send(const QString &body, bool includeLog)
     // 构造 Java String[]，把本地路径交给 Java 侧做 FileProvider 转换
     QJniEnvironment jniEnv;
     JNIEnv *jni = jniEnv.jniEnv();
-    jobjectArray arr = jni->NewObjectArray(
-        jsize(attachments.size()), jni->FindClass("java/lang/String"), nullptr);
+    jclass stringClass = jni->FindClass("java/lang/String");
+    if (!stringClass) {
+        jniEnv.checkAndClearExceptions();
+        emit statusMessage(QStringLiteral("无法发送：系统 JNI 初始化失败"));
+        return false;
+    }
+    jobjectArray arr = jni->NewObjectArray(jsize(attachments.size()), stringClass, nullptr);
+    jni->DeleteLocalRef(stringClass);
+    if (!arr) {
+        jniEnv.checkAndClearExceptions();
+        emit statusMessage(QStringLiteral("无法发送：系统 JNI 初始化失败"));
+        return false;
+    }
     for (int i = 0; i < attachments.size(); ++i) {
         const QJniObject s = QJniObject::fromString(attachments.at(i));
         jni->SetObjectArrayElement(arr, i, s.object<jstring>());

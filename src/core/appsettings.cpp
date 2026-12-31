@@ -1,12 +1,14 @@
 #include "appsettings.h"
 
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QGuiApplication>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRandomGenerator>
 #include <QSettings>
 #include <QTimer>
 #include <QtMath>
@@ -47,7 +49,13 @@ AppSettings::AppSettings(QObject *parent)
     m_apiEnabled = s.value(QStringLiteral("api/enabled"), false).toBool();
     m_apiLanAccess = s.value(QStringLiteral("api/lanAccess"), false).toBool();
     m_apiPort = s.value(QStringLiteral("api/port"), 23330).toInt();
-    m_apiToken = s.value(QStringLiteral("api/token")).toString();
+    m_apiToken = s.value(QStringLiteral("api/token")).toString().trimmed();
+    if (m_apiEnabled && m_apiToken.isEmpty()) {
+        m_apiToken = QStringLiteral("%1%2")
+                         .arg(QRandomGenerator::global()->generate64(), 16, 16, QLatin1Char('0'))
+                         .arg(QRandomGenerator::global()->generate64(), 16, 16, QLatin1Char('0'));
+        s.setValue(QStringLiteral("api/token"), m_apiToken);
+    }
 
     m_autoCheckUpdate = s.value(QStringLiteral("update/autoCheck"), true).toBool();
     m_lastCheckAt = s.value(QStringLiteral("update/lastCheckAt")).toString();
@@ -58,6 +66,10 @@ AppSettings::AppSettings(QObject *parent)
     m_flushTimer->setSingleShot(true);
     m_flushTimer->setInterval(800);
     connect(m_flushTimer, &QTimer::timeout, this, &AppSettings::flushPendingJson);
+    // 退出/关窗前把尚未落盘的 JSON 数据刷进磁盘，避免最后 800ms 内的进度丢失
+    if (QCoreApplication::instance())
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
+                this, &AppSettings::flushPendingJson, Qt::DirectConnection);
 }
 
 AppSettings::~AppSettings()
@@ -67,7 +79,7 @@ AppSettings::~AppSettings()
 
 void AppSettings::flushPendingJson()
 {
-    if (m_pendingJson.isEmpty())
+    if (m_pendingJson.isEmpty() && m_pendingLists.isEmpty())
         return;
     if (m_flushTimer)
         m_flushTimer->stop();
@@ -82,6 +94,7 @@ void AppSettings::flushPendingJson()
         s.setValue(it.key(), QString::fromUtf8(
             QJsonDocument(QJsonArray::fromVariantList(it.value())).toJson(QJsonDocument::Compact)));
     }
+    s.sync();
 }
 
 void AppSettings::setAutoCheckUpdate(bool on)
@@ -116,6 +129,12 @@ void AppSettings::setApiEnabled(bool on)
     if (m_apiEnabled == on)
         return;
     m_apiEnabled = on;
+    if (on && m_apiToken.trimmed().isEmpty()) {
+        m_apiToken = QStringLiteral("%1%2")
+                         .arg(QRandomGenerator::global()->generate64(), 16, 16, QLatin1Char('0'))
+                         .arg(QRandomGenerator::global()->generate64(), 16, 16, QLatin1Char('0'));
+        QSettings().setValue(QStringLiteral("api/token"), m_apiToken);
+    }
     QSettings().setValue(QStringLiteral("api/enabled"), on);
     emit apiChanged();
 }
@@ -143,7 +162,7 @@ void AppSettings::setApiPort(int port)
 void AppSettings::setApiToken(const QString &token)
 {
     const QString t = token.trimmed();
-    if (m_apiToken == t)
+    if (t.isEmpty() || m_apiToken == t)
         return;
     m_apiToken = t;
     QSettings().setValue(QStringLiteral("api/token"), t);

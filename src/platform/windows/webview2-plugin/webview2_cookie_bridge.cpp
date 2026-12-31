@@ -153,11 +153,33 @@ void FuruiRegisterCookieManager(ICoreWebView2CookieManager *manager)
     ++g_cookieClearGeneration;
 }
 
+void FuruiUnregisterCookieManager(ICoreWebView2CookieManager *manager)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // 只有当前仍是同一个实例才清除；新 WebView 已经注册过时不能把新引用清掉
+    if (g_manager.Get() == manager) {
+        g_manager = nullptr;
+        std::lock_guard<std::mutex> cacheLock(g_cookieCacheMutex);
+        g_cookieCaches.clear();
+        g_cookieInFlight.clear();
+        ++g_cookieClearGeneration;
+    }
+}
+
 void FuruiRegisterWebViewController(ICoreWebView2Controller *controller, HWND parent)
 {
     std::lock_guard<std::mutex> lock(g_controllerMutex);
     g_controller = controller;
     g_parentHwnd = parent;
+}
+
+void FuruiUnregisterWebViewController(ICoreWebView2Controller *controller)
+{
+    std::lock_guard<std::mutex> lock(g_controllerMutex);
+    if (g_controller.Get() == controller) {
+        g_controller = nullptr;
+        g_parentHwnd = nullptr;
+    }
 }
 
 void FuruiSetLoginVeilMode(bool on)

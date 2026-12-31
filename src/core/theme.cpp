@@ -143,8 +143,18 @@ void Theme::updateWatch()
 
 void Theme::refreshSystemDark()
 {
-    const bool dark = detectSystemDark();
-    // 赋值必须在 return 之前：先 return 再赋值会让「跟随系统」只在启动时生效
+#if (defined(Q_OS_MACOS) || defined(Q_OS_MAC) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)))
+    // 这些平台的探测要 spawn 外部进程，放到异步 QProcess 里，绝不阻塞 GUI 线程。
+    probeSystemDarkAsync();
+#else
+    applySystemDark(detectSystemDark());
+#endif
+}
+
+void Theme::applySystemDark(bool dark)
+{
+    // 无论状态是否变化都要重算 watch：模式切换/首轮探测后定时器启停依赖这里。
+    updateWatch();
     if (dark == m_systemDark)
         return;
     m_systemDark = dark;
@@ -153,7 +163,86 @@ void Theme::refreshSystemDark()
         applyPalette();
         emit paletteChanged();
     }
-    updateWatch();
+}
+
+void Theme::probeSystemDarkAsync()
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    const Qt::ColorScheme scheme = QGuiApplication::styleHints()->colorScheme();
+    if (scheme != Qt::ColorScheme::Unknown) {
+        applySystemDark(scheme == Qt::ColorScheme::Dark);
+        return;
+    }
+#endif
+#if (defined(Q_OS_MACOS) || defined(Q_OS_MAC) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)))
+    if (m_probe) {
+        m_probe->disconnect(this);
+        m_probe->kill();
+        m_probe->deleteLater();
+        m_probe = nullptr;
+    }
+    auto *proc = new QProcess(this);
+    m_probe = proc;
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        proc->deleteLater();
+        if (m_probe == proc)
+            m_probe = nullptr;
+    });
+#if defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc](int, QProcess::ExitStatus) {
+                const bool dark = QString::fromUtf8(proc->readAllStandardOutput())
+                                      .contains(QStringLiteral("Dark"));
+                proc->deleteLater();
+                if (m_probe == proc)
+                    m_probe = nullptr;
+                applySystemDark(dark);
+            });
+    proc->start(QStringLiteral("defaults"), {QStringLiteral("read"), QStringLiteral("-g"),
+                                             QStringLiteral("AppleInterfaceStyle")});
+#else
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc](int, QProcess::ExitStatus) {
+                const QString scheme = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+                if (scheme.contains(QStringLiteral("dark"), Qt::CaseInsensitive)
+                    || scheme.contains(QStringLiteral("light"), Qt::CaseInsensitive)) {
+                    const bool dark = scheme.contains(QStringLiteral("dark"), Qt::CaseInsensitive);
+                    proc->deleteLater();
+                    if (m_probe == proc)
+                        m_probe = nullptr;
+                    applySystemDark(dark);
+                    return;
+                }
+                const QString gtkTheme = qEnvironmentVariable("GTK_THEME").toLower();
+                if (!gtkTheme.isEmpty()) {
+                    const bool dark = gtkTheme.contains(QStringLiteral("dark"));
+                    proc->deleteLater();
+                    if (m_probe == proc)
+                        m_probe = nullptr;
+                    applySystemDark(dark);
+                    return;
+                }
+                // 第一轮没拿到明确答案：复用同一个 QProcess 再查 gtk-theme。
+                proc->disconnect(this);
+                connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                        [this, proc](int, QProcess::ExitStatus) {
+                            const bool dark = QString::fromUtf8(proc->readAllStandardOutput())
+                                                  .toLower()
+                                                  .contains(QStringLiteral("dark"));
+                            proc->deleteLater();
+                            if (m_probe == proc)
+                                m_probe = nullptr;
+                            applySystemDark(dark);
+                        });
+                proc->start(QStringLiteral("gsettings"),
+                            {QStringLiteral("get"), QStringLiteral("org.gnome.desktop.interface"),
+                             QStringLiteral("gtk-theme")});
+            });
+    proc->start(QStringLiteral("gsettings"),
+                {QStringLiteral("get"), QStringLiteral("org.gnome.desktop.interface"),
+                 QStringLiteral("color-scheme")});
+#endif
+#endif
 }
 
 bool Theme::systemThemeSupported() const

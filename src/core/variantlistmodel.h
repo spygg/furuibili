@@ -3,6 +3,7 @@
 #include <QAbstractListModel>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
 // 一个通用的 "地图列表" 模型：数据以 QVariantMap 存放，
 // roleNames 由 items 的 key 推导，QML 里可直接写 model.title / model.cover。
@@ -38,11 +39,11 @@ signals:
     void countChanged();
 
 private:
-    void rebuildRoles(const QVariantList &items); // 清空并按所有行的 key 重建
+    void rebuildRoles(const QVector<QVariantMap> &items); // 清空并按所有行的 key 重建
     // 追加新出现的 key；返回 true 表示角色表有变化（调用方需要通知视图重新取值）
-    bool mergeRoles(const QVariantList &items);
+    bool mergeRoles(const QVector<QVariantMap> &items);
 
-    QVariantList m_items;
+    QVector<QVariantMap> m_items;
     QHash<int, QByteArray> m_roles;
     QHash<QByteArray, int> m_roleIds;
     int m_nextRoleId = Qt::UserRole + 1;

@@ -86,7 +86,8 @@ Item {
                 MouseArea {
                     id: mouse
                     anchors.fill: parent
-                    onClicked: list.loadMore()
+                    enabled: !list.loading
+                    onClicked: if (!list.loading) list.loadMore()
                 }
             }
         }

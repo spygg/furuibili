@@ -58,11 +58,12 @@ bool probeWritableDir(const QString &dir)
 class MergeRunnable : public QRunnable
 {
 public:
-    MergeRunnable(QObject *context, QString id, QString video, QString audio,
+    MergeRunnable(QObject *context, QString id, quint64 token, QString video, QString audio,
                   QString tempOutput, QString finalOutput,
                   std::shared_ptr<std::atomic_bool> cancelFlag)
-        : m_context(context)
+        : m_context(context) // 在 GUI 线程创建时立刻构造 QPointer，不在后台延迟构造
         , m_id(std::move(id))
+        , m_token(token)
         , m_video(std::move(video))
         , m_audio(std::move(audio))
         , m_tempOutput(std::move(tempOutput))
@@ -80,24 +81,26 @@ public:
         // 注意：QRunnable 是 autoDelete，run() 返回后即销毁，lambda 只能按值捕获。
         // context 用 QPointer 兜住「合并还没结束用户就退出程序」的情况：
         // 管理器销毁后指针自动置空，迟到的回调变成空操作，而不是往野指针上投事件。
-        QPointer<QObject> context = m_context;
-        const QString id = m_id;
-        const QString output = m_output;
+        const QPointer<QObject> context = m_context;
         if (!context)
             return;
+        const QString id = m_id;
+        const quint64 token = m_token;
+        const QString output = m_output;
         QMetaObject::invokeMethod(context.data(),
-                                  [context, id, output, ok = result.ok, error = result.error] {
+                                  [context, id, token, output, ok = result.ok, error = result.error] {
                                       if (!context)
                                           return;
                                       if (auto *self = qobject_cast<DownloadManager *>(context.data()))
-                                          self->onMergeFinished(id, output, ok, error);
+                                          self->onMergeFinished(id, token, output, ok, error);
                                   },
                                   Qt::QueuedConnection);
     }
 
 private:
-    QObject *m_context;
+    QPointer<QObject> m_context;
     QString m_id;
+    quint64 m_token = 0;
     QString m_video;
     QString m_audio;
     QString m_tempOutput;
@@ -350,6 +353,17 @@ QString DownloadManager::sanitize(const QString &name)
     return s;
 }
 
+QString DownloadManager::baseFileName(const QString &title, const QString &bvid) const
+{
+    const QString suffix = QStringLiteral(" [%1]").arg(bvid);
+    QString name = sanitize(title);
+    // 保留尾部 BV 号完整，超长标题截标题而不是截掉 BV（scanSaved 依赖该格式）。
+    const int maxTitle = qMax(1, 78 - suffix.size());
+    if (name.size() > maxTitle)
+        name = name.left(maxTitle);
+    return name + suffix;
+}
+
 QString DownloadManager::uniqueFilePath(const QString &dir, const QString &base,
                                         const QString &excludeId) const
 {
@@ -431,7 +445,7 @@ void DownloadManager::enqueue(const QVariantMap &video, int qn)
             emit saveDirChanged();
         }
     }
-    task.file = uniqueFilePath(m_saveDir, sanitize(QStringLiteral("%1 [%2]").arg(task.title, bvid)));
+    task.file = uniqueFilePath(m_saveDir, baseFileName(task.title, bvid));
 
     m_items.append(task);
     rebuildModel();
@@ -518,12 +532,20 @@ void DownloadManager::cancel(int row)
         it.value()->store(true);
     const QString part = m_items.at(at).partPath();
     const QString audioPart = m_items.at(at).audioPartPath();
-    const QString tmpOut = m_items.at(at).file + QStringLiteral(".merge.tmp");
+    QString tmpOut = m_items.at(at).mergeTmp;
+    if (tmpOut.isEmpty()) {
+        const quint64 token = m_mergeTokens.value(id);
+        if (token > 0)
+            tmpOut = m_items.at(at).file + QStringLiteral(".merge-%1.tmp").arg(token);
+    }
     stopTask(id);
+    m_mergeCancels.remove(id);
+    m_mergeTokens.remove(id);
     m_items.removeAt(at);
     QFile::remove(part);
     QFile::remove(audioPart);
-    QFile::remove(tmpOut);
+    if (!tmpOut.isEmpty())
+        QFile::remove(tmpOut);
     rebuildModel();
     save();
     startNext();
@@ -660,8 +682,12 @@ void DownloadManager::startTask(const QString &id)
 void DownloadManager::resolveMeta(const QString &id)
 {
     const int at = rowOf(id);
-    if (at < 0 || !m_client)
+    if (at < 0)
         return;
+    if (!m_client) {
+        failTask(id, QStringLiteral("客户端未就绪，无法解析视频信息"));
+        return;
+    }
 
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("bvid"), m_items.at(at).bvid);
@@ -672,7 +698,8 @@ void DownloadManager::resolveMeta(const QString &id)
     QNetworkReply *reply = m_nam->get(request);
     m_replies.insert(id, reply); // 注册以便暂停/取消时能 abort
     connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
-        m_replies.remove(id);
+        if (m_replies.value(id) == reply)
+            m_replies.remove(id);
         reply->deleteLater();
         const int at = rowOf(id);
         if (at < 0 || m_items.at(at).state != QLatin1String("downloading"))
@@ -682,11 +709,15 @@ void DownloadManager::resolveMeta(const QString &id)
         const QJsonObject doc = QJsonDocument::fromJson(body).object();
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         const QJsonArray pages = data.value(QStringLiteral("pages")).toArray();
+        const int apiCode = doc.value(QStringLiteral("code")).toInt();
 
-        if (reply->error() != QNetworkReply::NoError || pages.isEmpty()) {
-            failTask(id, reply->error() == QNetworkReply::NoError
-                            ? QStringLiteral("拿不到视频分P信息")
-                            : reply->errorString());
+        if (reply->error() != QNetworkReply::NoError) {
+            failTask(id, reply->errorString());
+            return;
+        }
+        if (apiCode != 0 || pages.isEmpty()) {
+            failTask(id, apiCode != 0 ? QStringLiteral("接口返回异常（code=%1）").arg(apiCode)
+                                      : QStringLiteral("拿不到视频分P信息"));
             return;
         }
 
@@ -707,8 +738,7 @@ void DownloadManager::resolveMeta(const QString &id)
         QDir().mkpath(m_saveDir);
         // 标题到位后重算文件名（此时还没开始写 .part，改名是安全的）
         if (task.file.isEmpty() || !QFile::exists(task.partPath()))
-            task.file = uniqueFilePath(m_saveDir, sanitize(QStringLiteral("%1 [%2]")
-                                                               .arg(task.title, task.bvid)), task.id);
+            task.file = uniqueFilePath(m_saveDir, baseFileName(task.title, task.bvid), task.id);
         refresh(task.id);
         resolveSegments(task.id);
     });
@@ -717,8 +747,12 @@ void DownloadManager::resolveMeta(const QString &id)
 void DownloadManager::resolveSegments(const QString &id, int fnval)
 {
     const int at = rowOf(id);
-    if (at < 0 || !m_client)
+    if (at < 0)
         return;
+    if (!m_client) {
+        failTask(id, QStringLiteral("客户端未就绪，无法解析播放地址"));
+        return;
+    }
     // 有 FFmpeg 就先要 DASH 双轨（高码率档只有 DASH），否则直接走单文件。
     if (fnval == 0)
         fnval = FfmpegMuxer::available() ? 16 : 1;
@@ -741,7 +775,8 @@ void DownloadManager::resolveSegments(const QString &id, int fnval)
     m_replies.insert(id, reply); // 注册以便暂停/取消时能 abort
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, id, qn = snapshot.qn, fnval] {
-        m_replies.remove(id);
+        if (m_replies.value(id) == reply)
+            m_replies.remove(id);
         reply->deleteLater();
         const int at = rowOf(id);
         if (at < 0 || m_items.at(at).state != QLatin1String("downloading"))
@@ -778,6 +813,21 @@ void DownloadManager::resolveSegments(const QString &id, int fnval)
         }
 
         Task &task = m_items[at];
+        const bool wasDash = task.dash;
+        task.dash = false;
+        task.videoDone = false;
+        task.audioUrl.clear();
+        task.audioSize = 0;
+        task.audioReceived = 0;
+        task.audioDone = false;
+        task.merging = false;
+        task.mergeTmp.clear();
+        m_mergeTokens.remove(id);
+        if (wasDash) {
+            // 之前是 DASH 轨，.part 是纯视频流而不是单文件 MP4，不能接着当 durl 续传
+            QFile::remove(task.partPath());
+            QFile::remove(task.audioPartPath());
+        }
         task.segments.clear();
         task.segSizes.clear();
         task.segIndex = 0;
@@ -914,14 +964,24 @@ bool DownloadManager::resolveDash(const QString &id, const QJsonObject &data, in
     Task &task = m_items[at];
     const bool wasDash = task.dash;
     const qint64 audioPartSize = QFileInfo(task.audioPartPath()).size();
+    const bool prevVideoDone = task.videoDone;
+    const bool prevAudioDone = task.audioDone;
 
+    if (!wasDash) {
+        task.videoDone = false;
+        task.audioDone = false;
+        task.merging = false;
+        task.mergeTmp.clear();
+        m_mergeTokens.remove(id);
+    }
     task.dash = true;
     task.segments = QStringList{pickUrl(bestVideo)};
     task.segSizes = QVector<qint64>{estimate(bestVideo)};
     task.audioUrl = pickUrl(bestAudio);
     task.audioSize = estimate(bestAudio);
-    task.audioReceived = (wasDash && task.audioSize > 0) ? audioPartSize : 0;
-    task.audioDone = false;
+    task.audioReceived = 0;
+    task.audioDone = wasDash && prevAudioDone;
+    task.videoDone = wasDash && prevVideoDone;
     task.segIndex = 0;
     task.segReceived = 0;
     task.doneBefore = 0;
@@ -941,11 +1001,16 @@ bool DownloadManager::resolveDash(const QString &id, const QJsonObject &data, in
     task.qn = chosenQn;
     task.total = task.segSizes.first() + task.audioSize;
 
-    // 断点续传：按已有 .part 体积定位视频轨偏移
+    // 断点续传：按已有 .part 体积定位视频/音频轨偏移与阶段
     const qint64 partSize = QFileInfo(task.partPath()).size();
-    if (partSize > 0 && wasDash) {
+    if (wasDash) {
+        if (task.videoDone && partSize <= 0)
+            task.videoDone = false;
+        if (task.audioDone && audioPartSize <= 0)
+            task.audioDone = false;
         task.segReceived = partSize;
-        task.received = partSize + task.audioReceived;
+        task.audioReceived = audioPartSize;
+        task.received = partSize + audioPartSize;
     } else {
         // 单文件链路留下的 .part 是完整 MP4，不能当视频轨续传
         if (partSize > 0)
@@ -953,6 +1018,8 @@ bool DownloadManager::resolveDash(const QString &id, const QJsonObject &data, in
         if (audioPartSize > 0)
             QFile::remove(task.audioPartPath());
         task.audioReceived = 0;
+        task.videoDone = false;
+        task.audioDone = false;
         task.received = 0;
     }
 
@@ -960,6 +1027,15 @@ bool DownloadManager::resolveDash(const QString &id, const QJsonObject &data, in
                   QStringLiteral("[download] DASH 就绪：%1 视频 qn=%2 音频 %3 bps")
                       .arg(id).arg(chosenQn).arg(bestAudioBw));
     refresh(id);
+    if (task.videoDone && task.audioDone) {
+        // 上次两轨都下完但合并未完成（或中断）：直接重新合并
+        mergeDash(id);
+        return true;
+    }
+    if (task.videoDone) {
+        fetchAudio(id);
+        return true;
+    }
     fetchSegment(id);
     return true;
 }
@@ -1005,39 +1081,65 @@ void DownloadManager::fetchSegment(const QString &id)
     task.codeChecked = false;
 
     QNetworkReply *reply = m_nam->get(request);
+    reply->setReadBufferSize(64 * 1024);
     m_replies.insert(id, reply);
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply, id] {
+    auto consume = [this, reply, id] {
         const int row = rowOf(id);
-        QFile *file = m_files.value(id);
-        if (row < 0 || !file)
+        QFile *f = m_files.value(id);
+        if (row < 0 || !f || m_items.at(row).state != QLatin1String("downloading"))
             return;
         Task &t = m_items[row];
 
         if (!t.codeChecked) {
-            t.codeChecked = true;
             const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (code == 416)
+                return; // 交给 finished 的 416 分支处理
+            if (code != 200 && code != 206) {
+                reply->setProperty("furui_http_error",
+                                   QStringLiteral("HTTP %1").arg(code > 0 ? code : 0));
+                reply->abort();
+                return;
+            }
+            t.codeChecked = true;
             // 服务器忽略 Range 返回 200：当前分段从头写，之前的段保持不动
             if (code == 200 && t.segReceived > 0)
                 t.segReceived = 0;
             const qint64 offset = t.doneBefore + t.segReceived;
-            if (offset == 0)
-                file->resize(0);
-            if (!file->seek(offset)) {
-                failTask(id, QStringLiteral("定位写入位置失败"));
+            if (offset == 0 || code == 200) {
+                if (!f->resize(offset)) {
+                    reply->setProperty("furui_io_error",
+                                       QStringLiteral("准备写入文件失败：%1").arg(f->errorString()));
+                    reply->abort();
+                    return;
+                }
+            }
+            if (!f->seek(offset)) {
+                reply->setProperty("furui_io_error",
+                                   QStringLiteral("定位写入位置失败：%1").arg(f->errorString()));
+                reply->abort();
                 return;
             }
         }
 
-        const QByteArray chunk = reply->readAll();
-        if (chunk.isEmpty())
-            return;
-        file->write(chunk);
-        t.segReceived += chunk.size();
-        t.received = t.doneBefore + t.segReceived;
-    });
+        while (reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(64 * 1024);
+            if (chunk.isEmpty())
+                break;
+            if (f->write(chunk) != chunk.size()) {
+                reply->setProperty("furui_io_error",
+                                   QStringLiteral("写入文件失败：%1").arg(f->errorString()));
+                reply->abort();
+                return;
+            }
+            t.segReceived += chunk.size();
+            t.received = t.doneBefore + t.segReceived;
+        }
+    };
+    connect(reply, &QNetworkReply::readyRead, this, consume);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
-        m_replies.remove(id);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id, consume] {
+        if (m_replies.value(id) == reply)
+            m_replies.remove(id);
         reply->deleteLater();
 
         const int row = rowOf(id);
@@ -1069,15 +1171,38 @@ void DownloadManager::fetchSegment(const QString &id)
             return;
         }
 
+        const QString httpErr = reply->property("furui_http_error").toString();
+        const QString ioErr = reply->property("furui_io_error").toString();
+        if (!httpErr.isEmpty() || !ioErr.isEmpty()) {
+            failTask(id, !httpErr.isEmpty() ? httpErr : ioErr);
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             failTask(id, reply->errorString());
             return;
         }
+        if (reply->bytesAvailable() > 0)
+            consume();
+        if (!reply->property("furui_io_error").toString().isEmpty()) {
+            failTask(id, reply->property("furui_io_error").toString());
+            return;
+        }
+        if (httpCode != 200 && httpCode != 206) {
+            failTask(id, QStringLiteral("HTTP %1").arg(httpCode > 0 ? httpCode : 0));
+            return;
+        }
 
-        if (QFile *file = m_files.value(id)) {
-            file->flush();
-            file->close();
-            delete file;
+        if (QFile *f = m_files.value(id)) {
+            if (!f->flush()) {
+                const QString reason = f->errorString();
+                f->close();
+                delete f;
+                m_files.remove(id);
+                failTask(id, QStringLiteral("写入文件失败：%1").arg(reason));
+                return;
+            }
+            f->close();
+            delete f;
             m_files.remove(id);
         }
 
@@ -1110,13 +1235,22 @@ void DownloadManager::onSegmentFinished(const QString &id)
 
     const QString part = task.partPath();
     const qint64 partSize = QFileInfo(part).size();
-    if (task.dash && !task.audioDone) {
+    if (task.dash) {
         // 视频轨已写完，接着下载音频轨；DASH 的 total 含两路，不能在这里校验。
         if (partSize <= 0) {
             failTask(id, QStringLiteral("视频轨为空"));
             return;
         }
-        fetchAudio(id);
+        task.videoDone = true;
+        task.received = partSize + task.audioReceived;
+        refresh(id);
+        save(); // 立即持久化阶段标记，避免重启后把已完成的视频轨当成半截重下
+        if (!task.audioDone) {
+            fetchAudio(id);
+            return;
+        }
+        // 两轨都已完成：进入后台合并
+        mergeDash(id);
         return;
     }
     if (task.total > 0 && partSize < task.total) {
@@ -1124,6 +1258,13 @@ void DownloadManager::onSegmentFinished(const QString &id)
         failTask(id, QStringLiteral("文件不完整（%1 / %2），可点重试续传")
                          .arg(sizeText(partSize), sizeText(task.total)));
         return;
+    }
+    if (task.total > 0 && partSize > task.total) {
+        // 去掉历史重复追加的尾巴，保留期望长度
+        QFile trim(part);
+        if (trim.open(QIODevice::ReadWrite) && trim.size() > task.total)
+            trim.resize(task.total);
+        trim.close();
     }
 
     QFile::remove(task.file);
@@ -1183,37 +1324,63 @@ void DownloadManager::fetchAudio(const QString &id)
     task.codeChecked = false; // 复用它记录音频请求的 HTTP 状态是否已检查
 
     QNetworkReply *reply = m_nam->get(request);
+    reply->setReadBufferSize(64 * 1024);
     m_replies.insert(id, reply);
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply, id] {
+    auto consume = [this, reply, id] {
         const int row = rowOf(id);
-        QFile *file = m_files.value(id);
-        if (row < 0 || !file)
+        QFile *f = m_files.value(id);
+        if (row < 0 || !f || m_items.at(row).state != QLatin1String("downloading"))
             return;
         Task &t = m_items[row];
 
         if (!t.codeChecked) {
-            t.codeChecked = true;
             const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (code == 416)
+                return; // 交给 finished 的 416 分支处理
+            if (code != 200 && code != 206) {
+                reply->setProperty("furui_http_error",
+                                   QStringLiteral("HTTP %1").arg(code > 0 ? code : 0));
+                reply->abort();
+                return;
+            }
+            t.codeChecked = true;
             if (code == 200 && t.audioReceived > 0)
                 t.audioReceived = 0; // 服务器忽略 Range
-            if (t.audioReceived == 0)
-                file->resize(0);
-            if (!file->seek(t.audioReceived)) {
-                failTask(id, QStringLiteral("定位音频写入位置失败"));
+            if (t.audioReceived == 0 || code == 200) {
+                if (!f->resize(t.audioReceived)) {
+                    reply->setProperty("furui_io_error",
+                                       QStringLiteral("准备写入音频文件失败：%1").arg(f->errorString()));
+                    reply->abort();
+                    return;
+                }
+            }
+            if (!f->seek(t.audioReceived)) {
+                reply->setProperty("furui_io_error",
+                                   QStringLiteral("定位音频写入位置失败：%1").arg(f->errorString()));
+                reply->abort();
                 return;
             }
         }
 
-        const QByteArray chunk = reply->readAll();
-        if (chunk.isEmpty())
-            return;
-        file->write(chunk);
-        t.audioReceived += chunk.size();
-        t.received = t.doneBefore + t.segReceived + t.audioReceived;
-    });
+        while (reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(64 * 1024);
+            if (chunk.isEmpty())
+                break;
+            if (f->write(chunk) != chunk.size()) {
+                reply->setProperty("furui_io_error",
+                                   QStringLiteral("写入音频文件失败：%1").arg(f->errorString()));
+                reply->abort();
+                return;
+            }
+            t.audioReceived += chunk.size();
+            t.received = t.doneBefore + t.segReceived + t.audioReceived;
+        }
+    };
+    connect(reply, &QNetworkReply::readyRead, this, consume);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
-        m_replies.remove(id);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id, consume] {
+        if (m_replies.value(id) == reply)
+            m_replies.remove(id);
         reply->deleteLater();
         const int row = rowOf(id);
         if (row < 0)
@@ -1231,15 +1398,42 @@ void DownloadManager::fetchAudio(const QString &id)
             t.audioDone = true;
             t.received = t.doneBefore + t.segReceived + t.audioReceived;
             refresh(id);
+            save();
+            if (!t.videoDone) {
+                fetchSegment(id);
+                return;
+            }
             mergeDash(id);
+            return;
+        }
+        const QString httpErr = reply->property("furui_http_error").toString();
+        const QString ioErr = reply->property("furui_io_error").toString();
+        if (!httpErr.isEmpty() || !ioErr.isEmpty()) {
+            failTask(id, !httpErr.isEmpty() ? httpErr : ioErr);
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
             failTask(id, reply->errorString());
             return;
         }
+        if (reply->bytesAvailable() > 0)
+            consume();
+        if (!reply->property("furui_io_error").toString().isEmpty()) {
+            failTask(id, reply->property("furui_io_error").toString());
+            return;
+        }
+        if (httpCode != 200 && httpCode != 206) {
+            failTask(id, QStringLiteral("HTTP %1").arg(httpCode > 0 ? httpCode : 0));
+            return;
+        }
         if (QFile *f = m_files.take(id)) {
-            f->flush();
+            if (!f->flush()) {
+                const QString reason = f->errorString();
+                f->close();
+                delete f;
+                failTask(id, QStringLiteral("写入音频文件失败：%1").arg(reason));
+                return;
+            }
             f->close();
             delete f;
         }
@@ -1247,6 +1441,11 @@ void DownloadManager::fetchAudio(const QString &id)
         t.audioDone = true;
         t.received = t.doneBefore + t.segReceived + t.audioReceived;
         refresh(id);
+        save(); // 立即持久化阶段标记，避免重启后重复下载音频轨
+        if (!t.videoDone) {
+            fetchSegment(id);
+            return;
+        }
         mergeDash(id);
     });
 }
@@ -1257,27 +1456,44 @@ void DownloadManager::mergeDash(const QString &id)
     if (at < 0)
         return;
     Task &task = m_items[at];
-    if (task.merging)
+    if (task.state != QLatin1String("downloading") || task.merging)
         return;
     task.merging = true;
     task.speed = 0;
+    const quint64 token = ++m_mergeSeq;
+    m_mergeTokens.insert(id, token);
+    // 合并先写到同目录的临时文件，成功后由 GUI 线程原子改名成最终文件；
+    // 每个 token 独立临时名，暂停后再继续不会与仍在退出的旧合并线程抢写同一路径。
+    const QString tempOut = task.file + QStringLiteral(".merge-%1.tmp").arg(token);
+    task.mergeTmp = tempOut;
     emit notify(QStringLiteral("正在合并音视频：%1").arg(QFileInfo(task.file).fileName()));
     Logger::write(QStringLiteral("D"),
-                  QStringLiteral("[download] 开始合并 %1").arg(task.file));
+                  QStringLiteral("[download] 开始合并 %1（token=%2）").arg(task.file).arg(token));
 
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
     m_mergeCancels.insert(id, cancelFlag);
-    const QString tempOut = task.file + QStringLiteral(".merge.tmp");
     QFile::remove(tempOut);
     refresh(id);
     // 专用受限线程池（最多 2 线程）避免挤占 QThreadPool::globalInstance()
     m_mergePool.start(new MergeRunnable(
-        this, id, task.partPath(), task.audioPartPath(), tempOut, task.file, cancelFlag));
+        this, id, token, task.partPath(), task.audioPartPath(), tempOut, task.file, cancelFlag));
 }
 
-void DownloadManager::onMergeFinished(const QString &id, const QString &output,
+void DownloadManager::onMergeFinished(const QString &id, quint64 token, const QString &output,
                                       bool ok, const QString &error)
 {
+    const QString tmpOut = output + QStringLiteral(".merge-%1.tmp").arg(token);
+    const int at = rowOf(id);
+    const bool sameMerge = at >= 0 && m_mergeTokens.value(id) == token
+                           && m_items.at(at).merging && m_items.at(at).mergeTmp == tmpOut;
+    if (!sameMerge) {
+        // 合并途中任务被取消/替换，或已有新一轮合并：只清理属于本次 token 的临时文件
+        if (m_mergeTokens.value(id) == token)
+            m_mergeTokens.remove(id);
+        QFile::remove(tmpOut);
+        return;
+    }
+    m_mergeTokens.remove(id);
     bool cancelRequested = false;
     auto it = m_mergeCancels.constFind(id);
     if (it != m_mergeCancels.constEnd()) {
@@ -1285,17 +1501,9 @@ void DownloadManager::onMergeFinished(const QString &id, const QString &output,
             cancelRequested = it.value()->load();
         m_mergeCancels.erase(it);
     }
-    const QString tmpOut = output + QStringLiteral(".merge.tmp");
-    const int at = rowOf(id);
-    if (at < 0) {
-        // 合并途中任务被取消：文件句柄在 MergeRunnable 返回前已关闭，这里再清一次分片与临时文件
-        QFile::remove(output + QStringLiteral(".part"));
-        QFile::remove(output + QStringLiteral(".audio.part"));
-        QFile::remove(tmpOut);
-        return;
-    }
     Task &task = m_items[at];
     task.merging = false;
+    task.mergeTmp.clear();
     if (task.state != QLatin1String("downloading") || cancelRequested) {
         // 期间被暂停：只丢弃本次合并临时产物，保留 .part 供用户点继续重跑合并
         QFile::remove(tmpOut);
@@ -1311,7 +1519,11 @@ void DownloadManager::onMergeFinished(const QString &id, const QString &output,
         return;
     }
 
-    QFile::remove(output);
+    if (QFileInfo::exists(output) && !QFile::remove(output)) {
+        QFile::remove(tmpOut);
+        failTask(id, QStringLiteral("无法覆盖旧文件，请检查目录权限"));
+        return;
+    }
     if (!QFile::rename(tmpOut, output)) {
         QFile::remove(tmpOut);
         failTask(id, QStringLiteral("合并结果落盘失败，请检查目录权限或剩余空间"));
@@ -1321,7 +1533,7 @@ void DownloadManager::onMergeFinished(const QString &id, const QString &output,
     QFile::remove(task.audioPartPath());
     task.state = QLatin1String("done");
     task.speed = 0;
-    task.received = QFileInfo(task.file).size();
+    task.received = QFileInfo(output).size();
     task.total = task.received;
     finishTask(id);
 }

@@ -102,7 +102,7 @@ AndroidInsets queryAndroidInsets(qreal dpr)
             t = sb.getField<jint>("top");
             r = sb.getField<jint>("right");
             b = sb.getField<jint>("bottom");
-            sbt = l; sbb = b; sbl = l; sbr = r;   // 诊断分量（下面统一除 dpr）
+            sbl = l; sbt = t; sbr = r; sbb = b;   // 诊断分量（下面统一除 dpr）
         }
         // Type.navigationBars() = 2：edge-to-edge 下 statusBars().bottom 恒为 0，
         // 而 targetSdk 35 起系统强制 edge-to-edge、Qt 不再让出导航栏高度，
@@ -392,16 +392,22 @@ void PlatformAdapter::querySurfaceOffset(QQuickWindow *window)
             : nullptr;
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        env->DeleteLocalRef(windowObj);
-        env->DeleteLocalRef(decorObj);
-        env->DeleteLocalRef(contentObj);
+        if (windowObj) env->DeleteLocalRef(windowObj);
+        if (decorObj) env->DeleteLocalRef(decorObj);
+        if (contentObj) env->DeleteLocalRef(contentObj);
+        return;
+    }
+    if (!windowObj || !decorObj || !contentObj) {
+        if (windowObj) env->DeleteLocalRef(windowObj);
+        if (decorObj) env->DeleteLocalRef(decorObj);
+        if (contentObj) env->DeleteLocalRef(contentObj);
         return;
     }
     jintArray loc = env->NewIntArray(2);
     if (loc) {
         const jint init[2] = { 0, 0 };
         env->SetIntArrayRegion(loc, 0, 2, init);
-        env->CallVoidMethod(contentObj ? contentObj : decorObj, locM, loc);
+        env->CallVoidMethod(contentObj, locM, loc);
         if (!env->ExceptionCheck()) {
             jint out[2] = { 0, 0 };
             env->GetIntArrayRegion(loc, 0, 2, out);

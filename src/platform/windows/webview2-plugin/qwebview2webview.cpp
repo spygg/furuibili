@@ -322,7 +322,7 @@ void QWebView2WebViewPrivate::initialize(HWND hWnd)
                     qWarning() << "ICoreWebView2_22 not available (Runtime too old):"
                                << QString::number(hr, 16);
                 }
-                this->updateWindowGeometry();
+                thisPtr->updateWindowGeometry();
                 return S_OK;
             });
     using W2EnvironmentCallback = ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler;
@@ -356,8 +356,15 @@ void QWebView2WebViewPrivate::initialize(HWND hWnd)
 
 QWebView2WebViewPrivate::~QWebView2WebViewPrivate()
 {
+    // 先把桥接层持有的全局引用摘掉：否则桥里强引用着的 manager/controller
+    // 会让这个 WebView 无法真正释放，下一个实例点页面还可能点到旧控制器。
+    FuruiUnregisterCookieManager(m_cookieManager.Get());
+    FuruiUnregisterWebViewController(m_webviewController.Get());
+    m_cookieManager = nullptr;
     m_webviewController = nullptr;
     m_webview = nullptr;
+    delete m_settings;
+    m_settings = nullptr;
 }
 
 QString QWebView2WebViewPrivate::httpUserAgent() const
@@ -572,10 +579,13 @@ void QWebView2WebViewPrivate::deleteCookie(const QString &domainName, const QStr
                 for (UINT i = 0; i < count; ++i) {
                     ComPtr<ICoreWebView2Cookie> cookie;
                     if (SUCCEEDED(cookieList->GetValueAtIndex(i, &cookie))) {
-                        wchar_t *domainPtr;
-                        wchar_t *namePtr;
-                        if (SUCCEEDED(cookie->get_Domain(&domainPtr)) &&
-                            SUCCEEDED(cookie->get_Name(&namePtr))) {
+                        wchar_t *domainPtr = nullptr;
+                        wchar_t *namePtr = nullptr;
+                        const bool hasDomain = SUCCEEDED(cookie->get_Domain(&domainPtr))
+                                && domainPtr;
+                        const bool hasName = SUCCEEDED(cookie->get_Name(&namePtr))
+                                && namePtr;
+                        if (hasDomain && hasName) {
                             QString domain(domainPtr);
                             QString name(namePtr);
                             CoTaskMemFree(namePtr);
@@ -584,6 +594,9 @@ void QWebView2WebViewPrivate::deleteCookie(const QString &domainName, const QStr
                                 emit thisPtr->q_ptr->cookieRemoved(domain, cookieName);
                                 return S_OK;
                             }
+                        } else {
+                            if (namePtr) CoTaskMemFree(namePtr);
+                            if (domainPtr) CoTaskMemFree(domainPtr);
                         }
                     }
                 }
@@ -617,15 +630,14 @@ void QWebView2WebViewPrivate::deleteAllCookies()
                 for (UINT i = 0; i < count; ++i) {
                     ComPtr<ICoreWebView2Cookie> cookie;
                     if (SUCCEEDED(cookieList->GetValueAtIndex(i, &cookie))) {
-                        wchar_t *domain;
-                        wchar_t *name;
-                        if (SUCCEEDED(cookie->get_Domain(&domain))) {
-                            if (SUCCEEDED(cookie->get_Name(&name))) {
-                                emit thisPtr->q_ptr->cookieRemoved(QString(domain), QString(name));
-                                CoTaskMemFree(name);
-                            }
-                            CoTaskMemFree(domain);
-                        }
+                        wchar_t *domain = nullptr;
+                        wchar_t *name = nullptr;
+                        const bool hasDomain = SUCCEEDED(cookie->get_Domain(&domain)) && domain;
+                        const bool hasName = SUCCEEDED(cookie->get_Name(&name)) && name;
+                        if (hasDomain && hasName)
+                            emit thisPtr->q_ptr->cookieRemoved(QString(domain), QString(name));
+                        if (name) CoTaskMemFree(name);
+                        if (domain) CoTaskMemFree(domain);
                     }
                 }
               return S_OK;
@@ -656,17 +668,22 @@ HRESULT QWebView2WebViewPrivate::onNavigationCompleted(ICoreWebView2* webview, I
 {
     m_isLoading = false;
     m_progress = 100;
+    if (!args)
+        return S_OK;
 
-    BOOL isSuccess;
+    BOOL isSuccess = FALSE;
     HRESULT hr = args->get_IsSuccess(&isSuccess);
-    Q_ASSERT_SUCCEEDED(hr);
+    if (FAILED(hr))
+        isSuccess = FALSE;
     const QWebViewLoadingInfo::LoadStatus status = isSuccess
             ? QWebViewLoadingInfo::LoadStatus::Succeeded
             : QWebViewLoadingInfo::LoadStatus::Failed;
 
-    COREWEBVIEW2_WEB_ERROR_STATUS errorStatus;
+    COREWEBVIEW2_WEB_ERROR_STATUS errorStatus =
+            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
     hr = args->get_WebErrorStatus(&errorStatus);
-    Q_ASSERT_SUCCEEDED(hr);
+    if (FAILED(hr))
+        errorStatus = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
     if (errorStatus != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
         const QString errorStr = isSuccess ? "" : WebErrorStatusToString(errorStatus);
         emit q_ptr->titleChanged(title());
@@ -682,6 +699,8 @@ HRESULT QWebView2WebViewPrivate::onNavigationCompleted(ICoreWebView2* webview, I
 
 HRESULT QWebView2WebViewPrivate::onWebResourceRequested(ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args)
 {
+    if (!args || !m_settings)
+        return S_OK;
     ComPtr<ICoreWebView2WebResourceRequest> request;
     ComPtr<ICoreWebView2WebResourceResponse> response;
     HRESULT hr = args->get_Request(&request);
@@ -691,13 +710,16 @@ HRESULT QWebView2WebViewPrivate::onWebResourceRequested(ICoreWebView2* sender, I
     if (!m_settings->allowFileAccess()) {
         ComPtr<ICoreWebView2Environment> environment;
         ComPtr<ICoreWebView2_2> webview2;
-        m_webview->QueryInterface(IID_PPV_ARGS(&webview2));
-        webview2->get_Environment(&environment);
-
-        hr = environment->CreateWebResourceResponse(nullptr, 403, L"Access Denied", L"", &response);
-        Q_ASSERT_SUCCEEDED(hr)
-        hr = args->put_Response(response.Get());
-        Q_ASSERT_SUCCEEDED(hr)
+        if (m_webview
+                && SUCCEEDED(m_webview->QueryInterface(IID_PPV_ARGS(&webview2)))
+                && webview2
+                && SUCCEEDED(webview2->get_Environment(&environment))
+                && environment) {
+            hr = environment->CreateWebResourceResponse(nullptr, 403, L"Access Denied",
+                                                        L"", &response);
+            if (SUCCEEDED(hr) && response)
+                args->put_Response(response.Get());
+        }
     }
 
     return S_OK;
@@ -736,12 +758,17 @@ void QWebView2WebViewPrivate::runJavaScript(
         const QString &script, const std::function<void(const QVariant &)> &resultCallback)
 {
     if (m_webview) {
+        QPointer<QWebView2WebViewPrivate> self(this);
         m_webview->ExecuteScript(
                 (wchar_t *)script.utf16(),
                 Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                        [this, resultCallback](HRESULT errorCode,
+                        [self, resultCallback](HRESULT errorCode,
                                                LPCWSTR resultObjectAsJson) -> HRESULT {
-                            QString resultStr = QString::fromWCharArray(resultObjectAsJson);
+                            if (self.isNull())
+                                return S_OK;
+                            const QString resultStr = resultObjectAsJson
+                                    ? QString::fromWCharArray(resultObjectAsJson)
+                                    : QString();
 
                             QJsonParseError parseError;
                             QJsonDocument jsonDoc =
@@ -751,7 +778,7 @@ void QWebView2WebViewPrivate::runJavaScript(
                             if (parseError.error == QJsonParseError::NoError) {
                                 resultVariant = jsonDoc.toVariant();
                             } else {
-                                QString wrapped = QString("{\"value\":%1}").arg(resultStr);
+                                QString wrapped = QStringLiteral("{\"value\":%1}").arg(resultStr);
                                 jsonDoc = QJsonDocument::fromJson(wrapped.toUtf8(), &parseError);
                                 if (parseError.error == QJsonParseError::NoError) {
                                     resultVariant = jsonDoc.object().value("value").toVariant();

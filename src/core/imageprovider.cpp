@@ -9,12 +9,16 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
+#include <QList>
 #include <QMutex>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
+#include <QPointer>
+#include <QSaveFile>
 #include <QQuickTextureFactory>
 #include <QStandardPaths>
 #include <QTimer>
@@ -89,6 +93,12 @@ QNetworkAccessManager *threadNam()
 }
 }
 
+class ThumbFetch;
+class ThumbResponse;
+
+void attachThumbFetch(const QString &url, ThumbResponse *response);
+void removeActiveFetch(const QString &url, ThumbFetch *fetch);
+
 class ThumbResponse : public QQuickImageResponse
 {
     Q_OBJECT
@@ -99,26 +109,22 @@ public:
         , m_url(url)
         , m_requestedSize(requestedSize)
     {
-        QMutexLocker locker(&g_memoryMutex);
-        if (QImage *cached = g_memory.object(memKey())) {
-            m_image = *cached;
-            if (!m_image.isNull()) {
-                QTimer::singleShot(0, this, [this] { emit finished(); });
-                return;
-            }
+        QImage cachedImage;
+        {
+            QMutexLocker locker(&g_memoryMutex);
+            if (QImage *cached = g_memory.object(memKey()))
+                cachedImage = *cached;
         }
-        load();
+        if (!cachedImage.isNull()) {
+            QTimer::singleShot(0, this, [this, cachedImage] { finishWith(cachedImage); });
+            return;
+        }
+        attachThumbFetch(m_url, this);
     }
 
     ~ThumbResponse() override
     {
-        // NAM 是线程级共享的，只中断自己这条请求
-        if (QNetworkReply *reply = m_reply) {
-            m_reply = nullptr;
-            reply->disconnect(this);
-            reply->abort();
-            reply->deleteLater();
-        }
+        detachFetch();
     }
 
     QQuickTextureFactory *textureFactory() const override
@@ -128,22 +134,33 @@ public:
 
     void cancel() override
     {
+        if (m_cancelled || m_finished)
+            return;
         m_cancelled = true;
-        // 必须先把指针摘到局部变量：QNetworkReply::abort() 在同一个线程里会
-        // 同步发出 finished，我们自己的回调会把 m_reply 置空，
-        // 之后再写 m_reply->deleteLater() 就是空指针解引用 —— 表现为 QML 快速
-        // 滚动列表时的随机 SIGSEGV（崩溃点还在 Qt6Core 的 deleteLater 里，
-        // 从调用栈看完全不像业务代码的问题）。
-        if (QNetworkReply *reply = m_reply) {
-            m_reply = nullptr;
-            reply->disconnect(this);
-            reply->abort();
-            reply->deleteLater();
-        }
+        detachFetch();
+        m_finished = true;
         emit finished();
     }
 
 private:
+    friend class ThumbFetch;
+
+    void detachFetch();
+
+    void finishWith(const QImage &image)
+    {
+        if (m_cancelled || m_finished)
+            return;
+        m_finished = true;
+        m_fetch = nullptr;
+        m_image = scaledForDisplay(image);
+        if (!m_image.isNull()) {
+            QMutexLocker locker(&g_memoryMutex);
+            g_memory.insert(memKey(), new QImage(m_image), int(m_image.sizeInBytes()));
+        }
+        emit finished();
+    }
+
     // 目标解码尺寸：用请求方尺寸把超大原图缩到纹理所需的量级，缓存 key 带上尺寸，
     // 避免「小尺寸请求污染大尺寸缓存」或「全尺寸纹理每卡占几 MB 显存」。
     QSize targetSize() const
@@ -173,6 +190,51 @@ private:
         return src.scaled(t, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
 
+    QString m_url;
+    QSize m_requestedSize;
+    ThumbFetch *m_fetch = nullptr;
+    QImage m_image;
+    bool m_cancelled = false;
+    bool m_finished = false;
+};
+
+// 同一 URL 的并发请求合并成一次网络下载：快速滚动时多张卡片请求同一封面
+// 只会发一条请求，结果分发给所有等待的 response。
+class ThumbFetch : public QObject
+{
+public:
+    explicit ThumbFetch(const QString &url)
+        : QObject()
+        , m_url(url)
+    {
+    }
+
+    ~ThumbFetch() override
+    {
+        cancelReply();
+    }
+
+    void addWaiter(ThumbResponse *response)
+    {
+        if (!response)
+            return;
+        response->m_fetch = this;
+        m_waiters.append(response);
+        if (!m_started)
+            start();
+    }
+
+    void removeWaiter(ThumbResponse *response)
+    {
+        for (int i = m_waiters.size() - 1; i >= 0; --i) {
+            if (m_waiters.at(i).data() == response || m_waiters.at(i).isNull())
+                m_waiters.removeAt(i);
+        }
+        if (!m_done && m_waiters.isEmpty())
+            abandon();
+    }
+
+private:
     QString cacheFile() const
     {
         const QString key = QString::fromLatin1(
@@ -180,18 +242,12 @@ private:
         return cacheDir() + QLatin1Char('/') + key + QStringLiteral(".img");
     }
 
-    void finishWith(const QImage &image)
+    void start()
     {
-        m_image = scaledForDisplay(image);
-        if (!m_image.isNull()) {
-            QMutexLocker locker(&g_memoryMutex);
-            g_memory.insert(memKey(), new QImage(m_image), int(m_image.sizeInBytes()));
-        }
-        emit finished();
-    }
+        if (m_started)
+            return;
+        m_started = true;
 
-    void load()
-    {
         const QString file = cacheFile();
         if (QFile::exists(file)) {
             QImage image;
@@ -205,9 +261,10 @@ private:
                         touch.setFileTime(QDateTime::currentDateTime(), QFileDevice::FileModificationTime);
                 }
                 pruneDiskCache();
-                QTimer::singleShot(0, this, [this, image] { finishWith(image); });
+                QTimer::singleShot(0, this, [this, image] { finish(image); });
                 return;
             }
+            QFile::remove(file); // 坏缓存清掉，避免每次都命中解码失败
         }
 
         // NAM 在请求线程共享，不要在每次请求里新建
@@ -228,7 +285,7 @@ private:
                 return;
             reply->deleteLater();
 
-            if (m_cancelled)
+            if (m_done)
                 return;
 
             // 失败必须留痕：封面图走的是异步 provider，静默 emit finished() 时
@@ -238,7 +295,7 @@ private:
                          qUtf8Printable(m_url),
                          qUtf8Printable(reply->errorString()),
                          reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt());
-                emit finished();
+                finish(QImage());
                 return;
             }
 
@@ -246,7 +303,7 @@ private:
             QImage image;
             if (!image.loadFromData(data) || image.isNull()) {
                 qWarning("[img] 解码失败：%s（%d 字节）", qUtf8Printable(m_url), int(data.size()));
-                emit finished();
+                finish(QImage());
                 return;
             }
 
@@ -259,26 +316,102 @@ private:
                 && (data.startsWith("\xFF\xD8\xFF")
                     || (data.size() > 12 && data.startsWith("RIFF")
                         && data.mid(8, 4) == QByteArrayLiteral("WEBP")));
+            bool cached = false;
             if (rawCacheable) {
-                QFile f(file);
-                if (f.open(QIODevice::WriteOnly)) {
-                    f.write(data);
-                    f.close();
-                }
+                QSaveFile f(file);
+                if (f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit())
+                    cached = true;
+                else
+                    f.cancelWriting();
             } else {
-                image.save(file, "JPG", 85);
+                QSaveFile out(file);
+                if (out.open(QIODevice::WriteOnly) && image.save(&out, "JPG", 85) && out.commit())
+                    cached = true;
+                else
+                    out.cancelWriting();
             }
-            pruneDiskCache();
-            finishWith(image);
+            if (cached)
+                pruneDiskCache();
+            finish(image);
         });
     }
 
+    void finish(const QImage &image)
+    {
+        if (m_done)
+            return;
+        m_done = true;
+        // 先摘掉活动表，避免分发过程中同 URL 的新请求挂到已完成的 fetch 上
+        removeActiveFetch(m_url, this);
+        const QList<QPointer<ThumbResponse>> waiters = m_waiters;
+        m_waiters.clear();
+        for (const QPointer<ThumbResponse> &waiter : waiters) {
+            if (waiter)
+                waiter->finishWith(image);
+        }
+        deleteLater();
+    }
+
+    void abandon()
+    {
+        if (m_done)
+            return;
+        m_done = true;
+        cancelReply();
+        removeActiveFetch(m_url, this);
+        deleteLater();
+    }
+
+    void cancelReply()
+    {
+        if (QNetworkReply *reply = m_reply) {
+            m_reply = nullptr;
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+        }
+    }
+
     QString m_url;
-    QSize m_requestedSize;
     QNetworkReply *m_reply = nullptr;
-    QImage m_image;
-    bool m_cancelled = false;
+    QList<QPointer<ThumbResponse>> m_waiters;
+    bool m_started = false;
+    bool m_done = false;
 };
+
+void ThumbResponse::detachFetch()
+{
+    if (ThumbFetch *fetch = m_fetch) {
+        m_fetch = nullptr;
+        fetch->removeWaiter(this);
+    }
+}
+
+namespace {
+QHash<QString, QPointer<ThumbFetch>> &activeFetches()
+{
+    thread_local QHash<QString, QPointer<ThumbFetch>> fetches;
+    return fetches;
+}
+}
+
+void removeActiveFetch(const QString &url, ThumbFetch *fetch)
+{
+    auto &fetches = activeFetches();
+    if (fetches.value(url).data() == fetch)
+        fetches.remove(url);
+}
+
+void attachThumbFetch(const QString &url, ThumbResponse *response)
+{
+    auto &fetches = activeFetches();
+    ThumbFetch *fetch = fetches.value(url).data();
+    if (!fetch) {
+        fetch = new ThumbFetch(url);
+        fetches.insert(url, fetch);
+    }
+    fetch->addWaiter(response);
+}
 
 ThumbProvider::ThumbProvider() = default;
 

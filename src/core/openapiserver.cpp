@@ -9,6 +9,8 @@
 #include "version.h"
 
 #include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QRandomGenerator>
 #include <QJsonArray>
@@ -97,6 +99,10 @@ bool untrustedBrowserRequest(const QByteArray &request, bool readOnlyGet)
     const QByteArray fetchSite = headerValue(request, "Sec-Fetch-Site").trimmed().toLower();
     if (fetchSite == "cross-site")
         return true;
+    // 写操作/控制端点只接受同源或非浏览器请求（same-site 也可能是别的端口来源）
+    if (!readOnlyGet && !fetchSite.isEmpty() && fetchSite != "same-origin"
+        && fetchSite != "none")
+        return true;
     const QByteArray origin = headerValue(request, "Origin");
     const QByteArray referer = headerValue(request, "Referer");
     if (!origin.isEmpty() && !trustedOrigin(origin, request))
@@ -145,6 +151,21 @@ QString generateApiToken()
     for (int i = 0; i < 3; ++i)
         hex += QByteArray::number(QRandomGenerator::global()->generate64(), 16).leftJustified(16, '0');
     return QString::fromLatin1(hex.left(32));
+}
+
+bool isControlPath(const QString &path)
+{
+    static const QSet<QString> controls {
+        QStringLiteral("/refresh"),   QStringLiteral("/open-video"),
+        QStringLiteral("/open-settings"), QStringLiteral("/open-login"),
+        QStringLiteral("/select-tab"), QStringLiteral("/download"),
+        QStringLiteral("/search"),    QStringLiteral("/load-more"),
+        QStringLiteral("/sync-favorites"), QStringLiteral("/load-following"),
+        QStringLiteral("/load-more-following"), QStringLiteral("/load-more-user-videos"),
+        QStringLiteral("/load-messages"), QStringLiteral("/theme"),
+        QStringLiteral("/check-update"), QStringLiteral("/download-update")
+    };
+    return controls.contains(path);
 }
 
 bool isLoopbackPeer(QTcpSocket *socket)
@@ -290,10 +311,18 @@ void OpenApiServer::stop()
 {
     if (m_server && m_server->isListening())
         m_server->close();
-    for (QTcpSocket *socket : m_buffers.keys()) {
+    const auto sockets = m_buffers.keys();
+    for (QTcpSocket *socket : sockets) {
         socket->disconnectFromHost();
         socket->deleteLater();
     }
+    for (QFile *file : m_streams) {
+        if (file) {
+            file->close();
+            file->deleteLater();
+        }
+    }
+    m_streams.clear();
     m_buffers.clear();
     m_origins.clear();
     emit stateChanged();
@@ -322,11 +351,24 @@ void OpenApiServer::onNewConnection()
         return;
     while (m_server->hasPendingConnections()) {
         QTcpSocket *socket = m_server->nextPendingConnection();
+        if (m_buffers.size() >= 64) {
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            continue;
+        }
         m_buffers.insert(socket, QByteArray());
         connect(socket, &QTcpSocket::readyRead, this, &OpenApiServer::onReadyRead);
+        connect(socket, &QTcpSocket::bytesWritten, this, [this, socket] {
+            if (m_streams.contains(socket))
+                pumpStream(socket);
+        });
         connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
             m_buffers.remove(socket);
             m_origins.remove(socket);
+            if (QFile *file = m_streams.take(socket)) {
+                file->close();
+                file->deleteLater();
+            }
             socket->deleteLater();
         });
         // 15 秒内没发完请求头的空闲连接直接断开，防 Slowloris 占满句柄
@@ -344,12 +386,19 @@ void OpenApiServer::onReadyRead()
     QTcpSocket *socket = qobject_cast<QTcpSocket *>(sender());
     if (!socket)
         return;
-    m_buffers[socket].append(socket->readAll());
+    const QByteArray incoming = socket->readAll();
+    // 先按总缓冲大小硬限制，分隔符出现与否都不能绕过。
+    if (m_buffers[socket].size() + incoming.size() > 65536) {
+        socket->disconnectFromHost();
+        return;
+    }
+    m_buffers[socket].append(incoming);
     const QByteArray &buf = m_buffers[socket];
     const int end = buf.indexOf("\r\n\r\n");
-    if (end < 0) {
-        if (buf.size() > 65536)
-            socket->disconnectFromHost();
+    if (end < 0)
+        return;
+    if (end + 4 > 65536) {
+        socket->disconnectFromHost();
         return;
     }
     const QByteArray request = buf.left(end + 4);
@@ -374,6 +423,7 @@ void OpenApiServer::respond(QTcpSocket *socket, int code, const QString &content
     case 404: reason = "Not Found"; break;
     case 405: reason = "Method Not Allowed"; break;
     case 409: reason = "Conflict"; break;
+    case 503: reason = "Service Unavailable"; break;
     default:  reason = "Error"; break;
     }
     QByteArray header;
@@ -388,13 +438,74 @@ void OpenApiServer::respond(QTcpSocket *socket, int code, const QString &content
     const QByteArray origin = m_origins.value(socket);
     if (!origin.isEmpty() && isLoopbackOrigin(origin))
         header += "Access-Control-Allow-Origin: " + origin + "\r\n";
-    header += "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
+    header += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    header += "Access-Control-Allow-Headers: X-Furui-Token, Content-Type\r\n";
     header += "Cache-Control: no-cache\r\n";
     header += "Connection: close\r\n\r\n";
     socket->write(header);
     socket->write(body);
     socket->flush();
     socket->disconnectFromHost();
+}
+
+void OpenApiServer::streamFileTail(QTcpSocket *socket, const QString &path, qint64 tailBytes,
+                                   const QByteArray &extraHeaders)
+{
+    if (!socket || socket->state() != QAbstractSocket::ConnectedState)
+        return;
+    auto *file = new QFile(path, this);
+    if (!file->open(QIODevice::ReadOnly)) {
+        file->deleteLater();
+        respond(socket, 404, QStringLiteral("text/plain"), "log file not found");
+        return;
+    }
+    const qint64 size = file->size();
+    qint64 start = tailBytes > 0 ? qMax<qint64>(0, size - tailBytes) : 0;
+    if (start > 0) {
+        file->seek(start);
+        // 从完整行开始，避免导出文件开头出现半行。
+        file->readLine();
+        start = file->pos();
+    }
+    const qint64 length = qMax<qint64>(0, size - start);
+    QByteArray header;
+    header += "HTTP/1.1 200 OK\r\n";
+    header += "Content-Type: text/plain; charset=utf-8\r\n";
+    header += "Content-Length: " + QByteArray::number(length) + "\r\n";
+    if (!extraHeaders.isEmpty()) {
+        header += extraHeaders;
+        if (!extraHeaders.endsWith("\r\n"))
+            header += "\r\n";
+    }
+    const QByteArray origin = m_origins.value(socket);
+    if (!origin.isEmpty() && isLoopbackOrigin(origin))
+        header += "Access-Control-Allow-Origin: " + origin + "\r\n";
+    header += "Access-Control-Expose-Headers: Content-Disposition\r\n";
+    header += "Cache-Control: no-cache\r\n";
+    header += "Connection: close\r\n\r\n";
+    socket->write(header);
+    m_streams.insert(socket, file);
+    pumpStream(socket);
+}
+
+void OpenApiServer::pumpStream(QTcpSocket *socket)
+{
+    QFile *file = m_streams.value(socket);
+    if (!socket || !file)
+        return;
+    // 高水位背压：socket 写缓冲超过 256KB 就暂停读文件。
+    while (socket->bytesToWrite() < 256 * 1024 && !file->atEnd()) {
+        const QByteArray chunk = file->read(64 * 1024);
+        if (chunk.isEmpty())
+            break;
+        socket->write(chunk);
+    }
+    if (file->atEnd() && socket->bytesToWrite() == 0) {
+        m_streams.remove(socket);
+        file->close();
+        file->deleteLater();
+        socket->disconnectFromHost();
+    }
 }
 
 QByteArray OpenApiServer::statusJson() const
@@ -539,7 +650,7 @@ void OpenApiServer::invokeUi(const char *method, const QVariant &arg)
         QMetaObject::invokeMethod(m_uiRoot, method);
 }
 
-QByteArray OpenApiServer::consoleHtml() const
+QByteArray OpenApiServer::consoleHtml(const QString &token) const
 {
     const QByteArray logs = Logger::instance()->recentText(60).toHtmlEscaped().toUtf8();
     const QJsonObject status = QJsonDocument::fromJson(statusJson()).object();
@@ -605,7 +716,16 @@ font-size:13px;font-weight:500;text-decoration:none;border:0}
 <pre>%LOGS%</pre>
 <div style="color:#9499a0;margin-top:18px;font-size:12px">页面每 15 秒自动刷新</div>
 </body></html>)HTML");
-    html.replace(QStringLiteral("%ADDR%"), address());
+    const QString tokenQuery = token.isEmpty()
+        ? QString()
+        : QStringLiteral("&token=") + token.toHtmlEscaped();
+    html.replace(QStringLiteral("href=\"/logs?download=1\""),
+                 QStringLiteral("href=\"/logs?download=1%1\"").arg(tokenQuery));
+    html.replace(QStringLiteral("href=\"/logs?download=1&amp;full=1\""),
+                 QStringLiteral("href=\"/logs?download=1&amp;full=1%1\"").arg(tokenQuery));
+    html.replace(QStringLiteral("%ADDR%"),
+                 token.isEmpty() ? address()
+                                 : address() + QStringLiteral("/?token=") + token.toHtmlEscaped());
     html.replace(QStringLiteral("%ROWS%"), rows);
     html.replace(QStringLiteral("%LOGS%"), QString::fromUtf8(logs));
     // 下载按钮旁的一行说明：有没有文件、多大。没有文件时点下载会退回内存日志，
@@ -636,13 +756,25 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
     }
     const QString method = parts.at(0);
     const QUrl url(parts.at(1));
-    const QString path = QStringLiteral("/") + url.path().section(QLatin1Char('/'), -1);
+    QString path = url.path();
+    if (path.isEmpty())
+        path = QStringLiteral("/");
+    if (path.size() > 1 && path.endsWith(QLatin1Char('/')))
+        path.chop(1);
+    if (path != QLatin1String("/")) {
+        // 兼容旧的路由形式：/xxx 与 /api/xxx 都按最后一段匹配。
+        path = QStringLiteral("/") + path.section(QLatin1Char('/'), -1);
+    }
     const QUrlQuery query(url);
 
     // 校验 Host：DNS rebinding 后浏览器仍以攻击者域名为 Host，回环免令牌不能放行它
     if (!validHostHeader(request, m_lanBound)) {
         respond(socket, 403, QStringLiteral("application/json; charset=utf-8"),
                 "{\"error\":\"forbidden host\"}");
+        return;
+    }
+    if (method == QLatin1String("OPTIONS")) {
+        respond(socket, 200, QStringLiteral("text/plain"), "OK");
         return;
     }
     static const QSet<QString> readOnlyPaths = {
@@ -661,10 +793,6 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
                 "{\"error\":\"cross-origin request rejected\"}");
         return;
     }
-    if (method == QLatin1String("OPTIONS")) {
-        respond(socket, 200, QStringLiteral("text/plain"), "OK");
-        return;
-    }
 
     // 非回环来源强制校验令牌（局域网模式启动时已保证 token 非空）
     const QString token = m_settings ? m_settings->apiToken().trimmed() : QString();
@@ -680,8 +808,15 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
         }
     }
 
+    // 所有会改变状态/触发动作的控制端点只接受 POST，避免被普通 GET 链接触发
+    if (isControlPath(path) && method != QLatin1String("POST")) {
+        respond(socket, 405, QStringLiteral("application/json; charset=utf-8"),
+                "{\"error\":\"method not allowed, use POST\"}", "Allow: POST\r\n");
+        return;
+    }
+
     if (path == QLatin1String("/") || path == QLatin1String("/index.html")) {
-        respond(socket, 200, QStringLiteral("text/html; charset=utf-8"), consoleHtml());
+        respond(socket, 200, QStringLiteral("text/html; charset=utf-8"), consoleHtml(token));
         return;
     }
     if (path == QLatin1String("/favicon.ico")) {
@@ -711,10 +846,11 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
             if (bytes <= 0)
                 bytes = full ? 0 : 8LL * 1024 * 1024;
             bytes = qBound(qint64(0), bytes, 100LL * 1024 * 1024);
-            QByteArray body = Logger::instance()->fileTail(bytes);
-            if (!body.isEmpty()) {
-                respond(socket, 200, QStringLiteral("text/plain; charset=utf-8"), body,
-                        QByteArray("Content-Disposition: attachment; filename=\"furui.log\"\r\n"));
+            Logger::instance()->flushNow();
+            const QString logFile = Logger::instance()->filePath();
+            if (QFileInfo::exists(logFile) && QFileInfo(logFile).size() > 0) {
+                streamFileTail(socket, logFile, bytes,
+                               QByteArray("Content-Disposition: attachment; filename=\"furui.log\"\r\n"));
                 return;
             }
             // 没开「写入日志文件」或文件还没建立：退回环形缓冲，至少能拿到本次会话
@@ -744,6 +880,7 @@ void OpenApiServer::handleRequest(QTcpSocket *socket, const QByteArray &request)
             int limit = query.queryItemValue(QStringLiteral("limit")).toInt();
             if (limit <= 0)
                 limit = 60;
+            limit = qBound(1, limit, 100);
             if (m_client) {
                 for (const QVariant &v : m_client->snapshot(QStringLiteral("search"), limit))
                     arr.append(QJsonObject::fromVariantMap(v.toMap()));

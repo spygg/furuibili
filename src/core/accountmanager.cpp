@@ -52,21 +52,38 @@ void AccountManager::refresh()
 {
     if (!m_client)
         return;
+    const int gen = ++m_profileGeneration;
 
     QNetworkRequest request{QUrl(QString::fromLatin1(kNavPath))};
     m_client->prepareRequest(request);
     QNetworkReply *reply = m_client->network()->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen] {
         reply->deleteLater();
+        if (gen != m_profileGeneration)
+            return; // 已登出或已有更新的 refresh
         // 网络失败时响应体为空，若按「未登录」处理会把有效会话误登出。
         if (reply->error() != QNetworkReply::NoError) {
             qWarning("[account] nav 请求失败：%s", qUtf8Printable(reply->errorString()));
+            if (!m_pendingLoginSource.isEmpty()) {
+                m_pendingLoginSource.clear();
+                const QString message = tr("无法确认登录状态（网络异常），请重试");
+                setLoginError(message);
+                emit errorOccurred(message);
+                setBusy(false);
+            }
             return;
         }
         const QJsonObject doc = QJsonDocument::fromJson(reply->readAll()).object();
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
         if (data.isEmpty()) {
             qWarning("[account] nav 响应缺少 data，忽略");
+            if (!m_pendingLoginSource.isEmpty()) {
+                m_pendingLoginSource.clear();
+                const QString message = tr("登录状态校验失败，请重试");
+                setLoginError(message);
+                emit errorOccurred(message);
+                setBusy(false);
+            }
             return;
         }
         // 未登录时 nav 返回 code=-101，data.isLogin=false
@@ -74,6 +91,20 @@ void AccountManager::refresh()
         qInfo("[account] nav: isLogin=%d uname=%s", loggedIn ? 1 : 0,
               qUtf8Printable(data.value(QStringLiteral("uname")).toString()));
         applyProfile(data, loggedIn);
+        if (!m_pendingLoginSource.isEmpty()) {
+            const QString source = m_pendingLoginSource;
+            m_pendingLoginSource.clear();
+            if (loggedIn) {
+                qInfo("[login] %s登录成功（nav 校验通过）", qUtf8Printable(source));
+                setBusy(false);
+                emit loginSucceeded();
+            } else {
+                const QString message = tr("登录凭证无效或已过期，请重新登录");
+                setLoginError(message);
+                emit errorOccurred(message);
+                setBusy(false);
+            }
+        }
     });
 }
 
@@ -103,6 +134,7 @@ void AccountManager::applyProfile(const QJsonObject &data, bool loggedIn)
         m_bCoins = 0;
         m_followingCount = 0;
         m_followerCount = 0;
+        ++m_relationGeneration; // 清掉旧账号在途的 relation 请求
     }
     emit profileChanged();
 }
@@ -111,14 +143,18 @@ void AccountManager::refreshRelation()
 {
     if (!m_client || m_userMid.isEmpty())
         return;
+    const int gen = ++m_relationGeneration;
+    const QString mid = m_userMid;
 
     const QUrl url(QStringLiteral("https://api.bilibili.com/x/relation/stat?vmid=%1")
-                       .arg(m_userMid));
+                       .arg(mid));
     QNetworkRequest request{url};
     m_client->prepareRequest(request);
     QNetworkReply *reply = m_client->network()->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, mid] {
         reply->deleteLater();
+        if (gen != m_relationGeneration || !m_loggedIn || m_userMid != mid)
+            return;
         if (reply->error() != QNetworkReply::NoError)
             return;
         const QJsonObject data = QJsonDocument::fromJson(reply->readAll())
@@ -140,6 +176,7 @@ void AccountManager::startQrLogin()
         return;
 
     ++m_authGeneration; // 作废可能还在途的密码登录 / 网页 Cookie 校验回调
+    m_pendingLoginSource.clear();
     stopTimer();
     m_qrKey.clear();
     setLoginError(QString());
@@ -298,6 +335,10 @@ void AccountManager::logout()
 {
     stopTimer();
     ++m_qrGeneration;
+    ++m_profileGeneration;
+    ++m_relationGeneration;
+    ++m_loginGeneration;
+    m_pendingLoginSource.clear();
     ++m_authGeneration;
     ++m_webImportSeq;
     m_webImportInFlight = false;
@@ -427,11 +468,10 @@ void AccountManager::importWebCookies(const QString &cookieString)
 void AccountManager::afterLoginSuccess(const QString &source)
 {
     ++m_authGeneration; // 一个流程登录成功后作废其余并行的登录在途回调
-    qInfo("[login] %s登录成功，刷新账号信息", qUtf8Printable(source));
+    qInfo("[login] %s登录返回成功，等待 nav 校验后确认", qUtf8Printable(source));
     setLoginError(QString());
-    setBusy(false);
+    m_pendingLoginSource = source;
     refresh();
-    emit loginSucceeded();
 }
 
 // ---------------------------------------------------------------- 密码登录 ----
@@ -455,18 +495,25 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
     setLoginError(QString());
     setBusy(true);
     const int authGen = ++m_authGeneration;
+    const int loginGen = ++m_loginGeneration;
     qInfo("[login] 密码登录：账号 %s", qUtf8Printable(user.left(3) + QStringLiteral("***")));
 
-    m_client->ensureBuvid([this, user, password, authGen] {
-        if (authGen != m_authGeneration)
+    m_client->ensureBuvid([this, user, password, authGen, loginGen] {
+        if (authGen != m_authGeneration || loginGen != m_loginGeneration || !m_busy)
             return;
         QNetworkRequest keyReq{QUrl(QString::fromLatin1(kPassport) + QString::fromLatin1(kKeyPath))};
         m_client->prepareRequest(keyReq);
         QNetworkReply *keyReply = m_client->network()->get(keyReq);
-        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, user, password, authGen] {
+        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, user, password, authGen, loginGen] {
             keyReply->deleteLater();
-            if (authGen != m_authGeneration)
+            if (authGen != m_authGeneration || loginGen != m_loginGeneration || !m_busy)
                 return;
+            if (keyReply->error() != QNetworkReply::NoError) {
+                const QString message = tr("获取登录公钥失败：%1").arg(keyReply->errorString());
+                setLoginError(message);
+                setBusy(false);
+                return;
+            }
             const QByteArray raw = keyReply->readAll();
             const QJsonObject doc = QJsonDocument::fromJson(raw).object();
             const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
@@ -507,10 +554,16 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
 
             QNetworkReply *reply = m_client->network()->post(
                 req, body.toString(QUrl::FullyEncoded).toUtf8());
-            connect(reply, &QNetworkReply::finished, this, [this, reply, authGen] {
+            connect(reply, &QNetworkReply::finished, this, [this, reply, authGen, loginGen] {
                 reply->deleteLater();
-                if (authGen != m_authGeneration)
+                if (authGen != m_authGeneration || loginGen != m_loginGeneration || !m_busy)
                     return;
+                if (reply->error() != QNetworkReply::NoError) {
+                    const QString message = tr("登录请求失败：%1").arg(reply->errorString());
+                    setLoginError(message);
+                    setBusy(false);
+                    return;
+                }
                 const QByteArray rawReply = reply->readAll();
                 const QJsonObject res = QJsonDocument::fromJson(rawReply).object();
                 const int code = res.value(QStringLiteral("code")).toInt(-1);

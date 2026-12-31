@@ -165,7 +165,7 @@ public class MediaSessionService extends MediaBrowserService {
     // ---------- 音频焦点 ----------
     private static AudioManager sAudioManager;
     private static AudioFocusRequest sFocusRequest;
-    private static boolean sFocused = false;
+    private static volatile boolean sFocused = false;
     private static boolean sResumeOnGain = false;
 
     private static final AudioManager.OnAudioFocusChangeListener FOCUS_LISTENER =
@@ -179,6 +179,7 @@ public class MediaSessionService extends MediaBrowserService {
                     abandonFocusInternal();
                     break;
                 case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                    sFocused = false;
                     sResumeOnGain = sPlaying;
                     sendCommand(CMD_PAUSE, 0);
                     break;
@@ -186,6 +187,8 @@ public class MediaSessionService extends MediaBrowserService {
                     sendCommand(CMD_DUCK, 0);
                     break;
                 case AudioManager.AUDIOFOCUS_GAIN:
+                    // 暂时丢失后系统把焦点还给我们；永久丢失走 LOSS 分支已 abandon
+                    sFocused = true;
                     sendCommand(CMD_UNDUCK, 0);
                     if (sResumeOnGain) {
                         sResumeOnGain = false;
@@ -201,26 +204,33 @@ public class MediaSessionService extends MediaBrowserService {
     public static void acquireFocus(Context ctx) {
         if (ctx == null || sFocused)
             return;
-        AudioManager am = (AudioManager) ctx.getApplicationContext()
-                .getSystemService(Context.AUDIO_SERVICE);
+        Context app = ctx.getApplicationContext();
+        if (app == null)
+            app = ctx;
+        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
         if (am == null)
             return;
         sAudioManager = am;
         sResumeOnGain = false;
         int result;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build())
-                    .setOnAudioFocusChangeListener(FOCUS_LISTENER)
-                    .build();
-            sFocusRequest = request;
-            result = am.requestAudioFocus(request);
-        } else {
-            result = am.requestAudioFocus(FOCUS_LISTENER, AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build())
+                        .setOnAudioFocusChangeListener(FOCUS_LISTENER)
+                        .build();
+                sFocusRequest = request;
+                result = am.requestAudioFocus(request);
+            } else {
+                result = am.requestAudioFocus(FOCUS_LISTENER, AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "requestAudioFocus failed", t);
+            result = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
         }
         sFocused = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         if (!sFocused)
@@ -229,13 +239,13 @@ public class MediaSessionService extends MediaBrowserService {
 
     private static void abandonFocusInternal() {
         try {
-            if (sAudioManager == null)
-                return;
-            if (sFocusRequest != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                sAudioManager.abandonAudioFocusRequest(sFocusRequest);
-                sFocusRequest = null;
-            } else {
-                sAudioManager.abandonAudioFocus(FOCUS_LISTENER);
+            if (sAudioManager != null) {
+                if (sFocusRequest != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    sAudioManager.abandonAudioFocusRequest(sFocusRequest);
+                    sFocusRequest = null;
+                } else {
+                    sAudioManager.abandonAudioFocus(FOCUS_LISTENER);
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "abandon focus failed", t);
@@ -244,6 +254,7 @@ public class MediaSessionService extends MediaBrowserService {
     }
 
     public static void releaseFocus() {
+        sResumeOnGain = false;
         abandonFocusInternal();
     }
 
@@ -291,8 +302,13 @@ public class MediaSessionService extends MediaBrowserService {
                 sendCommand(CMD_PAUSE, 0);
             }
         };
-        registerReceiver(mNoisyReceiver,
-                new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        try {
+            registerReceiver(mNoisyReceiver,
+                    new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        } catch (Throwable t) {
+            Log.w(TAG, "register noisy receiver failed", t);
+            mNoisyReceiver = null;
+        }
 
         pushMetadata();
         pushPlaybackState();

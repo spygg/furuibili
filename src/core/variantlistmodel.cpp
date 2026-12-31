@@ -1,5 +1,7 @@
 #include "variantlistmodel.h"
 
+#include <utility>
+
 VariantListModel::VariantListModel(QObject *parent)
     : QAbstractListModel(parent)
 {
@@ -17,11 +19,10 @@ QVariant VariantListModel::data(const QModelIndex &index, int role) const
     if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size())
         return QVariant();
 
-    const QVariantMap map = m_items.at(index.row()).toMap();
     const QByteArray name = m_roles.value(role);
     if (name.isEmpty())
         return QVariant();
-    return map.value(QString::fromUtf8(name));
+    return m_items.at(index.row()).value(QString::fromUtf8(name));
 }
 
 QHash<int, QByteArray> VariantListModel::roleNames() const
@@ -33,7 +34,7 @@ QVariantMap VariantListModel::get(int row) const
 {
     if (row < 0 || row >= m_items.size())
         return QVariantMap();
-    return m_items.at(row).toMap();
+    return m_items.at(row);
 }
 
 void VariantListModel::updateItem(int row, const QVariantMap &patch)
@@ -41,7 +42,7 @@ void VariantListModel::updateItem(int row, const QVariantMap &patch)
     if (row < 0 || row >= m_items.size() || patch.isEmpty())
         return;
 
-    QVariantMap map = m_items.at(row).toMap();
+    QVariantMap map = m_items.at(row);
     bool changed = false;
     for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
         if (map.value(it.key()) != it.value()) {
@@ -52,8 +53,7 @@ void VariantListModel::updateItem(int row, const QVariantMap &patch)
     if (!changed)
         return;
 
-    QVariantList one;
-    one.append(patch);
+    const QVector<QVariantMap> one{patch};
     bool newRoles = false;
     for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) {
         if (!m_roleIds.contains(it.key().toUtf8())) {
@@ -94,8 +94,12 @@ void VariantListModel::clear()
 
 void VariantListModel::setItems(const QVariantList &items)
 {
+    QVector<QVariantMap> maps;
+    maps.reserve(items.size());
+    for (const QVariant &value : items)
+        maps.append(value.toMap());
     beginResetModel();
-    m_items = items;
+    m_items = std::move(maps);
     rebuildRoles(m_items);
     endResetModel();
     emit countChanged();
@@ -105,9 +109,12 @@ void VariantListModel::appendItems(const QVariantList &items)
 {
     if (items.isEmpty())
         return;
+    QVector<QVariantMap> maps;
+    maps.reserve(items.size());
+    for (const QVariant &value : items)
+        maps.append(value.toMap());
     bool newRoles = false;
-    for (const QVariant &value : items) {
-        const QVariantMap map = value.toMap();
+    for (const QVariantMap &map : maps) {
         for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
             if (!m_roleIds.contains(it.key().toUtf8())) {
                 newRoles = true;
@@ -122,8 +129,8 @@ void VariantListModel::appendItems(const QVariantList &items)
         // 把 model.xxx 映射成固定 role id，实测 layoutChanged 不会让它看到新角色，
         // 只有 modelReset 才会重建 roleNames。保留已有数据原地 reset 即可。
         beginResetModel();
-        mergeRoles(items);
-        m_items.append(items);
+        mergeRoles(maps);
+        m_items.append(maps);
         if (m_maxItems > 0 && m_items.size() > m_maxItems)
             m_items.remove(0, m_items.size() - m_maxItems);
         endResetModel();
@@ -131,8 +138,8 @@ void VariantListModel::appendItems(const QVariantList &items)
         return;
     }
 
-    beginInsertRows(QModelIndex(), m_items.size(), m_items.size() + items.size() - 1);
-    m_items.append(items);
+    beginInsertRows(QModelIndex(), m_items.size(), m_items.size() + maps.size() - 1);
+    m_items.append(maps);
     endInsertRows();
 
     // 无限滚动模型封顶：丢掉最旧的行，避免长时间使用内存单调增长
@@ -150,7 +157,7 @@ void VariantListModel::appendItem(const QVariantMap &item)
     appendItems({item});
 }
 
-void VariantListModel::rebuildRoles(const QVariantList &items)
+void VariantListModel::rebuildRoles(const QVector<QVariantMap> &items)
 {
     m_roles.clear();
     m_roleIds.clear();
@@ -158,11 +165,10 @@ void VariantListModel::rebuildRoles(const QVariantList &items)
     mergeRoles(items);
 }
 
-bool VariantListModel::mergeRoles(const QVariantList &items)
+bool VariantListModel::mergeRoles(const QVector<QVariantMap> &items)
 {
     bool changed = false;
-    for (const QVariant &value : items) {
-        const QVariantMap map = value.toMap();
+    for (const QVariantMap &map : items) {
         for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
             const QByteArray name = it.key().toUtf8();
             if (m_roleIds.contains(name))

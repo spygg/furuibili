@@ -14,6 +14,7 @@ Item {
     // >0 表示已经点进某个收藏夹（收藏夹视图的第二层）
     property real openFolderId: 0
     property string openFolderTitle: ""
+    property bool accountLoggedIn: false
 
     signal backRequested()
     signal videoRequested(string bvid)
@@ -72,8 +73,30 @@ Item {
     }
 
     Component.onCompleted: {
+        accountLoggedIn = Account.loggedIn
         if (Account.loggedIn && Bili.favoriteFolders.count === 0)
             Bili.refreshFavorites()
+    }
+
+    Connections {
+        target: Account
+        function onProfileChanged() {
+            const now = Account.loggedIn
+            if (now === page.accountLoggedIn)
+                return
+            page.accountLoggedIn = now
+            if (!now) {
+                page.view = 0
+                page.openFolderId = 0
+                page.openFolderTitle = ""
+                Bili.clearFavorites()
+            } else if (page.visible) {
+                if (page.view === 1)
+                    Bili.refreshAllFavorites()
+                else
+                    page.refresh()
+            }
+        }
     }
 
     // 覆盖层页面必须自带不透明背景，否则会透出下面的「我的」页

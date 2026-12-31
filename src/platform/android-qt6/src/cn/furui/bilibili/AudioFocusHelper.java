@@ -90,17 +90,38 @@ public final class AudioFocusHelper {
         }
     }
 
+    private static void notifyFocusChange(int change) {
+        try {
+            nativeOnFocusChange(change);
+        } catch (Throwable t) {
+            Log.w(TAG, "native focus event failed: " + change, t);
+        }
+    }
+
+    private static void notifyBecomingNoisy() {
+        try {
+            nativeOnBecomingNoisy();
+        } catch (Throwable t) {
+            Log.w(TAG, "native noisy event failed", t);
+        }
+    }
+
     private static final AudioManager.OnAudioFocusChangeListener LISTENER = change -> {
         Log.i(TAG, "focus change=" + change);
-        if (change == AudioManager.AUDIOFOCUS_LOSS)
+        // 永久丢失和暂时丢失后焦点都不在我们手里了；若不清理，下次 request() 会误以为
+        // 仍持有焦点而不再向系统申请，暂停后恢复播放就抢不回焦点。
+        if (change == AudioManager.AUDIOFOCUS_LOSS
+                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
             sFocused = false;
-        nativeOnFocusChange(change);
+        notifyFocusChange(change);
     };
 
     private static AudioManager am(Context context) {
         if (sAm == null && context != null) {
-            sAm = (AudioManager) context.getApplicationContext()
-                    .getSystemService(Context.AUDIO_SERVICE);
+            Context app = context.getApplicationContext();
+            if (app == null)
+                app = context;
+            sAm = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
         }
         return sAm;
     }
@@ -110,11 +131,14 @@ public final class AudioFocusHelper {
      * 返回是否拿到焦点。
      */
     public static synchronized boolean request(Context context) {
+        if (context == null) return false;
         AudioManager mgr = am(context);
         if (mgr == null) return false;
 
-        registerNoisy(context.getApplicationContext());
-        registerSelfTest(context.getApplicationContext());
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        registerNoisy(app);
+        registerSelfTest(app);
 
         if (sFocused) return true;
         int result;
@@ -144,15 +168,16 @@ public final class AudioFocusHelper {
     /** 释放焦点（暂停/停止播放时调用）。收音机等场景不要长期占着焦点。 */
     public static synchronized void abandon(Context context) {
         AudioManager mgr = am(context);
-        if (mgr == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (sRequest != null) mgr.abandonAudioFocusRequest(sRequest);
-            } else {
-                mgr.abandonAudioFocus(LISTENER);
+        if (mgr != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (sRequest != null) mgr.abandonAudioFocusRequest(sRequest);
+                } else {
+                    mgr.abandonAudioFocus(LISTENER);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "abandonAudioFocus failed", t);
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "abandonAudioFocus failed", t);
         }
         sFocused = false;
     }
@@ -162,10 +187,13 @@ public final class AudioFocusHelper {
      * 与音频焦点解耦——用户在没播放时连上蓝牙、随后点播放也应走蓝牙。
      */
     public static synchronized void init(Context context) {
+        if (context == null)
+            return;
         AudioManager mgr = am(context);
         if (mgr == null)
             return;
-        registerDeviceCallback(context.getApplicationContext());
+        Context app = context.getApplicationContext();
+        registerDeviceCallback(app != null ? app : context);
         sBtAudioOn = hasBluetoothOutput();
         Log.i(TAG, "init: bluetooth audio output = " + sBtAudioOn);
     }
@@ -211,7 +239,7 @@ public final class AudioFocusHelper {
                 String what = intent.getStringExtra("what");
                 Log.i(TAG, "SELFTEST " + what);
                 if ("noisy".equals(what)) {
-                    nativeOnBecomingNoisy();
+                    notifyBecomingNoisy();
                     return;
                 }
                 int code = intent.getIntExtra("code", AudioManager.AUDIOFOCUS_LOSS);
@@ -230,14 +258,15 @@ public final class AudioFocusHelper {
         }
     }
 
-    private static void registerNoisy(Context appContext) {        if (sNoisy != null || appContext == null) return;
+    private static void registerNoisy(Context appContext) {
+        if (sNoisy != null || appContext == null) return;
         sNoisy = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent intent) {
                 if (intent == null) return;
                 if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
                     Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY");
-                    nativeOnBecomingNoisy();
+                    notifyBecomingNoisy();
                 }
             }
         };

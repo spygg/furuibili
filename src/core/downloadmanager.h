@@ -85,7 +85,7 @@ public:
     // DASH 合并完成回调：由 MergeRunnable（匿名命名空间里的 QRunnable）在合并线程
     // 结束后投递回 GUI 线程调用。lambda 里访问不到 private 成员，所以这条必须公开；
     // 除下载管理器自己之外不要调用它。
-    void onMergeFinished(const QString &id, const QString &output,
+    void onMergeFinished(const QString &id, quint64 token, const QString &output,
                          bool ok, const QString &error);
 
     // 「已缓存」列表操作：删除（可选连文件一起删）、清空、本地播放取路径
@@ -130,9 +130,11 @@ private:
         QVector<qint64> segSizes;
         int segIndex = 0;
         bool codeChecked = false;
-        bool merging = false;           // 合并线程正在跑：此时禁止并发续传，输出先落 .merge.tmp
+        bool merging = false;           // 合并线程正在跑：此时禁止并发续传
+        QString mergeTmp;               // 合并临时输出路径（每个 token 独立命名）
 
         bool dash = false;          // 是否走 DASH 双轨
+        bool videoDone = false;     // DASH 视频轨已完整落盘
         QString audioUrl;           // DASH 音频轨直链
         qint64 audioSize = 0;
         qint64 audioReceived = 0;
@@ -167,6 +169,7 @@ private:
     void applyHeaders(QNetworkRequest &request) const;
     QString uniqueFilePath(const QString &dir, const QString &base,
                            const QString &excludeId = QString()) const;
+    QString baseFileName(const QString &title, const QString &bvid) const;
     static QString sanitize(const QString &name);
 
     BiliClient *m_client = nullptr;
@@ -179,6 +182,8 @@ private:
     QHash<QString, QNetworkReply *> m_replies;
     QHash<QString, QFile *> m_files;
     QHash<QString, std::shared_ptr<std::atomic_bool>> m_mergeCancels;
+    QHash<QString, quint64> m_mergeTokens;
+    quint64 m_mergeSeq = 0;
     QThreadPool m_mergePool;
 
     QString m_saveDir;

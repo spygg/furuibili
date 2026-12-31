@@ -130,7 +130,7 @@ int readPacket(void *opaque, uint8_t *buf, int bufSize)
     if (n > 0)
         return static_cast<int>(n);
     if (n == 0)
-        return 0; // 文件读完，AVIO 约定返回 0
+        return AVERROR_EOF; // 文件读完必须返回 EOF，否则 demuxer 会把 0 当成重试/无效
     return AVERROR(EIO);
 }
 

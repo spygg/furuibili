@@ -50,8 +50,9 @@ private slots:
 
 private:
     explicit FeedbackManager(QObject *parent = nullptr);
+    ~FeedbackManager() override;
     QString ensurePhotoDir() const;
-    QString prepareLog() const;
+    QString prepareLog();
     QString deviceLabel() const;
     QString envBlock() const;
 

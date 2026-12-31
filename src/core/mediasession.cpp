@@ -5,6 +5,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QSaveFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -111,6 +113,7 @@ MediaSession::MediaSession(QObject *parent)
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     g_instance = this;
+    bool jniOk = false;
     QJniEnvironment env;
     if (env.jniEnv()) {
         jclass clazz = env.jniEnv()->FindClass(kServiceClass);
@@ -119,7 +122,10 @@ MediaSession::MediaSession(QObject *parent)
                 { const_cast<char *>("onNativeCommand"), const_cast<char *>("(IJ)V"),
                   reinterpret_cast<void *>(&onNativeCommand) },
             };
-            env.jniEnv()->RegisterNatives(clazz, method, 1);
+            if (env.jniEnv()->RegisterNatives(clazz, method, 1) == 0)
+                jniOk = true;
+            else
+                env.checkAndClearExceptions();
             env.jniEnv()->DeleteLocalRef(clazz);
         } else {
             env.checkAndClearExceptions();
@@ -127,10 +133,9 @@ MediaSession::MediaSession(QObject *parent)
                           QStringLiteral("[media] 找不到 MediaSessionService"));
         }
     }
-    m_supported = true;
+    m_supported = jniOk;
     m_net = new QNetworkAccessManager(this);
     m_net->setTransferTimeout(15000);
-    connect(m_net, &QNetworkAccessManager::finished, this, &MediaSession::onCoverFinished);
 #endif
 }
 
@@ -148,6 +153,8 @@ void MediaSession::update(const QString &title, const QString &subtitle,
                           double playbackRate)
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (!m_supported)
+        return;
     const qint64 duration = qint64(durationMs);
     const qint64 position = qint64(positionMs);
     const double rate = playbackRate > 0.0 ? playbackRate : 1.0;
@@ -185,6 +192,8 @@ void MediaSession::update(const QString &title, const QString &subtitle,
 void MediaSession::hide()
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (!m_supported)
+        return;
     m_playing = false;
     if (!m_serviceStarted)
         return;
@@ -205,7 +214,7 @@ void MediaSession::hide()
 void MediaSession::ensureService()
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    if (m_serviceStarted)
+    if (!m_supported || m_serviceStarted)
         return;
     QJniObject ctx = QNativeInterface::QAndroidApplication::context();
     if (!ctx.isValid())
@@ -213,7 +222,10 @@ void MediaSession::ensureService()
     QJniObject::callStaticMethod<void>(kServiceClass, "start", "(Landroid/content/Context;)V",
                                        ctx.object());
     QJniEnvironment env;
-    env.checkAndClearExceptions();
+    if (env.checkAndClearExceptions()) {
+        Logger::write(QStringLiteral("W"), QStringLiteral("[media] 启动前台服务失败"));
+        return;
+    }
     m_serviceStarted = true;
     m_metadataPushed = false;
     m_playbackPushed = false;
@@ -237,7 +249,8 @@ void MediaSession::pushMetadata()
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
         title.object<jstring>(), artist.object<jstring>(), album.object<jstring>(),
         cover.object<jstring>(), jlong(m_duration));
-    m_metadataPushed = true;
+    QJniEnvironment env;
+    m_metadataPushed = !env.checkAndClearExceptions();
 #endif
 }
 
@@ -247,7 +260,8 @@ void MediaSession::pushPlayback()
     QJniObject::callStaticMethod<void>(kServiceClass, "updatePlayback", "(ZJF)V",
                                        jboolean(m_playing), jlong(m_position),
                                        jfloat(m_playbackRate));
-    m_playbackPushed = true;
+    QJniEnvironment env;
+    m_playbackPushed = !env.checkAndClearExceptions();
 #endif
 }
 
@@ -285,7 +299,11 @@ void MediaSession::syncCover(const QString &url)
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, "Mozilla/5.0");
     req.setRawHeader("Referer", "https://www.bilibili.com/");
-    m_coverReply = m_net->get(req);
+    QNetworkReply *reply = m_net->get(req);
+    reply->setProperty("furui_cover_url", url);
+    m_coverReply = reply;
+    // 每个 reply 单独连接，abort 时 disconnect(this) 才能真正断开
+    connect(reply, &QNetworkReply::finished, this, [this, reply] { onCoverFinished(reply); });
 #else
     Q_UNUSED(url);
 #endif
@@ -298,28 +316,42 @@ void MediaSession::onCoverFinished(QNetworkReply *reply)
         m_coverReply = nullptr;
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const bool netOk = reply->error() == QNetworkReply::NoError;
+    const QString url = reply->property("furui_cover_url").toString();
     reply->deleteLater();
-    if (status != 200 || data.isEmpty())
+    if (!netOk || status != 200 || data.isEmpty() || url.isEmpty()
+        || url != m_coverRemote) {
+        if (url == m_coverRemote)
+            m_coverRemote.clear(); // 允许下次 update 重试
         return;
-    const QString url = reply->url().toString();
-    if (url != m_coverRemote)
+    }
+    QImage img;
+    if (!img.loadFromData(data)) {
+        m_coverRemote.clear();
         return;
+    }
+    if (img.width() > 512 || img.height() > 512)
+        img = img.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
                         + QStringLiteral("/mediacover");
+    QDir().mkpath(dir);
     const QString digest = QString::fromLatin1(
         QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Md5).toHex());
     const QString local = dir + QStringLiteral("/cover_") + digest + QStringLiteral(".img");
-    QFile f(local);
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(data);
-        f.close();
+    QSaveFile f(local);
+    if (f.open(QIODevice::WriteOnly) && img.save(&f, "JPEG", 85) && f.commit()) {
         m_coverLocal = local;
         // 封面缓存目录封顶 40 张（按修改时间保留最新），避免长期刷视频无限占盘
         const QFileInfoList covers = QDir(dir).entryInfoList(
             QStringList{QStringLiteral("cover_*.img")}, QDir::Files, QDir::Time);
         for (int i = 40; i < covers.size(); ++i)
             QFile::remove(covers.at(i).absoluteFilePath());
-        pushMetadata();
+        if (m_serviceStarted)
+            pushMetadata();
+    } else {
+        f.cancelWriting();
+        QFile::remove(local);
+        m_coverRemote.clear();
     }
 #else
     Q_UNUSED(reply);

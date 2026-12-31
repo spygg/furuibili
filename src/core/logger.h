@@ -14,6 +14,7 @@
 //     因此长期开启也只占 100 MB，导出时永远只有这一个文件。
 #include <QByteArray>
 #include <QMutex>
+#include <atomic>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -42,6 +43,8 @@ public:
     QString filePath() const;
     // 当前日志文件大小（字节，未落盘或文件不存在返回 0）
     qint64 fileSize() const;
+    // 把常驻句柄里的缓冲立刻刷到文件（开放 API 流式下载前调用）
+    void flushNow();
     // 读出日志文件内容，给开放 API「下载日志」用：
     //   maxBytes <= 0 读整个文件；> 0 只读尾部该字节数（从行边界开始）。
     // 调用前会先 flush 常驻句柄，保证刚写的行能读到。
@@ -80,6 +83,9 @@ private:
     QString m_dir; // 已创建的日志目录，避免每条日志都做一次 mkpath 系统调用
     QFile *m_file = nullptr;
     bool m_fileDirty = false;
+    qint64 m_rolloverSkipUntilSize = 0;
     QTimer *m_notifyTimer = nullptr;
     QTimer *m_flushTimer = nullptr;
+    std::atomic_bool m_notifyQueued{false};
+    std::atomic_bool m_flushQueued{false};
 };

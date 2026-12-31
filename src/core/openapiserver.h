@@ -13,6 +13,7 @@
 #include <QString>
 #include <QVariant>
 
+class QFile;
 class QTcpServer;
 class QTcpSocket;
 class BiliClient;
@@ -57,9 +58,12 @@ private:
     void handleRequest(QTcpSocket *socket, const QByteArray &request);
     void respond(QTcpSocket *socket, int code, const QString &contentType, const QByteArray &body,
                  const QByteArray &extraHeaders = QByteArray());
+    void streamFileTail(QTcpSocket *socket, const QString &path, qint64 tailBytes,
+                        const QByteArray &extraHeaders);
+    void pumpStream(QTcpSocket *socket);
     QByteArray statusJson() const;
     QByteArray helpJson() const;
-    QByteArray consoleHtml() const;
+    QByteArray consoleHtml(const QString &token) const;
     QByteArray listJson(const QString &path, int limit) const;
     QByteArray downloadsJson() const;
     // 在线升级的当前状态（版本、是否检查中、下载进度、更新说明）
@@ -69,6 +73,7 @@ private:
     QTcpServer *m_server = nullptr;
     QHash<QTcpSocket *, QByteArray> m_buffers;
     QHash<QTcpSocket *, QByteArray> m_origins;
+    QHash<QTcpSocket *, QFile *> m_streams;
 
     BiliClient *m_client = nullptr;
     AccountManager *m_account = nullptr;

@@ -105,6 +105,10 @@ private:
     bool m_webImportInFlight = false;
     int m_ticks = 0;
     bool m_polling = false;
+    int m_profileGeneration = 0; // refresh/nav 代次：登出后旧 nav 不得回写
+    int m_relationGeneration = 0;
+    int m_loginGeneration = 0; // 密码登录代次
+    QString m_pendingLoginSource; // 等 nav 校验通过后才发 loginSucceeded
 
     bool m_busy = false;
     QString m_loginError;

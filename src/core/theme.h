@@ -6,6 +6,8 @@
 #include <QTimer>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+class QProcess;
+
 // 设计令牌：颜色 / 圆角 / 间距，QML 侧统一 Theme.xxx（C++ 单例，避免 QML 单例作用域问题）
 //
 // 明暗两套配色都在这里定义，页面只引用令牌，不写死色值：
@@ -178,6 +180,8 @@ signals:
 
 private:
     void refreshSystemDark();
+    void probeSystemDarkAsync();
+    void applySystemDark(bool dark);
     void updateWatch();
     static bool detectSystemDark();
     // 系统原生控件（默认右键菜单、输入框选区）也跟主题走
@@ -188,6 +192,7 @@ private:
     qreal m_scale = 1.0;
     // 拿不到 colorScheme 的平台上（部分 Linux 桌面）定期复核系统外观
     QTimer m_watch;
+    QProcess *m_probe = nullptr;
 
     static Theme *s_instance;
 };

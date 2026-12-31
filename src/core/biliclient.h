@@ -422,6 +422,10 @@ private:
     int m_unreadReply = 0;
     int m_unreadAt = 0;
     int m_unreadLike = 0;
+    int m_unreadSeq = 0;
+    int m_popularSeq = 0;
+    int m_favFolderSeq = 0;
+    int m_interactionSeq = 0;
 
     int m_homeFreshIdx = 1;
     bool m_homeHasMore = true;

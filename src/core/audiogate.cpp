@@ -87,20 +87,32 @@ void AudioGate::setPlaying(bool playing)
         return;
 
     if (playing) {
+        QJniEnvironment env;
         const jboolean ok = QJniObject::callStaticMethod<jboolean>(
             "cn/furui/bilibili/AudioFocusHelper", "request",
             "(Landroid/content/Context;)Z", context.object());
-        QJniEnvironment env;
-        if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose))
+        if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose)) {
+            // JNI 异常时保持未占用，下次播放/恢复会重新申请
+            m_playing = false;
+            Logger::write(QStringLiteral("W"), QStringLiteral("[audio] 申请音频焦点异常"));
+            emit interrupted(tr("无法获得音频焦点，已暂停播放"));
             return;
+        }
+        if (!ok) {
+            // 被系统拒绝时不能把状态记成「已占用」，否则之后永远不再申请焦点；
+            // 同时必须通知界面暂停，否则没有焦点也会继续出声，与其他应用叠加。
+            m_playing = false;
+            Logger::write(QStringLiteral("W"), QStringLiteral("[audio] 申请音频焦点被拒绝"));
+            emit interrupted(tr("音频焦点被占用，已暂停播放"));
+            return;
+        }
         m_playing = true;
-        Logger::write(QStringLiteral("I"),
-                      QStringLiteral("[audio] 申请音频焦点 %1").arg(ok ? "成功" : "被拒绝"));
+        Logger::write(QStringLiteral("I"), QStringLiteral("[audio] 申请音频焦点成功"));
     } else {
+        QJniEnvironment env;
         QJniObject::callStaticMethod<void>("cn/furui/bilibili/AudioFocusHelper", "abandon",
                                            "(Landroid/content/Context;)V", context.object());
-        QJniEnvironment env;
-        env.checkAndClearExceptions();
+        env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose);
         m_playing = false;
     }
 #else
@@ -141,9 +153,13 @@ void AudioGate::init()
                                        "(Landroid/content/Context;)V", context.object());
     QJniEnvironment env;
     env.checkAndClearExceptions();
-    const jboolean on = QJniObject::callStaticMethod<jboolean>(
-        "cn/furui/bilibili/AudioFocusHelper", "isBluetoothAudioOn", "()Z");
-    env.checkAndClearExceptions();
+    jboolean on = false;
+    if (!env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose)) {
+        on = QJniObject::callStaticMethod<jboolean>(
+            "cn/furui/bilibili/AudioFocusHelper", "isBluetoothAudioOn", "()Z");
+        if (env.checkAndClearExceptions(QJniEnvironment::OutputMode::Verbose))
+            on = false;
+    }
     if (m_btAudioOn != on) {
         m_btAudioOn = on;
         emit btAudioChanged();

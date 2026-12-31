@@ -159,6 +159,9 @@ Item {
             Timer {
                 id: life
                 repeat: false
+                // 暂停/切后台时停止生命周期计时，恢复播放后再继续；
+                // 否则弹幕会在暂停期间被悄悄删掉，恢复后时间轴断档
+                running: dmLayer.playing && dmLayer.active && dmLayer.onStage
                 onTriggered: dmLayer.removeByUid(model.uid)
             }
 
@@ -174,7 +177,6 @@ Item {
                 } else {
                     life.interval = 4200
                 }
-                life.start()
             }
         }
     }

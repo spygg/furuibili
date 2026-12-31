@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMutexLocker>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
@@ -202,6 +203,14 @@ qint64 Logger::fileSize() const
     return info.exists() ? info.size() : 0;
 }
 
+void Logger::flushNow()
+{
+    QMutexLocker lock(&m_mutex);
+    if (m_file)
+        m_file->flush();
+    m_fileDirty = false;
+}
+
 QByteArray Logger::fileTail(qint64 maxBytes) const
 {
     QString path;
@@ -248,9 +257,18 @@ void Logger::clearRing()
 
 void Logger::scheduleNotify()
 {
-    // append() 可能来自任意线程：定时器只能在所属线程启动
+    // append() 可能来自任意线程：定时器只能在所属线程启动。
+    // 同一时刻只投递一个排队回调，避免日志密集时事件队列被塞满。
     if (QThread::currentThread() != thread()) {
-        QMetaObject::invokeMethod(this, [this] { scheduleNotify(); }, Qt::QueuedConnection);
+        if (!m_notifyQueued.exchange(true)) {
+            QMetaObject::invokeMethod(
+                this,
+                [this] {
+                    m_notifyQueued = false;
+                    scheduleNotify();
+                },
+                Qt::QueuedConnection);
+        }
         return;
     }
     if (m_notifyTimer && !m_notifyTimer->isActive())
@@ -260,7 +278,15 @@ void Logger::scheduleNotify()
 void Logger::scheduleFlush()
 {
     if (QThread::currentThread() != thread()) {
-        QMetaObject::invokeMethod(this, [this] { scheduleFlush(); }, Qt::QueuedConnection);
+        if (!m_flushQueued.exchange(true)) {
+            QMetaObject::invokeMethod(
+                this,
+                [this] {
+                    m_flushQueued = false;
+                    scheduleFlush();
+                },
+                Qt::QueuedConnection);
+        }
         return;
     }
     if (m_flushTimer && !m_flushTimer->isActive())
@@ -281,24 +307,39 @@ void Logger::rollOver()
     // 调用者已持有 m_mutex
     closeFile();
     QFile in(m_path);
-    if (!in.open(QIODevice::ReadOnly))
+    if (!in.open(QIODevice::ReadOnly)) {
+        m_rolloverSkipUntilSize = kMaxFileBytes + 8LL * 1024 * 1024;
         return;
-    if (in.size() > kKeepFileBytes) {
-        in.seek(in.size() - kKeepFileBytes);
-        QByteArray tail = in.readAll();
-        const int nl = tail.indexOf('\n');
-        if (nl >= 0 && nl + 1 < tail.size())
-            tail = tail.mid(nl + 1);
-        in.close();
-        QFile out(m_path);
-        if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            out.write(tail);
-            out.flush();
-            out.close();
-        }
-    } else {
-        in.close();
     }
+    bool rewritten = true;
+    if (in.size() > kKeepFileBytes) {
+        if (!in.seek(in.size() - kKeepFileBytes)) {
+            rewritten = false;
+        } else {
+            QByteArray tail = in.readAll();
+            const int nl = tail.indexOf('\n');
+            if (nl >= 0 && nl + 1 < tail.size())
+                tail = tail.mid(nl + 1);
+            in.close();
+            if (tail.isEmpty()) {
+                rewritten = false;
+            } else {
+                // QSaveFile 写临时文件成功后再原子替换；失败时原日志完整保留。
+                QSaveFile out(m_path);
+                rewritten = out.open(QIODevice::WriteOnly)
+                            && out.write(tail) == tail.size()
+                            && out.commit();
+                if (!rewritten)
+                    out.cancelWriting();
+            }
+        }
+    }
+    if (in.isOpen())
+        in.close();
+    if (rewritten)
+        m_rolloverSkipUntilSize = 0;
+    else
+        m_rolloverSkipUntilSize = kMaxFileBytes + 8LL * 1024 * 1024;
     m_file = new QFile(m_path);
     if (!m_file->open(QIODevice::WriteOnly | QIODevice::Append)) {
         delete m_file;
@@ -342,20 +383,25 @@ void Logger::append(const QString &level, const QString &message)
                     m_file = nullptr;
                 }
             }
-            // 超过 100 MB 就只保留尾部一段，先保住上限再写新行
-            if (m_file && m_file->size() > kMaxFileBytes) {
+            // 超过 100 MB 就只保留尾部一段，先保住上限再写新行。
+            // 轮转失败后进入退避，避免每条日志都重读重写 20MB。
+            if (m_file && m_file->size() > kMaxFileBytes
+                && m_file->size() >= m_rolloverSkipUntilSize) {
                 rollOver();
             }
             if (m_file) {
-                m_file->write(line.toUtf8());
-                m_file->write("\n");
-                m_fileDirty = true;
-                needFlush = true;
-                // W/E/F 立即落盘保住关键现场；普通行交给 1 秒批量 flush，减少写盘次数
-                if (level == QLatin1String("W") || level == QLatin1String("E")
-                    || level == QLatin1String("F")) {
-                    m_file->flush();
-                    m_fileDirty = false;
+                const QByteArray bytes = line.toUtf8();
+                const bool wrote = m_file->write(bytes) == bytes.size()
+                                   && m_file->write("\n") == 1;
+                if (wrote) {
+                    m_fileDirty = true;
+                    needFlush = true;
+                    // W/E/F 立即落盘保住关键现场；普通行交给 1 秒批量 flush，减少写盘次数
+                    if (level == QLatin1String("W") || level == QLatin1String("E")
+                        || level == QLatin1String("F")) {
+                        m_file->flush();
+                        m_fileDirty = false;
+                    }
                 }
             }
         }

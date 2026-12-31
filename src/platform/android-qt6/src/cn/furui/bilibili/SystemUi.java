@@ -165,7 +165,8 @@ public class SystemUi {
         @Override
         public void run() {
             final Activity activity = sActivity.get();
-            if (activity == null || sGuardRounds <= 0)
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                    || sGuardRounds <= 0)
                 return;
             applyEdgeToEdge(activity);
             sGuardRounds--;
@@ -238,12 +239,19 @@ public class SystemUi {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (activity.isFinishing() || activity.isDestroyed())
+                    return;
+                // 新的 Activity / 主题状态已覆盖本次下发时直接丢弃旧任务
+                if (sBarsActivity.get() != activity || sLastLight != light)
+                    return;
                 applySystemBars(activity, light);
             }
         });
     }
 
     private static void applySystemBars(final Activity activity, final boolean light) {
+        if (activity.isFinishing() || activity.isDestroyed())
+            return;
         Window window = activity.getWindow();
         if (window == null)
             return;
@@ -258,6 +266,11 @@ public class SystemUi {
             window.getDecorView().postDelayed(new Runnable() {
                 @Override
                 public void run() {
+                    if (activity.isFinishing() || activity.isDestroyed())
+                        return;
+                    // 延迟补刷期间若换了 Activity 或主题，旧任务不能覆盖新状态
+                    if (sBarsActivity.get() != activity || sLastLight != light)
+                        return;
                     final Window w = activity.getWindow();
                     if (w == null)
                         return;
@@ -326,22 +339,29 @@ public class SystemUi {
         final int want = on ? 1 : 0;
         if (sKeepActivity.get() == activity && sKeepState == want)
             return;
-        sKeepActivity = new WeakReference<>(activity);
-        sKeepState = want;
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (activity.isFinishing() || activity.isDestroyed())
+                    return;
+                // 旧 Activity 的延迟任务不能覆盖新 Activity 的状态
+                final Activity currentActivity = sActivity.get();
+                if (currentActivity != null && currentActivity != activity)
+                    return;
                 Window window = activity.getWindow();
                 if (window == null)
                     return;
                 final boolean current = (window.getAttributes().flags
                         & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0;
-                if (current == on)
-                    return;
-                if (on)
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                else
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (current != on) {
+                    if (on)
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    else
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+                // 只有真正应用到窗口后才记录缓存，失败时下次还能重试
+                sKeepActivity = new WeakReference<>(activity);
+                sKeepState = want;
             }
         });
     }
@@ -465,10 +485,13 @@ public class SystemUi {
 
     private static Activity resolveActivity(Context context) {
         Activity fromRef = sActivity.get();
-        if (fromRef != null)
+        if (fromRef != null && !fromRef.isFinishing() && !fromRef.isDestroyed())
             return fromRef;
-        if (context instanceof Activity)
-            return (Activity) context;
+        if (context instanceof Activity) {
+            Activity a = (Activity) context;
+            if (!a.isFinishing() && !a.isDestroyed())
+                return a;
+        }
         return null;
     }
 }

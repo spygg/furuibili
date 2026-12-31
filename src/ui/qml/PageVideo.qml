@@ -81,7 +81,14 @@ Item {
     property real lastAudioSyncAt: 0
     property bool audioSeekPending: false
 
-    onBvidChanged: if (bvid !== "") Bili.loadVideo(bvid)
+    onBvidChanged: {
+        if (bvid === "")
+            return
+        // 从本地缓存切到相关推荐/其它视频时，localFile 只属于原视频，不能继续播
+        if (localFile !== "" && info && info.bvid && String(info.bvid) !== bvid)
+            localFile = ""
+        Bili.loadVideo(bvid)
+    }
 
     // ---------------- 播放器 ----------------
     // 系统输出设备：Qt 的 AudioOutput 只在创建时取一次默认设备，之后蓝牙 /
@@ -116,7 +123,7 @@ Item {
     // 主播放器：单文件模式播完整 mp4（有声音）；DASH 模式播视频轨（无音轨，静音）
     MediaPlayer {
         id: player
-        audioOutput: AudioOutput { id: mainAudio; volume: page.dashAudio ? 0 : 1.0 }
+        audioOutput: AudioOutput { id: mainAudio; muted: page.dashAudio }
         videoOutput: videoOut
         playbackRate: page.playbackRate
 
@@ -136,11 +143,14 @@ Item {
                 page.pokeControls()
             } else if (playbackState === MediaPlayer.PausedState) {
                 recoverResetTimer.stop()
-                if (audioPlayer.playbackState === MediaPlayer.PlayingState)
+                // 音频轨可能仍在加载/已起播：无条件暂停，避免主画面暂停后音频自己响起
+                if (page.dashAudio && audioPlayer.playbackState !== MediaPlayer.StoppedState)
                     audioPlayer.pause()
+                page.controlsVisible = true
             } else if (playbackState === MediaPlayer.StoppedState) {
                 recoverResetTimer.stop()
                 audioPlayer.stop()
+                page.controlsVisible = true
             }
             // 播放时向系统申请音频焦点，暂停时释放：申请到之后别的应用出声
             // （来电、导航播报、另一个播放器）系统会通知我们，见下面的 Connections
@@ -183,7 +193,7 @@ Item {
     // 位置靠 syncAudio() 漂移校正对齐
     MediaPlayer {
         id: audioPlayer
-        audioOutput: AudioOutput { id: auxAudio; volume: 1.0 }
+        audioOutput: AudioOutput { id: auxAudio; muted: !page.dashAudio }
         playbackRate: page.playbackRate
 
         onErrorOccurred: (error, errorString) => page.onPlayerStreamError("audio", errorString)
@@ -258,6 +268,22 @@ Item {
         // 转屏动画 + Qt 重排需要时间，350ms 太早读到的还是旧方向的安全区
         interval: 600
         onTriggered: Platform.refreshInsets(page.Window.window)
+    }
+
+    // 窗口被系统/快捷键退出全屏（如 Esc、桌面窗口管理器）时同步页面状态，
+    // 否则 playerFullscreen 仍为 true，标题栏与安全区会保持全屏布局。
+    Connections {
+        target: page.Window.window
+
+        function onVisibilityChanged() {
+            var w = page.Window.window
+            if (!w || !page.fullscreen)
+                return
+            if (w.visibility === Window.Windowed || w.visibility === Window.Maximized) {
+                page.fullscreen = false
+                page.fullscreenToggled(false)
+            }
+        }
     }
 
     Connections {
@@ -361,11 +387,16 @@ Item {
                 page.pendingSeek = page.posMs
 
             // DASH：视频轨静音渲染 + 音频轨单独播；单文件：一条流带音轨
-            page.dashAudio = result.audioUrl !== undefined
+            const hasAudio = result.audioUrl !== undefined
                     && String(result.audioUrl || "").length > 0
-            page.audioSeekPending = page.dashAudio
+            // 先停旧音轨并清空 source，再切 dashAudio（解除主输出静音）并挂新音轨，
+            // 避免旧音轨 sink 尚未异步停止时与新单文件流短暂重叠
             audioPlayer.stop()
-            audioPlayer.source = page.dashAudio ? String(result.audioUrl) : ""
+            audioPlayer.source = ""
+            page.dashAudio = hasAudio
+            page.audioSeekPending = hasAudio
+            if (hasAudio)
+                audioPlayer.source = String(result.audioUrl)
             // 是否起播由 onMediaStatusChanged 依据 Settings.autoPlay 决定；
             // 这里无条件 play() 会让「进入视频自动播放」开关形同虚设。
             if (page.recovering)
@@ -447,10 +478,10 @@ Item {
         page.recoverAttempts = 0
         page.expectPlaying = (Settings.autoPlay || resumeMs > 0)
         danmakuItems = []
-        dashAudio = false
-        player.stop()
         audioPlayer.stop()
         audioPlayer.source = ""
+        player.stop()
+        dashAudio = false
         if (resumeMs > 1000)
             page.showToast(qsTr("已续播至 %1").arg(page.formatMs(resumeMs)))
         // 已缓存视频：直接播本地文件（离线可用），网络详情仍照常加载
@@ -633,15 +664,20 @@ Item {
                 || audioPlayer.mediaStatus === MediaPlayer.BufferingMedia
                 || audioPlayer.mediaStatus === MediaPlayer.StalledMedia)
             return
-        if (audioPlayer.playbackState !== MediaPlayer.PlayingState) {
+        if (audioPlayer.mediaStatus !== MediaPlayer.LoadedMedia) {
             if (audioPlayer.mediaStatus === MediaPlayer.InvalidMedia) {
                 page.onPlayerStreamError("audio-invalid", "DASH 音轨进入 InvalidMedia")
                 return
             }
+            return
+        }
+        if (audioPlayer.playbackState !== MediaPlayer.PlayingState) {
+            // 音频轨掉队未启动：对齐位置并重新拉起，而不是只 setPosition 等下一轮
             // 音轨短暂停顿时加冷却重启，避免每次位置回调（近每帧）反复 play()
             const nowMs = Date.now()
             if (nowMs - lastAudioPlayAttemptAt >= 2000) {
                 lastAudioPlayAttemptAt = nowMs
+                audioPlayer.setPosition(Math.max(0, player.position))
                 audioPlayer.play()
             }
             return
@@ -810,8 +846,18 @@ Item {
         // 把窗口拉回普通态并通知外层复位 playerFullscreen，否则窗口会留在
         // 全屏、自绘标题栏却不显示，既拖不动也关不掉。
         var win = page.Window.window
-        if (win && win.visibility === Window.FullScreen)
-            win.showNormal()
+        if (win && win.visibility === Window.FullScreen) {
+            if (page.wasMaximized)
+                win.showMaximized()
+            else
+                win.showNormal()
+        }
+        // 页面销毁时播放器不会稳定地再触发一次 playbackStateChanged，
+        // 这里显式停播并释放音频焦点，避免离开视频页后仍占着焦点/保持播放态。
+        if (typeof Audio !== "undefined")
+            Audio.setPlaying(false)
+        player.stop()
+        audioPlayer.stop()
         fullscreenToggled(false)
         if (typeof Tray !== "undefined")
             Tray.setNowPlaying("", false)
