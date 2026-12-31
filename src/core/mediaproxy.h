@@ -62,9 +62,11 @@ private:
     QHash<QString, QString> m_urls;    // token -> 主远端地址
     QHash<QString, QStringList> m_backups; // token -> 备用 CDN 地址列表
     QHash<QString, QString> m_reverse; // 远端地址 -> token
-    QStringList m_tokenOrder;          // 插入顺序，prune 用（token 已不是数字）
+    QHash<QString, int> m_activeTokens; // token -> 活跃会话数（prune 时保护）
+    QStringList m_tokenOrder;          // LRU 顺序，prune 用（token 已不是数字）
     quint64 m_counter = 0;
     int m_port = 0;
+    int m_activeSessions = 0;
     bool m_lanMode = false;
     int m_lanClients = 0;
     QTimer m_lanIdleTimer;

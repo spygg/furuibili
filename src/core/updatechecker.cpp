@@ -567,9 +567,9 @@ QString androidCopyToDownloads(const QString &path, const QString &displayName)
 class HashRunnable : public QRunnable
 {
 public:
-    HashRunnable(const QString &path, quint64 gen,
+    HashRunnable(const QString &path, quint64 gen, std::shared_ptr<std::atomic_bool> cancel,
                  std::function<void(quint64, const QString &, const QString &)> done)
-        : m_path(path), m_gen(gen), m_done(std::move(done))
+        : m_path(path), m_gen(gen), m_cancel(std::move(cancel)), m_done(std::move(done))
     {
         setAutoDelete(true);
     }
@@ -583,6 +583,10 @@ public:
         }
         QCryptographicHash hash(QCryptographicHash::Sha256);
         while (!f.atEnd()) {
+            if (m_cancel && m_cancel->load()) {
+                m_done(m_gen, QString(), QStringLiteral("校验已取消"));
+                return;
+            }
             const QByteArray chunk = f.read(1 << 20);
             if (chunk.isEmpty() && f.error() != QFileDevice::NoError) {
                 m_done(m_gen, QString(),
@@ -597,6 +601,7 @@ public:
 private:
     QString m_path;
     quint64 m_gen;
+    std::shared_ptr<std::atomic_bool> m_cancel;
     std::function<void(quint64, const QString &, const QString &)> m_done;
 };
 
@@ -609,6 +614,7 @@ struct UpdateChecker::FetchState {
     QString bestVersion;  // 已拿到的最高版本
     QString bestUrl;      // 最高版本来自哪条线路（排障用：能看出是不是走了慢镜像）
     QJsonObject best;     // 与 bestVersion 对应的清单
+    QList<QPointer<QNetworkReply>> replies;
     // 已经出过结论就不再改：宽限计时器和「全部回包」两条路径都会走到 finishCheck
     bool finished = false;
     bool graceStarted = false;
@@ -759,6 +765,7 @@ void UpdateChecker::fetchFrom(const QList<QUrl> &urls, const QString &apiVersion
     // 第一个合法结果到手后再等一小会儿收其它节点
     for (const QUrl &url : urls) {
         QNetworkReply *reply = get(url, kManifestTimeoutMs);
+        state->replies.append(reply);
         connect(reply, &QNetworkReply::finished, this, [this, reply, state, url] {
             reply->deleteLater();
             QString version;
@@ -792,8 +799,17 @@ void UpdateChecker::finishCheck(const std::shared_ptr<FetchState> &state)
     if (state->finished)
         return;
     state->finished = true;
+    // 已经有结论后中止仍在途的其它镜像请求，避免继续占用连接/CPU
+    for (const QPointer<QNetworkReply> &probe : state->replies) {
+        if (probe && probe->isRunning())
+            probe->abort();
+    }
 
-    if (!state->bestVersion.isEmpty()) {
+    // API 给出的最新 tag 是可信根：镜像缓存比它旧时不能覆盖，回退到 API 版本
+    const bool mirrorUsable = !state->bestVersion.isEmpty()
+        && (state->apiVersion.isEmpty()
+            || compareVersion(state->bestVersion, state->apiVersion) >= 0);
+    if (mirrorUsable) {
         Logger::write(QStringLiteral("I"),
                       QStringLiteral("[update] 清单来自 %1（v%2）")
                           .arg(state->bestUrl, state->bestVersion));
@@ -1089,6 +1105,26 @@ void UpdateChecker::startDownload(const QString &urlString, quint64 gen)
     req.setTransferTimeout(kDownloadIdleTimeoutMs);
     QNetworkReply *reply = m_net->get(req);
     m_downloadReply = reply;
+    reply->setReadBufferSize(1 << 20);
+
+    // 传输超时会被任何一点新数据刷新：异常线路每秒挤 1 字节即可无限续命。
+    // 独立看门狗按固定窗口检查实际落盘推进量，低于阈值即中断并回退下一条线路。
+    auto *trickleTimer = new QTimer(reply);
+    trickleTimer->setInterval(kDownloadIdleTimeoutMs);
+    auto lastBytes = std::make_shared<qint64>(0);
+    connect(trickleTimer, &QTimer::timeout, this, [this, reply, out, gen, lastBytes] {
+        if (gen != m_gen)
+            return;
+        const qint64 written = out->size();
+        if (written - *lastBytes < 16 * 1024) {
+            reply->setProperty("furui_fail",
+                               QStringLiteral("下载速度过慢或连接停滞，已切换线路"));
+            reply->abort();
+            return;
+        }
+        *lastBytes = written;
+    });
+    trickleTimer->start();
 
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, out, gen] {
         if (gen != m_gen)
@@ -1364,12 +1400,25 @@ void UpdateChecker::beginVerify(const QString &path, quint64 gen)
         return;
     }
 
-    const auto done = [this](quint64 g, const QString &sha, const QString &err) {
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    m_verifyCancel = cancel;
+    const QString verifyPath = path;
+    const auto done = [this, verifyPath](quint64 g, const QString &sha, const QString &err) {
         QMetaObject::invokeMethod(
             this,
-            [this, g, sha, err] {
-                if (g != m_gen)
+            [this, g, sha, err, verifyPath] {
+                if (g == m_gen || m_pendingPath == verifyPath)
+                    m_hashInFlight = false;
+                if (g != m_gen) {
+                    // 已取消/重新下载：等 worker 释放文件后再删，避免 Windows 删除失败残留。
+                    // 若新一轮已进入校验，文件归新流程管理，不能误删。
+                    if (!m_verifying) {
+                        if (m_pendingPath == verifyPath)
+                            m_pendingPath.clear();
+                        QFile::remove(verifyPath);
+                    }
                     return;
+                }
                 // path 由外部闭包带不进来（Runnable 只回传内容），这里从成员取：
                 // beginVerify 已把落盘路径记在 m_pendingPath
                 if (!err.isEmpty()) {
@@ -1385,7 +1434,8 @@ void UpdateChecker::beginVerify(const QString &path, quint64 gen)
             },
             Qt::QueuedConnection);
     };
-    QThreadPool::globalInstance()->start(new HashRunnable(path, gen, done));
+    m_hashInFlight = true;
+    QThreadPool::globalInstance()->start(new HashRunnable(path, gen, cancel, done));
 }
 
 void UpdateChecker::finishVerify(QString path, bool ok, const QString &why)
@@ -1398,12 +1448,23 @@ void UpdateChecker::finishVerify(QString path, bool ok, const QString &why)
     stopKeepAlive();
 
     if (!ok) {
-        m_progress = 0;
-        m_downloadedPath.clear();
-        m_copiedName.clear();
         // 坏包必须删掉：留着的话下次点「安装更新」会把旧包交给安装器
         QFile::remove(path);
         Logger::write(QStringLiteral("W"), QStringLiteral("[update] 校验失败：%1").arg(why));
+        // 队列里还有候选线路时继续回退，避免一个坏镜像白白浪费整次更新
+        if (m_queueIndex + 1 < m_queue.size()) {
+            ++m_queueIndex;
+            m_downloading = true;
+            m_verifying = false;
+            m_progress = -1;
+            m_lastResult.clear();
+            emit stateChanged();
+            startDownload(m_queue.at(m_queueIndex), m_gen);
+            return;
+        }
+        m_progress = 0;
+        m_downloadedPath.clear();
+        m_copiedName.clear();
         m_lastResult = why;
         emit stateChanged();
         emit downloadFailed(why);
@@ -1462,32 +1523,52 @@ void UpdateChecker::downloadUpdate()
 {
     if (m_checking || m_remoteVersion.isEmpty())
         return;
+    // 没有可信摘要时不要先下完整包再拒绝（最多 1GB 流量/时间全白费）
+    if (m_expectedSha256.isEmpty()) {
+        const QString why = QStringLiteral("缺少官方 SHA-256 摘要，无法验证更新包，已取消下载");
+        Logger::write(QStringLiteral("W"), QStringLiteral("[update] %1").arg(why));
+        m_lastResult = why;
+        emit stateChanged();
+        emit downloadFailed(why);
+        return;
+    }
     // 与福瑞音乐一致：每次下载都开启新代次，旧探测/下载/校验的迟到回调全部作废，
     // 并 abort 在途连接。下载中再点就是「重新下载」，断网或线路卡死时不会锁死按钮。
     ++m_gen;
+    if (m_verifyCancel)
+        m_verifyCancel->store(true);
     if (m_downloadReply) {
+        m_downloadReply->disconnect(this);
         m_downloadReply->abort();
         m_downloadReply.clear();
     }
-    for (QPointer<QNetworkReply> &probe : m_probeReplies) {
-        if (probe)
-            probe->abort();
-    }
+    // 先复制并清空，再 abort：abort 可能同步触发 finished 修改 m_probeReplies
+    const auto probes = m_probeReplies;
     m_probeReplies.clear();
+    for (const QPointer<QNetworkReply> &probe : probes) {
+        if (probe) {
+            probe->disconnect(this);
+            probe->abort();
+            probe->deleteLater();
+        }
+    }
     Logger::write(QStringLiteral("I"),
                   QStringLiteral("[update] 用户触发下载，作废旧请求"));
     stopKeepAlive(); // 上一轮若停在保活状态，先收掉再按新进度开启
+    const bool wasVerifying = m_hashInFlight;
     m_downloading = true;
     m_verifying = false;
     m_paused = false;   // 新一轮下载：清掉上一轮的后台暂停状态
     m_progress = -1;   // 探测阶段不确定进度，与福瑞音乐一致
     m_copiedName.clear();
     m_downloadedPath.clear();
-    // 校验中被新一轮下载打断时，已落盘但尚未校验通过的安装包必须删除，
-    // 不能留在更新目录里被用户手动安装。
+    // 校验中被新一轮下载打断时，等 HashRunnable 释放文件后由回调删除；
+    // 未在校验则立即删除旧的未确认安装包。
     if (!m_pendingPath.isEmpty()) {
-        QFile::remove(m_pendingPath);
-        m_pendingPath.clear();
+        if (!wasVerifying)
+            QFile::remove(m_pendingPath);
+        if (!wasVerifying)
+            m_pendingPath.clear();
     }
     m_queue.clear();
     m_queueIndex = 0;
@@ -1502,22 +1583,30 @@ void UpdateChecker::downloadUpdate()
 void UpdateChecker::cancelDownload()
 {
     ++m_gen;
+    if (m_verifyCancel)
+        m_verifyCancel->store(true);
     if (m_downloadReply) {
+        m_downloadReply->disconnect(this);
         m_downloadReply->abort();
         m_downloadReply.clear();
     }
-    for (QPointer<QNetworkReply> &probe : m_probeReplies) {
-        if (probe)
-            probe->abort();
-    }
+    const auto probes = m_probeReplies;
     m_probeReplies.clear();
+    for (const QPointer<QNetworkReply> &probe : probes) {
+        if (probe) {
+            probe->disconnect(this);
+            probe->abort();
+            probe->deleteLater();
+        }
+    }
     // 取消是唯一真正「丢弃半成品」的入口：前台服务/暂停状态一并收掉
     m_paused = false;
     stopKeepAlive();
     if (!m_downloading && !m_verifying)
         return;
-    // 校验中的包尚未确认安全，取消时立即删除，避免被手动安装。
-    if (!m_pendingPath.isEmpty()) {
+    const bool wasVerifying = m_hashInFlight;
+    // 校验中的包尚未确认安全：等 HashRunnable 释放文件后由回调删除
+    if (!m_pendingPath.isEmpty() && !wasVerifying) {
         QFile::remove(m_pendingPath);
         m_pendingPath.clear();
     }
@@ -1526,7 +1615,8 @@ void UpdateChecker::cancelDownload()
     m_progress = 0;
     m_copiedName.clear();
     m_downloadedPath.clear();
-    m_pendingPath.clear();
+    if (!wasVerifying)
+        m_pendingPath.clear();
     emit stateChanged();
     Logger::write(QStringLiteral("I"), QStringLiteral("[update] 已取消下载"));
 }

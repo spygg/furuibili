@@ -29,6 +29,7 @@
 #include <QStringList>
 #include <QUrl>
 #include <QVariantList>
+#include <atomic>
 #include <memory>
 
 class QNetworkAccessManager;
@@ -186,6 +187,8 @@ private:
     QString m_copiedName;         // 复制到公共下载目录后的实际名
     // 校验途中的落盘路径：HashRunnable 只回传哈希值，回投时靠它定位文件
     QString m_pendingPath;
+    std::shared_ptr<std::atomic_bool> m_verifyCancel;
+    bool m_hashInFlight = false;
     QString m_downloadedPath;
     QString m_lastResult;
 };

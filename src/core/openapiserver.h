@@ -74,6 +74,7 @@ private:
     QHash<QTcpSocket *, QByteArray> m_buffers;
     QHash<QTcpSocket *, QByteArray> m_origins;
     QHash<QTcpSocket *, QFile *> m_streams;
+    QHash<QTcpSocket *, qint64> m_streamRemaining;
 
     BiliClient *m_client = nullptr;
     AccountManager *m_account = nullptr;

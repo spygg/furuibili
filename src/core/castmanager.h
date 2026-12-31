@@ -107,6 +107,7 @@ private:
     QStringList m_pending;      // 还没拿到描述的 LOCATION，用于收齐后统一发信号
     Device m_current;
     bool m_scanning = false;
+    quint64 m_scanGen = 0;
     bool m_connected = false;
     QString m_deviceName;
     QString m_playbackState;

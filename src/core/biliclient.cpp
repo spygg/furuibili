@@ -521,14 +521,23 @@ void BiliClient::getBinary(const QString &url, std::function<void(const QByteArr
     QNetworkRequest request{QUrl(url)};
     prepare(request);
     const QString tag = urlForLog(url);
+    constexpr qint64 kBinaryLimit = 32LL * 1024 * 1024;
     QNetworkReply *reply = m_nam.get(request);
+    connect(reply, &QNetworkReply::readyRead, this, [reply, kBinaryLimit] {
+        if (reply->bytesAvailable() > kBinaryLimit) {
+            reply->setProperty("furui_oversize", true);
+            reply->abort();
+        }
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply, onOk, onFail, tag] {
-        const QByteArray data = reply->readAll();
+        const bool oversize = reply->property("furui_oversize").toBool();
+        const QByteArray data = oversize ? QByteArray() : reply->readAll();
         const auto netError = reply->error();
-        const QString text = reply->errorString();
+        const QString text = oversize ? QStringLiteral("响应体超过大小上限")
+                                      : reply->errorString();
         reply->deleteLater();
 
-        if (netError != QNetworkReply::NoError) {
+        if (netError != QNetworkReply::NoError || oversize) {
             const QString message = QStringLiteral("网络请求失败：%1").arg(text);
             qWarning("[api] %s 失败：%s", qUtf8Printable(tag), qUtf8Printable(message));
             if (onFail)
@@ -1042,12 +1051,12 @@ void BiliClient::requestFavoriteFolders()
         return;
     }
     const int seq = ++m_favFolderSeq;
-    ++m_favSeq;
+    const int favSeqAtStart = ++m_favSeq;
     setFavoriteLoading(true);
 
     // list-all / created/list 都会校验 wbi 签名。不签名时服务端不报错，
     // 只返回 data:null，界面上看起来就是「0 个收藏夹」。
-    auto apply = [this, seq](const QJsonArray &list) {
+    auto apply = [this, seq, favSeqAtStart](const QJsonArray &list) {
         if (seq != m_favFolderSeq)
             return;
         QVariantList folders;
@@ -1085,6 +1094,9 @@ void BiliClient::requestFavoriteFolders()
         }
 
         setFavoriteError(QString());
+        // 列表返回前用户已经点选了其它收藏夹：不要再用旧的 m_currentFavoriteId 覆盖回去
+        if (m_favSeq != favSeqAtStart)
+            return;
         // 刷新后尽量停留在用户正在看的收藏夹；找不到就回退到第一个
         qint64 target = folders.first().toMap().value(QStringLiteral("fid")).toLongLong();
         for (const QVariant &folder : folders) {
@@ -1182,6 +1194,8 @@ void BiliClient::requestFavoriteVideos(qint64 fid, int page)
 
     // 第 1 页开启新的浏览代次，使旧收藏夹/旧强刷的在途回调失效；翻页沿用当前代次
     const int seq = page <= 1 ? ++m_favSeq : m_favSeq;
+    // 在等待 WBI 密钥前就置 loading，避免快速上拉时同一页被重复请求并追加
+    setFavoriteLoading(true);
     ensureWbi([this, fid, page, seq] {
         if (seq != m_favSeq)
             return;
@@ -1454,6 +1468,8 @@ void BiliClient::requestFollowingPage(int page, bool append)
         m_recentUpMids.clear();
         m_followingSeen.clear();
         m_followingPage = 0;
+        ++m_followingSeq; // 作废旧账号在途关注请求，避免回填
+        setFollowingLoading(false);
         setFollowingHasMore(false);
         setFollowingTotal(0);
         setFollowingError(QStringLiteral("请先登录，再查看关注列表"));
@@ -1747,12 +1763,14 @@ void BiliClient::recordUserVisit(qint64 mid)
 
 void BiliClient::resetFollowing()
 {
+    ++m_followingSeq; // 退出登录时作废旧账号在途请求
     m_following.clear();
     m_followingRest.clear();
     m_recentUps.clear();
     m_recentUpMids.clear();
     m_followingSeen.clear();
     m_followingPage = 0;
+    setFollowingLoading(false);
     setFollowingHasMore(false);
     setFollowingTotal(0);
     setFollowingError(QString());
@@ -2025,7 +2043,10 @@ void BiliClient::loadMessages(const QString &kind)
     setMessageKind(k);
 
     if (cookieValue(QStringLiteral("SESSDATA")).isEmpty()) {
+        ++m_messageSeq; // 未登录也要作废在途消息请求，避免旧账号数据回填
         m_messages.clear();
+        m_messageHasMore = false;
+        emit messageHasMoreChanged();
         setMessageError(QStringLiteral("请先登录，再查看消息"));
         setMessageLoading(false);
         return;
@@ -2994,13 +3015,16 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                             .arg(kApiHome)
                             .arg(kPlayUrlPath, params.toString(QUrl::FullyEncoded));
 
-    getJson(url, [this, bvid, cid, requestQn, seq, parseAndEmit](const QJsonObject &doc) {
+    getJson(url, [this, bvid, cid, requestQn, seq, wantDash, parseAndEmit, fail](
+                          const QJsonObject &doc) {
         if (seq != m_playSeq)
             return;
         const QJsonObject data = doc.value(QStringLiteral("data")).toObject();
-        // fnval=16 却没有 dash（部分老视频只有单文件流）：换 fnval=1 再试一次
-        if (data.value(QStringLiteral("dash")).toObject()
-                    .value(QStringLiteral("video")).toArray().isEmpty()) {
+        // 只有 fnval=16 却没有 dash（部分老视频只有单文件流）才换 fnval=1 再试一次。
+        // 720P 及以下本来就用 fnval=1，dash 为空是正常的，不能重复请求。
+        const bool dashMissing = data.value(QStringLiteral("dash")).toObject()
+                                     .value(QStringLiteral("video")).toArray().isEmpty();
+        if (wantDash && dashMissing) {
             QUrlQuery retry;
             retry.addQueryItem(QStringLiteral("bvid"), bvid);
             retry.addQueryItem(QStringLiteral("cid"), QString::number(cid));
@@ -3020,13 +3044,15 @@ void BiliClient::resolvePlay(const QString &bvid, qint64 cid, int qn)
                         parseAndEmit(doc2.value(QStringLiteral("data")).toObject(),
                                      false);
                     },
-                    [this, seq](const QString &message) {
+                    [this, seq, data, parseAndEmit, fail](const QString &message) {
                         if (seq != m_playSeq)
                             return;
-                        m_playLoading = false;
-                        emit playLoadingChanged();
-                        emit playFailed(message);
-                        setError(QStringLiteral("取流失败：%1").arg(message));
+                        // 重试失败时不要丢掉第一次响应里可能已有的单文件流
+                        if (!data.value(QStringLiteral("durl")).toArray().isEmpty()) {
+                            parseAndEmit(data, false);
+                            return;
+                        }
+                        fail(message);
                     });
             return;
         }
@@ -3095,6 +3121,8 @@ void BiliClient::loadComments(qint64 aid, int page, int sort)
 void BiliClient::loadDanmaku(qint64 cid)
 {
     const int seq = ++m_danmakuSeq;
+    if (m_danmakuCancel)
+        m_danmakuCancel->store(true); // 取消上一 P 还在解压/解析的任务
     if (cid <= 0) {
         emit danmakuReady(cid, QVariantList());
         return;
@@ -3102,13 +3130,20 @@ void BiliClient::loadDanmaku(qint64 cid)
 
     const QString url = QStringLiteral("%1%2?oid=%3").arg(kApiHome).arg(kDanmakuPath).arg(cid);
     QPointer<BiliClient> guard(this);
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    m_danmakuCancel = cancelled;
     getBinary(url,
-        [guard, cid, seq](const QByteArray &data) {
+        [guard, cid, seq, cancelled](const QByteArray &data) {
             // 解压与 XML 解析放到线程池：几十万个弹幕在 GUI 线程解析会卡死滑动与播放进度条
-            QRunnable *job = QRunnable::create([guard, cid, seq, data]() {
+            QRunnable *job = QRunnable::create([guard, cid, seq, data, cancelled]() {
+                if (cancelled->load()) {
+                    return;
+                }
                 const QByteArray xml = Danmaku::inflateAuto(data);
-                const QVariantList items = Danmaku::parseXml(xml);
-                if (!guard)
+                if (cancelled->load())
+                    return;
+                const QVariantList items = Danmaku::parseXml(xml, cancelled.get());
+                if (cancelled->load() || !guard)
                     return;
                 QMetaObject::invokeMethod(guard.data(), [guard, cid, seq, items]() {
                     if (guard && seq == guard->m_danmakuSeq)

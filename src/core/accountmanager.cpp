@@ -41,6 +41,7 @@ AccountManager::AccountManager(BiliClient *client, QObject *parent)
     : QObject(parent)
     , m_client(client)
 {
+    m_timer.setSingleShot(true);
     m_timer.setInterval(kPollIntervalMs);
     connect(&m_timer, &QTimer::timeout, this, &AccountManager::pollOnce);
 
@@ -176,6 +177,10 @@ void AccountManager::startQrLogin()
         return;
 
     ++m_authGeneration; // 作废可能还在途的密码登录 / 网页 Cookie 校验回调
+    ++m_loginGeneration;
+    ++m_webImportSeq;
+    m_webImportInFlight = false;
+    setBusy(false);
     m_pendingLoginSource.clear();
     stopTimer();
     m_qrKey.clear();
@@ -296,6 +301,9 @@ void AccountManager::pollOnce()
 
         if (reply->error() != QNetworkReply::NoError) {
             // 单次网络抖动不算失败，下一轮继续；连续失败由 kMaxPolls 兜底
+            if (m_qrState == QLatin1String("waiting")
+                || m_qrState == QLatin1String("scanned"))
+                m_timer.start(kPollIntervalMs);
             return;
         }
 
@@ -328,6 +336,11 @@ void AccountManager::pollOnce()
             stopTimer();
             break;
         }
+        // 请求完成后再排下一轮，避免请求在途时 2 秒定时器空转
+        if ((m_qrState == QLatin1String("waiting")
+             || m_qrState == QLatin1String("scanned"))
+            && !m_timer.isActive())
+            m_timer.start(kPollIntervalMs);
     });
 }
 
@@ -425,7 +438,11 @@ void AccountManager::importWebCookies(const QString &cookieString)
 
     qInfo("[login] 收到网页登录 Cookie 串（长度 %d），写罐并请求 nav 校验", cookieString.size());
     const int seq = ++m_webImportSeq;
-    const int authGen = m_authGeneration;
+    // 网页登录启动时作废其它登录方式（密码登录/旧网页导入）的在途回调
+    const int authGen = ++m_authGeneration;
+    ++m_loginGeneration;
+    m_pendingLoginSource.clear();
+    stopTimer();
     m_webImportInFlight = true;
     setBusy(true);
     setLoginError(QString());
@@ -496,6 +513,8 @@ void AccountManager::loginWithPassword(const QString &account, const QString &pa
     setBusy(true);
     const int authGen = ++m_authGeneration;
     const int loginGen = ++m_loginGeneration;
+    ++m_webImportSeq;
+    m_webImportInFlight = false; // 作废在途网页导入，防止状态卡死
     qInfo("[login] 密码登录：账号 %s", qUtf8Printable(user.left(3) + QStringLiteral("***")));
 
     m_client->ensureBuvid([this, user, password, authGen, loginGen] {

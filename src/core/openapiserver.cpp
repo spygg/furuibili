@@ -87,8 +87,7 @@ bool trustedOrigin(const QByteArray &value, const QByteArray &request)
     // 沙箱 iframe 的 Origin: null 不可信，否则它能调用本机控制接口
     if (value == "null")
         return false;
-    if (isLoopbackOrigin(value))
-        return true;
+    // 必须与请求 Host 的 host+port 精确一致；只判断 loopback 会放行任意本机端口的网页
     return sameHostAsRequest(value, request);
 }
 
@@ -323,6 +322,7 @@ void OpenApiServer::stop()
         }
     }
     m_streams.clear();
+    m_streamRemaining.clear();
     m_buffers.clear();
     m_origins.clear();
     emit stateChanged();
@@ -365,6 +365,7 @@ void OpenApiServer::onNewConnection()
         connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
             m_buffers.remove(socket);
             m_origins.remove(socket);
+            m_streamRemaining.remove(socket);
             if (QFile *file = m_streams.take(socket)) {
                 file->close();
                 file->deleteLater();
@@ -386,6 +387,11 @@ void OpenApiServer::onReadyRead()
     QTcpSocket *socket = qobject_cast<QTcpSocket *>(sender());
     if (!socket)
         return;
+    // 流式文件响应开始后忽略该连接上的后续数据，避免覆盖 m_streams 里的 QFile 指针
+    if (socket->property("apiHeadDone").toBool()) {
+        socket->readAll();
+        return;
+    }
     const QByteArray incoming = socket->readAll();
     // 先按总缓冲大小硬限制，分隔符出现与否都不能绕过。
     if (m_buffers[socket].size() + incoming.size() > 65536) {
@@ -462,10 +468,17 @@ void OpenApiServer::streamFileTail(QTcpSocket *socket, const QString &path, qint
     const qint64 size = file->size();
     qint64 start = tailBytes > 0 ? qMax<qint64>(0, size - tailBytes) : 0;
     if (start > 0) {
-        file->seek(start);
-        // 从完整行开始，避免导出文件开头出现半行。
-        file->readLine();
-        start = file->pos();
+        // 仅当 start 落在行中间时才丢弃到下一个换行；恰好在行首不能多丢一整行
+        bool midLine = true;
+        if (file->seek(start - 1) && file->read(1) == "\n") {
+            midLine = false;
+            file->seek(start);
+        } else {
+            file->seek(start);
+            file->readLine();
+        }
+        if (midLine)
+            start = file->pos();
     }
     const qint64 length = qMax<qint64>(0, size - start);
     QByteArray header;
@@ -485,6 +498,7 @@ void OpenApiServer::streamFileTail(QTcpSocket *socket, const QString &path, qint
     header += "Connection: close\r\n\r\n";
     socket->write(header);
     m_streams.insert(socket, file);
+    m_streamRemaining.insert(socket, length);
     pumpStream(socket);
 }
 
@@ -493,15 +507,18 @@ void OpenApiServer::pumpStream(QTcpSocket *socket)
     QFile *file = m_streams.value(socket);
     if (!socket || !file)
         return;
-    // 高水位背压：socket 写缓冲超过 256KB 就暂停读文件。
-    while (socket->bytesToWrite() < 256 * 1024 && !file->atEnd()) {
-        const QByteArray chunk = file->read(64 * 1024);
+    qint64 &remaining = m_streamRemaining[socket];
+    // 严格按响应头里的 Content-Length 发送，日志在下载期间继续增长也不会超发
+    while (socket->bytesToWrite() < 256 * 1024 && remaining > 0) {
+        const QByteArray chunk = file->read(qMin<qint64>(64 * 1024, remaining));
         if (chunk.isEmpty())
             break;
         socket->write(chunk);
+        remaining -= chunk.size();
     }
-    if (file->atEnd() && socket->bytesToWrite() == 0) {
+    if (remaining <= 0 && socket->bytesToWrite() == 0) {
         m_streams.remove(socket);
+        m_streamRemaining.remove(socket);
         file->close();
         file->deleteLater();
         socket->disconnectFromHost();

@@ -22,6 +22,32 @@ constexpr const char *kTarget = "urn:schemas-upnp-org:device:MediaRenderer:1";
 constexpr const char *kAvService = "urn:schemas-upnp-org:service:AVTransport:1";
 constexpr const char *kRcService = "urn:schemas-upnp-org:service:RenderingControl:1";
 
+bool isLanLocation(const QString &location)
+{
+    const QUrl url(location);
+    if (!url.isValid() || url.host().isEmpty() || !url.userInfo().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QLatin1String("http") && scheme != QLatin1String("https"))
+        return false;
+    const QString host = url.host().toLower();
+    if (host == QLatin1String("localhost") || host.endsWith(QLatin1String(".localhost")))
+        return false;
+    QHostAddress addr;
+    if (addr.setAddress(host)) {
+        if (addr.protocol() == QAbstractSocket::IPv4Protocol) {
+            const quint32 ip = addr.toIPv4Address();
+            return (ip >> 24) == 10
+                || ((ip >> 20) == 0xAC1) // 172.16.0.0/12
+                || ((ip >> 16) == 0xC0A8) // 192.168.0.0/16
+                || ((ip >> 16) == 0xA9FE) // 169.254.0.0/16
+                || (ip >> 24) == 127;
+        }
+        return addr.isLoopback() || addr.isLinkLocal() || addr.isSiteLocal();
+    }
+    return true; // 局域网主机名（如 TV.lan）允许
+}
+
 QString escapeXml(const QString &s)
 {
     QString out = s;
@@ -136,6 +162,7 @@ void CastManager::startScan()
 #ifdef Q_OS_ANDROID
     acquireAndroidMulticastLock();
 #endif
+    ++m_scanGen;
     m_devices.clear();
     m_rawDevices.clear();
     m_seenLocations.clear();
@@ -170,6 +197,7 @@ void CastManager::stopScan()
 #endif
     if (!m_scanning)
         return;
+    ++m_scanGen;
     m_scanning = false;
     m_scanTimer->stop();
     m_socket.leaveMulticastGroup(QHostAddress(QString::fromLatin1(kSsdpAddr)));
@@ -212,7 +240,8 @@ void CastManager::onReadyRead()
                 break;
             }
         }
-        if (location.isEmpty() || m_seenLocations.contains(location))
+        if (location.isEmpty() || !isLanLocation(location)
+            || m_seenLocations.contains(location))
             continue;
         m_seenLocations.insert(location);
         fetchDescription(location);
@@ -233,6 +262,15 @@ void CastManager::fetchDescription(const QString &location)
     req.setTransferTimeout(5000);
     QNetworkReply *reply = m_nam.get(req);
     reply->setProperty("castKind", QStringLiteral("description"));
+    reply->setProperty("castGen", QVariant::fromValue<qulonglong>(m_scanGen));
+    constexpr qint64 kMaxDescriptionBytes = 512 * 1024;
+    reply->setReadBufferSize(kMaxDescriptionBytes);
+    connect(reply, &QNetworkReply::readyRead, reply, [reply] {
+        if (reply->bytesAvailable() > kMaxDescriptionBytes) {
+            reply->setProperty("castOversize", true);
+            reply->abort();
+        }
+    });
 }
 
 void CastManager::onDescriptionFinished(QNetworkReply *reply)
@@ -244,9 +282,14 @@ void CastManager::onDescriptionFinished(QNetworkReply *reply)
     const QString location = reply->request()
                                  .attribute(QNetworkRequest::User)
                                  .toString();
-    const QByteArray bytes = reply->readAll();
+    const qulonglong gen = reply->property("castGen").toULongLong();
+    const bool stale = gen != m_scanGen || !m_scanning;
+    const bool failed = reply->error() != QNetworkReply::NoError
+                        || reply->property("castOversize").toBool()
+                        || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200;
+    const QByteArray bytes = failed ? QByteArray() : reply->readAll();
     reply->deleteLater();
-    if (bytes.isEmpty())
+    if (stale || bytes.isEmpty() || bytes.size() > 512 * 1024)
         return;
 
     QXmlStreamReader xml(bytes);
@@ -365,6 +408,7 @@ void CastManager::disconnectDevice()
     if (!m_connected)
         return;
     stop();
+    m_current = Device();
     setConnected(false);
     emitStatus(QStringLiteral("已断开投屏"));
 }

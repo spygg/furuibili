@@ -7,7 +7,9 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 
 #include "variantlistmodel.h"
 
@@ -366,6 +368,7 @@ private:
     bool m_rankingLoading = false;
     int m_rankSeq = 0;
     int m_danmakuSeq = 0;
+    std::shared_ptr<std::atomic_bool> m_danmakuCancel;
     qint64 m_commentsAid = 0;
     int m_commentsSort = 0;
     int m_commentsGen = 0;

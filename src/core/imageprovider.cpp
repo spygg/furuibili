@@ -99,6 +99,29 @@ class ThumbResponse;
 void attachThumbFetch(const QString &url, ThumbResponse *response);
 void removeActiveFetch(const QString &url, ThumbFetch *fetch);
 
+// 图片 provider 的 id 来自 QML，虽然入口是拼好的 base64 URL，仍要防止被构造的
+// 本地文件 / 内网地址利用：只允许 B 站图床域名上的 http(s) 图片。
+bool isAllowedImageUrl(const QString &url)
+{
+    const QUrl u(url);
+    if (!u.isValid() || u.host().isEmpty() || !u.userInfo().isEmpty())
+        return false;
+    const QString scheme = u.scheme().toLower();
+    if (scheme != QLatin1String("http") && scheme != QLatin1String("https"))
+        return false;
+    const QString host = u.host().toLower();
+    const QStringList domains{
+        QStringLiteral("hdslb.com"),
+        QStringLiteral("biliimg.com"),
+        QStringLiteral("bilibili.com"),
+    };
+    for (const QString &d : domains) {
+        if (host == d || host.endsWith(QLatin1Char('.') + d))
+            return true;
+    }
+    return false;
+}
+
 class ThumbResponse : public QQuickImageResponse
 {
     Q_OBJECT
@@ -116,7 +139,13 @@ public:
                 cachedImage = *cached;
         }
         if (!cachedImage.isNull()) {
+            m_fromMemoryCache = true;
             QTimer::singleShot(0, this, [this, cachedImage] { finishWith(cachedImage); });
+            return;
+        }
+        if (!isAllowedImageUrl(m_url)) {
+            qWarning("[img] 拒绝不允许的图片地址：%s", qUtf8Printable(m_url.left(120)));
+            QTimer::singleShot(0, this, [this] { finishWith(QImage()); });
             return;
         }
         attachThumbFetch(m_url, this);
@@ -153,10 +182,15 @@ private:
             return;
         m_finished = true;
         m_fetch = nullptr;
-        m_image = scaledForDisplay(image);
-        if (!m_image.isNull()) {
-            QMutexLocker locker(&g_memoryMutex);
-            g_memory.insert(memKey(), new QImage(m_image), int(m_image.sizeInBytes()));
+        if (m_fromMemoryCache) {
+            // 内存命中拿到的已经是按目标尺寸缩放并拷贝过的图，不必再缩放和回写缓存
+            m_image = image;
+        } else {
+            m_image = scaledForDisplay(image);
+            if (!m_image.isNull()) {
+                QMutexLocker locker(&g_memoryMutex);
+                g_memory.insert(memKey(), new QImage(m_image), int(m_image.sizeInBytes()));
+            }
         }
         emit finished();
     }
@@ -196,6 +230,7 @@ private:
     QImage m_image;
     bool m_cancelled = false;
     bool m_finished = false;
+    bool m_fromMemoryCache = false;
 };
 
 // 同一 URL 的并发请求合并成一次网络下载：快速滚动时多张卡片请求同一封面
@@ -276,9 +311,19 @@ private:
                              QNetworkRequest::NoLessSafeRedirectPolicy);
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
                              QNetworkRequest::PreferCache);
+        request.setTransferTimeout(15000);
+        constexpr qint64 kMaxImageBytes = 8 * 1024 * 1024;
 
-        m_reply = threadNam()->get(request);
-        connect(m_reply, &QNetworkReply::finished, this, [this, file] {
+        QNetworkReply *reply = threadNam()->get(request);
+        reply->setReadBufferSize(kMaxImageBytes);
+        m_reply = reply;
+        connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 received, qint64) {
+            if (received > kMaxImageBytes) {
+                reply->setProperty("furui_oversize", true);
+                reply->abort();
+            }
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, file] {
             QNetworkReply *reply = m_reply;
             m_reply = nullptr;
             if (!reply)
@@ -299,7 +344,18 @@ private:
                 return;
             }
 
+            if (reply->property("furui_oversize").toBool()) {
+                qWarning("[img] 图片过大被拒绝：%s", qUtf8Printable(m_url));
+                finish(QImage());
+                return;
+            }
             const QByteArray data = reply->readAll();
+            if (data.size() > kMaxImageBytes) {
+                qWarning("[img] 图片过大被拒绝：%s（%d 字节）", qUtf8Printable(m_url),
+                         int(data.size()));
+                finish(QImage());
+                return;
+            }
             QImage image;
             if (!image.loadFromData(data) || image.isNull()) {
                 qWarning("[img] 解码失败：%s（%d 字节）", qUtf8Printable(m_url), int(data.size()));

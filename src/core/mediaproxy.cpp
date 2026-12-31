@@ -29,6 +29,7 @@ QByteArray MediaProxy::userAgent()
 struct MediaProxySession {
     QPointer<QTcpSocket> sock;
     QPointer<MediaProxy> proxy;
+    QString token;
     QStringList candidates;      // [主地址, 备用地址1, ...]，非空
     int urlCursor = 0;
     QByteArray method = "GET";
@@ -197,13 +198,23 @@ bool MediaProxy::enableLanMode()
     m_server.close();
     if (!m_server.listen(QHostAddress::AnyIPv4, port)) {
         // 扩失败就退回本地，别把已有播放能力一起弄丢
-        m_server.listen(QHostAddress::LocalHost, port);
+        if (m_server.listen(QHostAddress::LocalHost, port)) {
+            m_port = m_server.serverPort();
+        } else if (m_server.listen(QHostAddress::LocalHost, 0)) {
+            m_port = m_server.serverPort(); // 原端口被占，换临时端口保住本地播放
+        } else {
+            m_port = 0;
+        }
+        m_lanMode = false;
         qWarning("[cast] 代理未能监听局域网，投屏地址不可用");
         return false;
     }
     m_port = m_server.serverPort();
     m_lanMode = true;
     m_lanIdleTimer.stop();
+    // 没有客户端连接时也要在 30s 后自动收回 0.0.0.0 监听
+    if (m_lanClients <= 0)
+        m_lanIdleTimer.start();
     qInfo("[cast] 媒体代理已开放局域网 %s:%d", qUtf8Printable(localIpAddress()), m_port);
     return true;
 }
@@ -217,8 +228,10 @@ void MediaProxy::disableLanMode()
     m_server.close();
     if (!m_server.listen(QHostAddress::LocalHost, port)) {
         // 退回失败也不能把已有本地播放能力弄丢，恢复 Any 并保留当前状态
-        if (m_server.listen(QHostAddress::AnyIPv4, port))
+        if (m_server.listen(QHostAddress::AnyIPv4, port)) {
             m_port = m_server.serverPort();
+            m_lanIdleTimer.start();
+        }
         return;
     }
     m_port = m_server.serverPort();
@@ -235,9 +248,13 @@ QString MediaProxy::tokenForUrl(const QString &remoteUrl, const QStringList &bac
 {
     auto it = m_reverse.constFind(remoteUrl);
     if (it != m_reverse.constEnd()) {
+        const QString token = it.value();
         if (!backups.isEmpty())
-            m_backups.insert(it.value(), cleanBackups(remoteUrl, backups));
-        return it.value();
+            m_backups.insert(token, cleanBackups(remoteUrl, backups));
+        // 命中即刷新 LRU，正在重播的旧视频不会被新 token 挤掉
+        m_tokenOrder.removeAll(token);
+        m_tokenOrder.append(token);
+        return token;
     }
 
     // 投屏与本地共用同一 token 池：用 UUID 防止局域网随便扫到递增 id。
@@ -281,13 +298,19 @@ void MediaProxy::pruneTokens()
     if (m_urls.size() <= kMaxTokens)
         return;
 
-    const int drop = m_tokenOrder.size() - kKeepTokens;
-    for (int i = 0; i < drop; ++i) {
-        const QString key = m_tokenOrder.takeFirst();
+    int drop = m_tokenOrder.size() - kKeepTokens;
+    for (int i = 0; i < m_tokenOrder.size() && drop > 0; ) {
+        const QString key = m_tokenOrder.at(i);
+        if (m_activeTokens.value(key, 0) > 0) {
+            ++i; // 仍有活跃会话的 token 跳过，继续淘汰其它旧 token
+            continue;
+        }
+        m_tokenOrder.removeAt(i);
         const QString url = m_urls.take(key);
         m_backups.remove(key);
         if (!url.isEmpty())
             m_reverse.remove(url);
+        --drop;
     }
 }
 
@@ -389,9 +412,18 @@ void MediaProxy::handleRequest(QTcpSocket *socket, const QByteArray &head)
         return;
     }
 
+    constexpr int kMaxActiveSessions = 64;
+    if (m_activeSessions >= kMaxActiveSessions) {
+        socket->write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket->disconnectFromHost();
+        return;
+    }
     auto s = std::make_shared<MediaProxySession>();
     s->sock = socket;
     s->proxy = this;
+    s->token = tokenKey;
+    ++m_activeSessions;
+    ++m_activeTokens[tokenKey];
     s->method = method;
     s->isHead = (method == "HEAD");
     s->origRange = range;
@@ -674,11 +706,12 @@ void MediaProxy::onProxyAttemptFailed(const std::shared_ptr<MediaProxySession> &
         return;
     }
 
-    // 连续零推进失败计数：如果上次失败后实际又发出了新字节，说明链路在恢复推进，重置预算。
-    // 只有「连续毫无推进」失败达到 8 次才放弃，防止单 token 无限死循环；
-    // 但长视频播放几小时中偶发的断流（每次都有数据推进）可以无限自动恢复。
-    if (s->totalSent > s->lastRetrySent) {
+    // 只有上次失败后实际推进了有意义的字节数，才说明链路在恢复，重置重试预算。
+    // 每轮只推进 1 字节就断开的异常上游不能让 retryCount 归零、退避为 0 并无限高频重试。
+    if (s->totalSent - s->lastRetrySent >= 64 * 1024) {
         s->retryCount = 0;
+        s->lastRetrySent = s->totalSent;
+    } else if (s->totalSent > s->lastRetrySent) {
         s->lastRetrySent = s->totalSent;
     }
 
@@ -703,8 +736,8 @@ void MediaProxy::onProxyAttemptFailed(const std::shared_ptr<MediaProxySession> &
         return;
     }
 
-    const int backoffMs = (s->retryCount == 0) ? 0 : qMin(2000, 250 * s->retryCount);
     const int thisRetryNo = ++s->retryCount;
+    const int backoffMs = qMin(2000, 250 * thisRetryNo);
     s->urlCursor = (s->urlCursor + 1) % s->candidates.size();
     qInfo("[proxy] 上游中断（%s），第 %d 次无缝恢复，已发 %lld 字节，切换候选 #%d",
           qUtf8Printable(reason), thisRetryNo, static_cast<long long>(s->totalSent),
@@ -720,6 +753,15 @@ void MediaProxy::cleanupProxySession(const std::shared_ptr<MediaProxySession> &s
     if (s->done)
         return;
     s->done = true;
+    if (m_activeSessions > 0)
+        --m_activeSessions;
+    if (!s->token.isEmpty()) {
+        const int left = m_activeTokens.value(s->token, 0) - 1;
+        if (left > 0)
+            m_activeTokens.insert(s->token, left);
+        else
+            m_activeTokens.remove(s->token);
+    }
     if (s->stallTimer)
         s->stallTimer->stop();
     if (s->retryTimer)

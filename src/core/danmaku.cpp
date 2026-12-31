@@ -10,10 +10,12 @@
 #include <vector>
 #include <zlib.h>
 
-QByteArray Danmaku::inflateAuto(const QByteArray &raw)
+QByteArray Danmaku::inflateAuto(const QByteArray &raw, const std::atomic_bool *cancel)
 {
     if (raw.isEmpty())
         return raw;
+    if (raw.size() > 32 * 1024 * 1024)
+        return QByteArray();
     // 少数情况下接口直接返回明文 XML
     if (raw.startsWith("<?xml") || raw.startsWith("<i>"))
         return raw;
@@ -25,8 +27,8 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
             continue;
 
         QByteArray out;
-        // 用 64 位计算并封顶，避免超大输入时 int 溢出导致 reserve 断言
-        const qint64 hint = qMin<qint64>(std::numeric_limits<int>::max(),
+        // 预分配封顶到解压上限附近，避免压缩输入很大时在解压前就预留巨量内存
+        const qint64 hint = qMin<qint64>(16LL * 1024 * 1024,
                                          qint64(raw.size()) * 3);
         out.reserve(int(hint));
 
@@ -39,6 +41,10 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
         constexpr qint64 kMaxXmlBytes = 16LL * 1024 * 1024;
         bool overLimit = false;
         while (ret == Z_OK) {
+            if (cancel && cancel->load()) {
+                inflateEnd(&stream);
+                return QByteArray();
+            }
             stream.next_out = reinterpret_cast<Bytef *>(buffer);
             stream.avail_out = sizeof(buffer);
             ret = inflate(&stream, Z_NO_FLUSH);
@@ -62,7 +68,7 @@ QByteArray Danmaku::inflateAuto(const QByteArray &raw)
     return raw;
 }
 
-QVariantList Danmaku::parseXml(const QByteArray &xml)
+QVariantList Danmaku::parseXml(const QByteArray &xml, const std::atomic_bool *cancel)
 {
     if (xml.isEmpty())
         return QVariantList();
@@ -80,7 +86,10 @@ QVariantList Danmaku::parseXml(const QByteArray &xml)
     entries.reserve(std::min<size_t>(50000, std::max<size_t>(64, size_t(xml.size()) / 64)));
 
     QXmlStreamReader reader(xml);
+    int spin = 0;
     while (!reader.atEnd()) {
+        if (cancel && ((++spin & 255) == 0) && cancel->load())
+            return QVariantList();
         reader.readNext();
         if (!reader.isStartElement() || reader.name() != QLatin1String("d"))
             continue;

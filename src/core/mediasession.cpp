@@ -2,6 +2,7 @@
 
 #include "logger.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -268,8 +269,12 @@ void MediaSession::pushPlayback()
 void MediaSession::syncCover(const QString &url)
 {
 #if defined(Q_OS_ANDROID) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    if (url == m_coverRemote)
-        return;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (url == m_coverRemote) {
+        // 已缓存成功，或仍处于失败冷却期内：不要每次进度推送都重试下载
+        if (!m_coverLocal.isEmpty() || now < m_coverRetryAfter)
+            return;
+    }
     // 快速切集时取消上一张未完成的封面下载，别让旧请求继续占网络/内存
     if (m_coverReply) {
         QNetworkReply *old = m_coverReply;
@@ -278,8 +283,12 @@ void MediaSession::syncCover(const QString &url)
         old->abort();
         old->deleteLater();
     }
+    const bool sameUrl = (url == m_coverRemote);
     m_coverRemote = url;
-    m_coverLocal.clear();
+    if (!sameUrl) {
+        m_coverLocal.clear();
+        m_coverRetryAfter = 0;
+    }
     if (url.isEmpty())
         return;
     if (!url.startsWith(QLatin1String("http"))) {
@@ -319,15 +328,15 @@ void MediaSession::onCoverFinished(QNetworkReply *reply)
     const bool netOk = reply->error() == QNetworkReply::NoError;
     const QString url = reply->property("furui_cover_url").toString();
     reply->deleteLater();
-    if (!netOk || status != 200 || data.isEmpty() || url.isEmpty()
-        || url != m_coverRemote) {
-        if (url == m_coverRemote)
-            m_coverRemote.clear(); // 允许下次 update 重试
+    if (!netOk || status != 200 || data.isEmpty() || data.size() > 8 * 1024 * 1024
+        || url.isEmpty() || url != m_coverRemote) {
+        if (url == m_coverRemote && !url.isEmpty())
+            m_coverRetryAfter = QDateTime::currentSecsSinceEpoch() + 300; // 5 分钟冷却后重试
         return;
     }
     QImage img;
     if (!img.loadFromData(data)) {
-        m_coverRemote.clear();
+        m_coverRetryAfter = QDateTime::currentSecsSinceEpoch() + 300;
         return;
     }
     if (img.width() > 512 || img.height() > 512)
@@ -341,6 +350,7 @@ void MediaSession::onCoverFinished(QNetworkReply *reply)
     QSaveFile f(local);
     if (f.open(QIODevice::WriteOnly) && img.save(&f, "JPEG", 85) && f.commit()) {
         m_coverLocal = local;
+        m_coverRetryAfter = 0;
         // 封面缓存目录封顶 40 张（按修改时间保留最新），避免长期刷视频无限占盘
         const QFileInfoList covers = QDir(dir).entryInfoList(
             QStringList{QStringLiteral("cover_*.img")}, QDir::Files, QDir::Time);
@@ -351,7 +361,7 @@ void MediaSession::onCoverFinished(QNetworkReply *reply)
     } else {
         f.cancelWriting();
         QFile::remove(local);
-        m_coverRemote.clear();
+        m_coverRetryAfter = QDateTime::currentSecsSinceEpoch() + 300;
     }
 #else
     Q_UNUSED(reply);

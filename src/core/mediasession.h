@@ -59,6 +59,7 @@ private:
     QString m_subtitle;
     QString m_coverRemote;
     QString m_coverLocal;
+    qint64 m_coverRetryAfter = 0;
     QString m_bvid;
     qint64 m_duration = 0;
     qint64 m_position = 0;
