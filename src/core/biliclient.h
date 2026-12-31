@@ -79,6 +79,22 @@ class BiliClient : public QObject
     Q_PROPERTY(bool videoLiked READ videoLiked NOTIFY interactionChanged)
     Q_PROPERTY(bool upFollowed READ upFollowed NOTIFY interactionChanged)
     Q_PROPERTY(bool interactionBusy READ interactionBusy NOTIFY interactionChanged)
+    // 收藏夹勾选弹窗：当前视频在哪些云端收藏夹里，以及写操作状态
+    Q_PROPERTY(QVariantList videoFavoriteFids READ videoFavoriteFids
+                   NOTIFY videoFavoriteStateChanged)
+    Q_PROPERTY(QString favoriteStatusBvid READ favoriteStatusBvid
+                   NOTIFY videoFavoriteStateChanged)
+    Q_PROPERTY(bool favoriteActionBusy READ favoriteActionBusy
+                   NOTIFY favoriteActionChanged)
+    Q_PROPERTY(QString favoriteActionError READ favoriteActionError
+                   NOTIFY favoriteActionChanged)
+    // 播放页 UP 主资料卡：概览 + 动态 + 投稿（视频 / 图文）
+    Q_PROPERTY(QVariantMap upCardInfo READ upCardInfo NOTIFY upCardChanged)
+    Q_PROPERTY(QVariantList upCardVideos READ upCardVideos NOTIFY upCardChanged)
+    Q_PROPERTY(QVariantList upCardDynamics READ upCardDynamics NOTIFY upCardChanged)
+    Q_PROPERTY(QVariantList upCardArticles READ upCardArticles NOTIFY upCardChanged)
+    Q_PROPERTY(bool upCardLoading READ upCardLoading NOTIFY upCardChanged)
+    Q_PROPERTY(QString upCardError READ upCardError NOTIFY upCardChanged)
 
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(int searchPage READ searchPage NOTIFY searchPageChanged)
@@ -138,6 +154,16 @@ public:
     bool videoLiked() const { return m_videoLiked; }
     bool upFollowed() const { return m_upFollowed; }
     bool interactionBusy() const { return m_interactionBusy; }
+    QVariantList videoFavoriteFids() const { return m_videoFavoriteFids; }
+    QString favoriteStatusBvid() const { return m_favoriteStatusBvid; }
+    bool favoriteActionBusy() const { return m_favoriteActionBusy; }
+    QString favoriteActionError() const { return m_favoriteActionError; }
+    QVariantMap upCardInfo() const { return m_upCardInfo; }
+    QVariantList upCardVideos() const { return m_upCardVideos; }
+    QVariantList upCardDynamics() const { return m_upCardDynamics; }
+    QVariantList upCardArticles() const { return m_upCardArticles; }
+    bool upCardLoading() const { return m_upCardLoading; }
+    QString upCardError() const { return m_upCardError; }
 
     QString lastError() const { return m_lastError; }
     int searchPage() const { return m_searchPage; }
@@ -214,6 +240,15 @@ public:
     Q_INVOKABLE void clearFavorites();
     // 云端收藏夹里是否已有该视频（详情页按它显示「已收藏」，不再只看本地星标）
     Q_INVOKABLE bool isFavoriteVideo(const QString &bvid) const;
+    // 收藏夹勾选弹窗：查询当前视频已收藏在哪些收藏夹，并按勾选结果增删收藏
+    Q_INVOKABLE void loadVideoFavoriteState(const QString &bvid, qint64 aid = 0);
+    Q_INVOKABLE void updateVideoFavorite(qint64 aid, const QVariantList &addFids,
+                                         const QVariantList &removeFids);
+
+    // UP 主资料卡（播放页点击头像）：先用视频详情里的头像/昵称秒开，再补云端资料、
+    // 粉丝数、动态与投稿（视频 / 图文）。
+    Q_INVOKABLE void loadUpCard(qint64 mid, const QString &fallbackName = QString(),
+                                const QString &fallbackFace = QString());
 
     // 开放 API 用：把模型内容导出成 QVariantList
     Q_INVOKABLE QVariantList snapshot(const QString &name, int limit = 50) const;
@@ -252,6 +287,10 @@ signals:
     void messageErrorChanged();
     void unreadChanged();
     void interactionChanged();
+    void videoFavoriteStateChanged();
+    void favoriteActionChanged();
+    void favoriteActionFinished(bool ok, const QString &message);
+    void upCardChanged();
     void homeHasMoreChanged();
     void lastErrorChanged();
     void searchPageChanged();
@@ -295,9 +334,12 @@ private:
     QVariantMap videoCardFromFavorite(const QJsonObject &obj) const;
 
     void requestFavoriteFolders();
+    bool applyFavoriteFolders(const QJsonArray &list, const QString &bvid = QString());
     void requestFavoriteVideos(qint64 fid, int page);
     void requestAllFavoriteVideos(int page);
     void setFavoriteLoading(bool on);
+    void setFavoriteActionBusy(bool on);
+    void setFavoriteActionError(const QString &message);
     void setRankingLoading(bool on);
     void setFavoriteError(const QString &message);
     void setAllFavoritesLoading(bool on);
@@ -318,6 +360,12 @@ private:
     // 按当前排序模式重排关注列表（0 推荐/最近更新、1 最常访问、2 最近关注）
     void applyFollowingSort();
     void requestUserVideos(int page, bool append);
+    // 动态卡片解析：正文 / 图片 / 跳转链接（含转发与图文）
+    static QString dynamicDescText(const QJsonObject &modules);
+    static QVariantList dynamicImages(const QJsonObject &major);
+    static QString dynamicJumpUrl(const QJsonObject &item);
+    void setUpCardLoading(bool on);
+    void setUpCardError(const QString &message);
     void setUserVideosLoading(bool on);
     void setUserVideosError(const QString &message);
     void setUserVideosHasMore(bool on);
@@ -438,6 +486,21 @@ private:
     bool m_interactionBusy = false;
     QString m_interactionBvid;
     qint64 m_interactionUpMid = 0;
+
+    // 收藏夹勾选态：favoriteStatusBvid 对应的视频已收藏在 videoFavoriteFids 中
+    QVariantList m_videoFavoriteFids;
+    QString m_favoriteStatusBvid;
+    bool m_favoriteActionBusy = false;
+    QString m_favoriteActionError;
+
+    // UP 主资料卡
+    QVariantMap m_upCardInfo;
+    QVariantList m_upCardVideos;
+    QVariantList m_upCardDynamics;
+    QVariantList m_upCardArticles;
+    bool m_upCardLoading = false;
+    QString m_upCardError;
+    int m_upCardSeq = 0;
 
     // 播放历史上报去重：官方同一 cid 的同一进度状态 1 秒内不重复发请求。
     qint64 m_lastReportCid = 0;

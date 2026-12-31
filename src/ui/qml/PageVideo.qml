@@ -23,6 +23,9 @@ Item {
     property string qualityName: "720P"
     property int currentQn: 64
     property bool favorite: false
+    // 收藏夹分类弹窗：每个收藏夹的勾选状态，以及提交中的防重入标记
+    property var favChecks: []
+    property bool favSubmitting: false
     property bool descExpanded: false
     property real pendingSeek: -1
     // 断流自愈状态：expectPlaying 区分「用户/系统主动暂停」与「异常掉线停播」
@@ -121,6 +124,9 @@ Item {
     }
 
     // 主播放器：单文件模式播完整 mp4（有声音）；DASH 模式播视频轨（无音轨，静音）
+    // 仅靠 volume=0 不够：Android 音频后端在切换输出设备/重建 sink 时可能忽略
+    // 音量缩放，且部分车机 HAL 对 0 音量仍会写入一路音频数据；必须同时 muted，
+    // 彻底不向系统混音器提交第二路声音（用户感知就是「两个声音叠加」）。
     MediaPlayer {
         id: player
         audioOutput: AudioOutput { id: mainAudio; muted: page.dashAudio }
@@ -324,6 +330,8 @@ Item {
             page.pages = data.pages || []
             // 本地星标与云端收藏都算已收藏：从收藏列表点进来的视频不会再显示「收藏」
             page.favorite = Settings.isFavorite(data.bvid) || Bili.isFavoriteVideo(data.bvid)
+            // 异步查询该视频在哪些云端收藏夹里，让按钮与弹窗勾选态反映真实收藏状态
+            Bili.loadVideoFavoriteState(data.bvid, data.aid)
             Settings.addHistory({
                 bvid: data.bvid,
                 title: data.title,
@@ -365,6 +373,44 @@ Item {
             page.playPage(startIndex, startPos, true)
             page.syncTray()
             page.syncMediaSession()
+        }
+
+        function onVideoFavoriteStateChanged() {
+            if (!page.info || page.info.bvid !== Bili.favoriteStatusBvid)
+                return
+            page.favorite = Settings.isFavorite(page.info.bvid)
+                            || Bili.videoFavoriteFids.length > 0
+                            || Bili.isFavoriteVideo(page.info.bvid)
+            favDialog.syncChecks()
+        }
+
+        function onFavoriteActionFinished(ok, message) {
+            page.favSubmitting = false
+            if (!ok) {
+                page.showToast(String(message || "").length > 0
+                               ? qsTr("收藏操作失败：%1").arg(message)
+                               : qsTr("收藏操作失败"))
+                return
+            }
+            // 本地星标与云端最终勾选态对齐，避免「我的」页和详情页状态打架
+            var bvid = page.info ? page.info.bvid : ""
+            if (bvid.length > 0) {
+                var faved = Bili.videoFavoriteFids.length > 0
+                var localFav = Settings.isFavorite(bvid)
+                if (faved !== localFav) {
+                    Settings.toggleFavorite({
+                        bvid: bvid,
+                        title: page.info.title,
+                        cover: page.info.cover,
+                        up: page.info.ownerName,
+                        play: page.info.view,
+                        duration: page.info.duration
+                    })
+                }
+                page.favorite = faved || Bili.isFavoriteVideo(bvid)
+            }
+            favDialog.close()
+            page.showToast(page.favorite ? qsTr("已加入收藏") : qsTr("已取消收藏"))
         }
 
         function onPlayResolved(result) {
@@ -1423,18 +1469,14 @@ Item {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            Settings.toggleFavorite({
-                                bvid: page.info.bvid,
-                                title: page.info.title,
-                                cover: page.info.cover,
-                                up: page.info.ownerName,
-                                play: page.info.view,
-                                duration: page.info.duration
-                            })
-                            // 云端收藏仍在时仍显示「已收藏」，避免和收藏列表状态对不上
-                            page.favorite = Settings.isFavorite(page.info.bvid)
-                                            || Bili.isFavoriteVideo(page.info.bvid)
-                            page.showToast(page.favorite ? qsTr("已加入收藏") : qsTr("已取消收藏"))
+                            if (!Account.loggedIn) {
+                                page.showToast(qsTr("请先登录"))
+                                return
+                            }
+                            if (Bili.favoriteActionBusy || page.favSubmitting)
+                                return
+                            // 未收藏 → 弹出收藏夹分类勾选；已收藏 → 弹窗里取消勾选或一键取消收藏
+                            favDialog.openForVideo()
                         }
                     }
                 }
@@ -1469,9 +1511,9 @@ Item {
                         anchors.fill: parent
                         onClicked: {
                             var qn = page.currentQn > 0 ? page.currentQn : Settings.quality
-                            // 多P走官方同款的「选集批量缓存」；单P直接入队
+                            // 多P走「选集」弹窗的缓存模式（默认打开是选集观看）；单P直接入队
                             if (page.pages.length > 1) {
-                                cachePopup.openWith()
+                                cachePopup.openWith(false)
                                 return
                             }
                             Download.enqueue({
@@ -1523,8 +1565,8 @@ Item {
                 }
             }
 
-            // 合集入口：当前视频属于 UGC 合集时显示，官方同款「缓存合集」。
-            // 独立成一行不挤占上面五格操作栏，点进去是选集缓存弹窗。
+            // 合集入口：当前视频属于 UGC 合集时显示，官方同款「选集观看」。
+            // 默认点开是剧集选集（点某集直接切换播放），弹窗内可切到「缓存选集」。
             Rectangle {
                 width: parent.width
                 height: Theme.px(48)
@@ -1536,7 +1578,7 @@ Item {
 
                 Glyph {
                     id: seasonIcon
-                    source: "assets/ic_download.svg"
+                    source: "assets/ic_play.svg"
                     size: Theme.px(17)
                     color: Theme.pink
                     anchors.left: parent.left
@@ -1553,7 +1595,7 @@ Item {
                     spacing: Theme.px(1)
 
                     Text {
-                        text: qsTr("缓存合集")
+                        text: qsTr("选集观看")
                         color: Theme.pink
                         font.pixelSize: Theme.px(13)
                         font.bold: true
@@ -1580,7 +1622,7 @@ Item {
 
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: seasonPopup.openWith()
+                    onClicked: seasonPopup.openWith(true)
                 }
             }
 
@@ -1597,32 +1639,44 @@ Item {
                     anchors.rightMargin: Theme.px(10)
                     spacing: Theme.px(10)
 
-                    RoundedImage {
-                        width: Theme.px(36)
-                        height: Theme.px(36)
-                        radius: width / 2
-                        anchors.verticalCenter: parent.verticalCenter
-                        source: page.info.ownerFace ? Bili.cover(page.info.ownerFace, 96) : ""
-                    }
-
-                    Column {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(0, parent.width - Theme.px(36) - Theme.px(10)
-                                        - followBtn.width - Theme.px(10))
-                        spacing: Theme.px(2)
-                        Text {
-                            width: parent.width
-                            text: page.info.ownerName || qsTr("UP主")
-                            color: Theme.text
-                            font.pixelSize: Theme.px(13)
-                            elide: Text.ElideRight
+                    // 头像与昵称：非全屏点击弹出 UP 主资料卡（主页 / 动态 / 投稿·视频·图文）
+                    Item {
+                        width: Math.max(0, parent.width - followBtn.width - Theme.px(10))
+                        height: parent.height
+                        Row {
+                            anchors.fill: parent
+                            spacing: Theme.px(10)
+                            RoundedImage {
+                                width: Theme.px(36)
+                                height: Theme.px(36)
+                                radius: width / 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: page.info.ownerFace ? Bili.cover(page.info.ownerFace, 96) : ""
+                            }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(0, parent.width - Theme.px(36) - Theme.px(10))
+                                spacing: Theme.px(2)
+                                Text {
+                                    width: parent.width
+                                    text: page.info.ownerName || qsTr("UP主")
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(13)
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    width: parent.width
+                                    text: (page.info.tname || "") + "   ·   " + (page.info.like || "0") + " 赞"
+                                    color: Theme.faint
+                                    font.pixelSize: Theme.px(10)
+                                    elide: Text.ElideRight
+                                }
+                            }
                         }
-                        Text {
-                            width: parent.width
-                            text: (page.info.tname || "") + "   ·   " + (page.info.like || "0") + " 赞"
-                            color: Theme.faint
-                            font.pixelSize: Theme.px(10)
-                            elide: Text.ElideRight
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !page.fullscreen
+                            onClicked: upCardPopup.openWith()
                         }
                     }
 
@@ -2605,21 +2659,24 @@ Item {
         }
     }
 
-    // 缓存选集（多P时勾选批量缓存，官方同款交互）
+    // 多P选集弹窗：默认「选集观看」（点分P直接切换播放），
+    // 右上角可切到「缓存选集」勾选批量下载；「下载」入口直接以缓存模式打开。
     Popup {
         id: cachePopup
         x: Math.max(Theme.px(12), (page.width - width) / 2)
         y: Math.max(Theme.px(60), page.height - height - Theme.px(80))
         width: Theme.px(320)
-        height: Theme.px(42) + Math.min(page.pages.length * Theme.px(36), Theme.px(252)) + Theme.px(56)
+        height: Theme.px(42) + cacheList.height + (cachePopup.cacheMode ? Theme.px(56) : Theme.px(8))
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: 0
 
+        property bool cacheMode: false   // false=选集观看（默认） / true=缓存选集
         readonly property int checkedCount: page.cacheChecks.filter(function(c) { return c }).length
 
-        function openWith() {
+        function openWith(asCache) {
+            cacheMode = !!asCache
             // 默认只勾当前分P
             page.cacheChecks = page.pages.map(function(_, i) { return i === page.pageIndex })
             open()
@@ -2634,7 +2691,7 @@ Item {
             width: parent.width
             spacing: 0
 
-            // 标题 + 全选
+            // 标题 + 模式切换 / 全选
             Item {
                 width: parent.width
                 height: Theme.px(42)
@@ -2643,26 +2700,45 @@ Item {
                     anchors.left: parent.left
                     anchors.leftMargin: Theme.px(16)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("选择要缓存的分P")
+                    text: cachePopup.cacheMode ? qsTr("选择要缓存的分P")
+                                               : qsTr("选集（%1）").arg(page.pages.length)
                     color: Theme.text
                     font.pixelSize: Theme.px(13)
                     font.bold: true
                 }
 
-                Text {
+                Row {
                     anchors.right: parent.right
                     anchors.rightMargin: Theme.px(16)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: cachePopup.checkedCount === page.pages.length ? qsTr("取消全选") : qsTr("全选")
-                    color: Theme.pink
-                    font.pixelSize: Theme.px(12)
+                    spacing: Theme.px(12)
 
-                    MouseArea {
-                        anchors.fill: parent
-                        anchors.margins: -Theme.px(6)
-                        onClicked: {
-                            var all = cachePopup.checkedCount === page.pages.length
-                            page.cacheChecks = page.pages.map(function() { return !all })
+                    Text {
+                        visible: cachePopup.cacheMode
+                        text: cachePopup.checkedCount === page.pages.length
+                              ? qsTr("取消全选") : qsTr("全选")
+                        color: Theme.pink
+                        font.pixelSize: Theme.px(12)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.px(6)
+                            onClicked: {
+                                var all = cachePopup.checkedCount === page.pages.length
+                                page.cacheChecks = page.pages.map(function() { return !all })
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: cachePopup.cacheMode ? qsTr("观看选集") : qsTr("缓存选集")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(12)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.px(6)
+                            onClicked: cachePopup.cacheMode = !cachePopup.cacheMode
                         }
                     }
                 }
@@ -2670,6 +2746,7 @@ Item {
 
             // 分P列表（超过 7 条滚动）
             ListView {
+                id: cacheList
                 width: parent.width
                 height: Math.min(page.pages.length * Theme.px(36), Theme.px(252))
                 clip: true
@@ -2681,14 +2758,15 @@ Item {
                     height: Theme.px(36)
                     color: cacheMouse.containsMouse ? Theme.bg : "transparent"
 
-                    // 勾选框
+                    // 勾选框（仅缓存模式显示；观看模式收起为 0 宽作为文字锚点）
                     Rectangle {
                         id: checkbox
                         x: Theme.px(16)
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Theme.px(15)
+                        width: cachePopup.cacheMode ? Theme.px(15) : 0
                         height: Theme.px(15)
                         radius: 3
+                        visible: cachePopup.cacheMode
                         color: page.cacheChecks[index] ? Theme.pink : "transparent"
                         border.width: 1
                         border.color: page.cacheChecks[index] ? Theme.pink : Theme.line
@@ -2704,7 +2782,7 @@ Item {
 
                     Text {
                         anchors.left: checkbox.right
-                        anchors.leftMargin: Theme.px(10)
+                        anchors.leftMargin: cachePopup.cacheMode ? Theme.px(10) : 0
                         anchors.right: cachedTag.visible ? cachedTag.left : parent.right
                         anchors.rightMargin: Theme.px(8)
                         anchors.verticalCenter: parent.verticalCenter
@@ -2719,9 +2797,11 @@ Item {
                         anchors.right: parent.right
                         anchors.rightMargin: Theme.px(16)
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: Download.hasTask(page.bvid, String(modelData.cid))
-                        text: qsTr("已缓存")
-                        color: Theme.sub
+                        visible: cachePopup.cacheMode
+                                 ? Download.hasTask(page.bvid, String(modelData.cid))
+                                 : page.pageIndex === index
+                        text: cachePopup.cacheMode ? qsTr("已缓存") : qsTr("正在播放")
+                        color: cachePopup.cacheMode ? Theme.sub : Theme.pink
                         font.pixelSize: Theme.px(10)
                     }
 
@@ -2730,6 +2810,12 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         onClicked: {
+                            if (!cachePopup.cacheMode) {
+                                cachePopup.close()
+                                if (page.pageIndex !== index)
+                                    page.playPage(index)
+                                return
+                            }
                             var c = page.cacheChecks.slice()
                             c[index] = !c[index]
                             page.cacheChecks = c
@@ -2738,12 +2824,13 @@ Item {
                 }
             }
 
-            // 底部确认按钮
+            // 底部确认按钮（仅缓存模式）
             Item {
                 width: parent.width
-                height: Theme.px(56)
+                height: cachePopup.cacheMode ? Theme.px(56) : Theme.px(8)
 
                 Rectangle {
+                    visible: cachePopup.cacheMode
                     width: parent.width - Theme.px(32)
                     height: Theme.px(34)
                     anchors.centerIn: parent
@@ -2793,24 +2880,26 @@ Item {
         }
     }
 
-    // 缓存合集选集弹窗：列出 ugc_season 里的全部剧集（每个是独立 bvid），
-    // 支持全选/勾选，确认后逐集 enqueue 到下载队列。官方同款交互。
+    // 合集选集弹窗：列出 ugc_season 里的全部剧集（每个是独立 bvid），
+    // 默认「选集观看」点某集直接切播；可切到「缓存选集」勾选后逐集入队下载。
     Popup {
         id: seasonPopup
         x: Math.max(Theme.px(12), (page.width - width) / 2)
         y: Math.max(Theme.px(40), page.height - height - Theme.px(60))
         width: Theme.px(360)
-        height: Theme.px(48) + seasonList.height + Theme.px(58)
+        height: Theme.px(48) + seasonList.height + (seasonPopup.cacheMode ? Theme.px(58) : Theme.px(8))
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         padding: 0
 
+        property bool cacheMode: false   // false=选集观看（默认） / true=缓存选集
         readonly property var episodes: (page.info && page.info.season && page.info.season.episodes)
                                         ? page.info.season.episodes : []
         readonly property int checkedCount: page.seasonChecks.filter(function(c) { return c }).length
 
-        function openWith() {
+        function openWith(asCache) {
+            cacheMode = !!asCache
             // 默认全选；已在队列/已缓存的剧集在列表里标注，enqueue 时再跳过
             page.seasonChecks = episodes.map(function() { return true })
             open()
@@ -2833,16 +2922,18 @@ Item {
                 Column {
                     anchors.left: parent.left
                     anchors.leftMargin: Theme.px(16)
+                    anchors.right: seasonModeRow.left
+                    anchors.rightMargin: Theme.px(8)
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.px(1)
                     Text {
-                        text: qsTr("缓存合集")
+                        text: seasonPopup.cacheMode ? qsTr("缓存合集") : qsTr("选集观看")
                         color: Theme.text
                         font.pixelSize: Theme.px(13)
                         font.bold: true
                     }
                     Text {
-                        width: Theme.px(240)
+                        width: parent.width
                         text: (page.info && page.info.season && page.info.season.title)
                               ? page.info.season.title : ""
                         color: Theme.sub
@@ -2851,21 +2942,39 @@ Item {
                     }
                 }
 
-                Text {
+                Row {
+                    id: seasonModeRow
                     anchors.right: parent.right
                     anchors.rightMargin: Theme.px(16)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: seasonPopup.checkedCount === seasonPopup.episodes.length
-                          ? qsTr("取消全选") : qsTr("全选")
-                    color: Theme.pink
-                    font.pixelSize: Theme.px(12)
+                    spacing: Theme.px(12)
 
-                    MouseArea {
-                        anchors.fill: parent
-                        anchors.margins: -Theme.px(6)
-                        onClicked: {
-                            var all = seasonPopup.checkedCount === seasonPopup.episodes.length
-                            page.seasonChecks = seasonPopup.episodes.map(function() { return !all })
+                    Text {
+                        visible: seasonPopup.cacheMode
+                        text: seasonPopup.checkedCount === seasonPopup.episodes.length
+                              ? qsTr("取消全选") : qsTr("全选")
+                        color: Theme.pink
+                        font.pixelSize: Theme.px(12)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.px(6)
+                            onClicked: {
+                                var all = seasonPopup.checkedCount === seasonPopup.episodes.length
+                                page.seasonChecks = seasonPopup.episodes.map(function() { return !all })
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: seasonPopup.cacheMode ? qsTr("观看选集") : qsTr("缓存选集")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(12)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.px(6)
+                            onClicked: seasonPopup.cacheMode = !seasonPopup.cacheMode
                         }
                     }
                 }
@@ -2885,13 +2994,15 @@ Item {
                     height: Theme.px(38)
                     color: epMouse.containsMouse ? Theme.bg : "transparent"
 
+                    // 勾选框（仅缓存模式显示；观看模式收起为 0 宽作为文字锚点）
                     Rectangle {
                         id: epCheckbox
                         x: Theme.px(16)
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Theme.px(15)
+                        width: seasonPopup.cacheMode ? Theme.px(15) : 0
                         height: Theme.px(15)
                         radius: 3
+                        visible: seasonPopup.cacheMode
                         color: page.seasonChecks[index] ? Theme.pink : "transparent"
                         border.width: 1
                         border.color: page.seasonChecks[index] ? Theme.pink : Theme.line
@@ -2907,12 +3018,14 @@ Item {
 
                     Text {
                         anchors.left: epCheckbox.right
-                        anchors.leftMargin: Theme.px(10)
+                        anchors.leftMargin: seasonPopup.cacheMode ? Theme.px(10) : 0
                         anchors.right: epCachedTag.visible ? epCachedTag.left : parent.right
                         anchors.rightMargin: Theme.px(8)
                         anchors.verticalCenter: parent.verticalCenter
                         text: (index + 1) + ". " + (modelData.title || "")
-                        color: Theme.text
+                        color: (!seasonPopup.cacheMode && page.info
+                                && String(page.info.bvid) === String(modelData.bvid))
+                               ? Theme.pink : Theme.text
                         font.pixelSize: Theme.px(11)
                         elide: Text.ElideRight
                     }
@@ -2922,9 +3035,11 @@ Item {
                         anchors.right: parent.right
                         anchors.rightMargin: Theme.px(16)
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: Download.hasTask(modelData.bvid, String(modelData.cid))
-                        text: qsTr("已缓存")
-                        color: Theme.sub
+                        visible: seasonPopup.cacheMode
+                                 ? Download.hasTask(modelData.bvid, String(modelData.cid))
+                                 : (page.info && String(page.info.bvid) === String(modelData.bvid))
+                        text: seasonPopup.cacheMode ? qsTr("已缓存") : qsTr("正在播放")
+                        color: seasonPopup.cacheMode ? Theme.sub : Theme.pink
                         font.pixelSize: Theme.px(10)
                     }
 
@@ -2933,6 +3048,12 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         onClicked: {
+                            if (!seasonPopup.cacheMode) {
+                                seasonPopup.close()
+                                if (!page.info || String(page.info.bvid) !== String(modelData.bvid))
+                                    page.bvid = String(modelData.bvid)
+                                return
+                            }
                             var c = page.seasonChecks.slice()
                             c[index] = !c[index]
                             page.seasonChecks = c
@@ -2941,12 +3062,13 @@ Item {
                 }
             }
 
-            // 底部确认按钮
+            // 底部确认按钮（仅缓存模式）
             Item {
                 width: parent.width
-                height: Theme.px(58)
+                height: seasonPopup.cacheMode ? Theme.px(58) : Theme.px(8)
 
                 Rectangle {
+                    visible: seasonPopup.cacheMode
                     width: parent.width - Theme.px(32)
                     height: Theme.px(36)
                     anchors.centerIn: parent
@@ -2992,6 +3114,1048 @@ Item {
                                                        .arg(added) : qsTr("所选剧集均已缓存"))
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 收藏夹分类弹窗（官方同款）：
+    //   未收藏 → 勾选目标收藏夹后提交（云端 add + 本地星标）；
+    //   已收藏 → 显示已勾选的收藏夹，可取消勾选移除，或点「取消收藏」一键全部移除。
+    Popup {
+        id: favDialog
+        x: Math.max(Theme.px(12), (page.width - width) / 2)
+        y: Math.max(Theme.px(40), page.height - height - Theme.px(60))
+        width: Math.min(Theme.px(360), Math.max(Theme.px(280), page.width - Theme.px(24)))
+        height: Theme.px(56) + favList.height + Theme.px(62)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        readonly property bool busy: Bili.favoriteActionBusy || page.favSubmitting
+        readonly property int checkedCount: page.favChecks.filter(function(c) { return c }).length
+        readonly property bool hasFolders: Bili.favoriteFolders.count > 0
+
+        function isChecked(fid) {
+            var fids = Bili.videoFavoriteFids
+            for (var i = 0; i < fids.length; i++) {
+                if (String(fids[i]) === String(fid))
+                    return true
+            }
+            return false
+        }
+
+        function syncChecks() {
+            var boxes = []
+            for (var i = 0; i < Bili.favoriteFolders.count; i++)
+                boxes.push(isChecked(Bili.favoriteFolders.get(i).fid))
+            page.favChecks = boxes
+        }
+
+        function openForVideo() {
+            syncChecks()
+            open()
+            if (page.info)
+                Bili.loadVideoFavoriteState(page.info.bvid, Number(page.info.aid))
+        }
+
+        function toggleCheck(index) {
+            var c = page.favChecks.slice()
+            c[index] = !c[index]
+            page.favChecks = c
+        }
+
+        function submit() {
+            if (busy || !page.info || !hasFolders)
+                return
+            var addFids = []
+            var removeFids = []
+            for (var i = 0; i < Bili.favoriteFolders.count; i++) {
+                var fid = Bili.favoriteFolders.get(i).fid
+                var checked = !!page.favChecks[i]
+                var was = isChecked(fid)
+                if (checked && !was)
+                    addFids.push(fid)
+                else if (!checked && was)
+                    removeFids.push(fid)
+            }
+            if (addFids.length === 0 && removeFids.length === 0) {
+                close()
+                return
+            }
+            page.favSubmitting = true
+            Bili.updateVideoFavorite(Number(page.info.aid), addFids, removeFids)
+        }
+
+        function removeAll() {
+            if (busy || !page.info)
+                return
+            var fids = Bili.videoFavoriteFids.slice()
+            if (fids.length === 0) {
+                close()
+                return
+            }
+            page.favSubmitting = true
+            Bili.updateVideoFavorite(Number(page.info.aid), [], fids)
+        }
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.card
+        }
+
+        Column {
+            width: parent.width
+            spacing: 0
+
+            // 标题栏
+            Item {
+                width: parent.width
+                height: Theme.px(56)
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Theme.px(2)
+
+                    Text {
+                        text: Bili.videoFavoriteFids.length > 0
+                              ? qsTr("已收藏 · 管理收藏夹") : qsTr("收藏到收藏夹")
+                        color: Theme.text
+                        font.pixelSize: Theme.px(14)
+                        font.bold: true
+                    }
+                    Text {
+                        width: Math.min(Theme.px(250), favDialog.width - Theme.px(80))
+                        text: (page.info && page.info.title) ? page.info.title : ""
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(14)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "✕"
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(14)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.px(8)
+                        onClicked: favDialog.close()
+                    }
+                }
+            }
+
+            // 收藏夹分类列表
+            ListView {
+                id: favList
+                width: parent.width
+                height: favDialog.hasFolders
+                        ? Math.min(Bili.favoriteFolders.count * Theme.px(42), Theme.px(252))
+                        : Theme.px(76)
+                clip: true
+                model: Bili.favoriteFolders
+
+                delegate: Rectangle {
+                    width: favList.width
+                    height: Theme.px(42)
+                    color: favRowMouse.containsMouse ? Theme.bg : "transparent"
+
+                    Rectangle {
+                        id: favCheckbox
+                        x: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Theme.px(16)
+                        height: Theme.px(16)
+                        radius: 3
+                        color: !!page.favChecks[index] ? Theme.pink : "transparent"
+                        border.width: 1
+                        border.color: !!page.favChecks[index] ? Theme.pink : Theme.line
+
+                        Text {
+                            anchors.centerIn: parent
+                            visible: page.favChecks[index] === true
+                            text: "✓"
+                            color: "white"
+                            font.pixelSize: Theme.px(10)
+                        }
+                    }
+
+                    Text {
+                        anchors.left: favCheckbox.right
+                        anchors.leftMargin: Theme.px(10)
+                        anchors.right: favCountText.left
+                        anchors.rightMargin: Theme.px(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: model.title
+                        color: Theme.text
+                        font.pixelSize: Theme.px(12)
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        id: favCountText
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.px(16)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: model.count + qsTr(" 个视频")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(10)
+                    }
+
+                    MouseArea {
+                        id: favRowMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: favDialog.toggleCheck(index)
+                    }
+                }
+
+                // 没有云端收藏夹时的提示（同步中 / 账号下确实没有）
+                Rectangle {
+                    anchors.fill: parent
+                    visible: !favDialog.hasFolders
+                    color: "transparent"
+
+                    Text {
+                        anchors.centerIn: parent
+                        width: parent.width - Theme.px(32)
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        text: Bili.favoriteLoading ? qsTr("正在同步云端收藏夹…")
+                                                  : qsTr("还没有云端收藏夹，请先在 B 站网页端创建")
+                        color: Theme.sub
+                        font.pixelSize: Theme.px(11)
+                    }
+                }
+            }
+
+            // 底部：一键取消收藏 + 确定
+            Item {
+                width: parent.width
+                height: Theme.px(62)
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: Theme.bg
+                }
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: Bili.videoFavoriteFids.length > 0 && !favDialog.busy
+                    text: qsTr("取消收藏")
+                    color: Theme.pink
+                    font.pixelSize: Theme.px(12)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.px(8)
+                        onClicked: favDialog.removeAll()
+                    }
+                }
+
+                Rectangle {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Theme.px(104)
+                    height: Theme.px(34)
+                    radius: height / 2
+                    color: favDialog.busy ? Theme.bg
+                                          : (favDialog.hasFolders ? Theme.pink : Theme.bg)
+                    border.width: favDialog.busy || !favDialog.hasFolders ? 1 : 0
+                    border.color: Theme.line
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: favDialog.busy ? qsTr("提交中…")
+                                             : (favDialog.hasFolders ? qsTr("确定") : qsTr("关闭"))
+                        color: favDialog.busy || !favDialog.hasFolders ? Theme.sub : "white"
+                        font.pixelSize: Theme.px(12)
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            if (!favDialog.hasFolders)
+                                favDialog.close()
+                            else
+                                favDialog.submit()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // UP 主资料卡（官方同款）：非全屏点击头像/昵称弹出
+    //   主页：签名、认证、粉丝/关注、最近投稿与动态概览
+    //   动态：个人空间动态流（投稿视频 / 图文 / 转发）
+    //   投稿：视频 / 图文两个子分类
+    Popup {
+        id: upCardPopup
+        x: Math.max(0, (page.width - width) / 2)
+        y: Math.max(0, page.height - height)
+        width: Math.min(Theme.px(560), page.width)
+        height: Math.min(Theme.px(620), Math.max(Theme.px(360), page.height - Theme.px(24)))
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        property int tab: 0        // 0 主页 / 1 动态 / 2 投稿
+        property int subTab: 0     // 投稿下：0 视频 / 1 图文
+        readonly property var card: Bili.upCardInfo || ({})
+
+        function openWith() {
+            if (page.fullscreen || !page.info)
+                return
+            tab = 0
+            subTab = 0
+            open()
+            Bili.loadUpCard(Number(page.info.ownerMid || 0),
+                            page.info.ownerName || "",
+                            page.info.ownerFace || "")
+        }
+
+        function openVideo(bvid) {
+            if (!bvid)
+                return
+            upCardPopup.close()
+            page.bvid = String(bvid)
+        }
+
+        function openLink(url) {
+            if (!url)
+                return
+            Qt.openUrlExternally(url)
+        }
+
+        background: Rectangle {
+            color: Theme.card
+            radius: Theme.radius
+        }
+
+        Column {
+            anchors.fill: parent
+            spacing: 0
+
+            // 顶部资料头：头像 / 昵称 / 认证 / 签名 / 关注按钮
+            Item {
+                id: upHeader
+                width: parent.width
+                height: Theme.px(104)
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: Theme.px(16)
+                    anchors.rightMargin: Theme.px(16)
+                    anchors.topMargin: Theme.px(16)
+                    anchors.bottomMargin: Theme.px(12)
+                    spacing: Theme.px(12)
+
+                    RoundedImage {
+                        width: Theme.px(60)
+                        height: Theme.px(60)
+                        radius: width / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        placeholder: Theme.pinkSoft
+                        source: upCardPopup.card.face
+                                ? Bili.cover(upCardPopup.card.face, 128) : ""
+                    }
+
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(0, parent.width - Theme.px(60)
+                                        - Theme.px(12) - upFollowBtn.width - Theme.px(12))
+                        spacing: Theme.px(3)
+
+                        Row {
+                            width: parent.width
+                            spacing: Theme.px(6)
+
+                            Text {
+                                text: upCardPopup.card.name || page.info.ownerName || qsTr("UP主")
+                                color: Theme.text
+                                font.pixelSize: Theme.px(15)
+                                font.bold: true
+                                elide: Text.ElideRight
+                                maximumLineCount: 1
+                            }
+
+                            Rectangle {
+                                visible: upCardPopup.card.level > 0
+                                width: Theme.px(30)
+                                height: Theme.px(15)
+                                radius: Theme.px(3)
+                                color: Theme.pinkSoft
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "LV" + upCardPopup.card.level
+                                    color: Theme.pink
+                                    font.pixelSize: Theme.px(9)
+                                    font.bold: true
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: !!(upCardPopup.card.official || upCardPopup.card.vip)
+                            text: upCardPopup.card.official || upCardPopup.card.vip || ""
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(10)
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: upCardPopup.card.sign
+                                  || ((page.info.tname || "") + " · " + (page.info.like || "0") + " 赞")
+                            color: Theme.sub
+                            font.pixelSize: Theme.px(10)
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                        }
+
+                        Row {
+                            spacing: Theme.px(12)
+                            Text {
+                                text: qsTr("关注 %1").arg(upCardPopup.card.following || "-")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                            }
+                            Text {
+                                text: qsTr("粉丝 %1").arg(upCardPopup.card.follower || "-")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: upFollowBtn
+                        width: Theme.px(70)
+                        height: Theme.px(30)
+                        radius: height / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: Bili.upFollowed ? Theme.card : Theme.pink
+                        border.width: 1
+                        border.color: Bili.upFollowed ? Theme.line : Theme.pink
+                        opacity: Bili.interactionBusy ? 0.6 : 1.0
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: Bili.upFollowed ? qsTr("已关注") : qsTr("+ 关注")
+                            color: Bili.upFollowed ? Theme.sub : "white"
+                            font.pixelSize: Theme.px(11)
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                if (!Account.loggedIn) {
+                                    page.showToast(qsTr("请先登录"))
+                                    return
+                                }
+                                var mid = Number(upCardPopup.card.mid || page.info.ownerMid || 0)
+                                if (mid <= 0)
+                                    return
+                                Bili.toggleUpFollow(mid)
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.px(12)
+                    anchors.top: parent.top
+                    anchors.topMargin: Theme.px(5)
+                    text: "✕"
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(13)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.px(8)
+                        onClicked: upCardPopup.close()
+                    }
+                }
+            }
+
+            // 一级导航：主页 / 动态 / 投稿
+            Rectangle {
+                id: upTabBar
+                width: parent.width
+                height: Theme.px(40)
+                color: "transparent"
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: Theme.px(16)
+                    spacing: Theme.px(24)
+
+                    Repeater {
+                        model: [qsTr("主页"), qsTr("动态"), qsTr("投稿")]
+                        Item {
+                            width: Theme.px(52)
+                            height: parent.height
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData
+                                color: upCardPopup.tab === index ? Theme.pink : Theme.sub
+                                font.pixelSize: Theme.px(13)
+                                font.bold: upCardPopup.tab === index
+                            }
+
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: Theme.px(20)
+                                height: Theme.px(2)
+                                radius: 1
+                                color: Theme.pink
+                                visible: upCardPopup.tab === index
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: {
+                                    upCardPopup.tab = index
+                                    if (index === 2)
+                                        upCardPopup.subTab = 0
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: Theme.line
+                }
+            }
+
+            // 投稿子分类：视频 / 图文
+            Rectangle {
+                id: upSubTabBar
+                visible: upCardPopup.tab === 2
+                width: parent.width
+                height: visible ? Theme.px(34) : 0
+                color: Theme.bg
+
+                Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: Theme.px(16)
+                    spacing: Theme.px(10)
+
+                    Repeater {
+                        model: [qsTr("视频"), qsTr("图文")]
+                        Rectangle {
+                            width: Theme.px(56)
+                            height: Theme.px(24)
+                            anchors.verticalCenter: parent.verticalCenter
+                            radius: height / 2
+                            color: upCardPopup.subTab === index ? Theme.pinkSoft : "transparent"
+                            border.width: upCardPopup.subTab === index ? 1 : 0
+                            border.color: Theme.pink
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData
+                                color: upCardPopup.subTab === index ? Theme.pink : Theme.sub
+                                font.pixelSize: Theme.px(11)
+                                font.bold: upCardPopup.subTab === index
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: upCardPopup.subTab = index
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 内容区
+            Item {
+                width: parent.width
+                height: Math.max(0, upCardPopup.height - upHeader.height
+                                 - upTabBar.height - upSubTabBar.height)
+
+                // 主页概览
+                Flickable {
+                    id: upHomeView
+                    visible: upCardPopup.tab === 0
+                    anchors.fill: parent
+                    contentHeight: upHomeColumn.height
+                    clip: true
+
+                    Column {
+                        id: upHomeColumn
+                        width: parent.width
+                        spacing: Theme.px(10)
+
+                        Item { width: 1; height: Theme.px(4) }
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.px(16)
+                            visible: !!(upCardPopup.card.sign || upCardPopup.card.official
+                                        || upCardPopup.card.vip)
+                            text: upCardPopup.card.sign || ""
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                            wrapMode: Text.Wrap
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.px(16)
+                            height: Theme.px(1)
+                            color: Theme.line
+                        }
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            text: qsTr("最近投稿")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                            font.bold: true
+                        }
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.px(16)
+                            spacing: Theme.px(6)
+
+                            Repeater {
+                                model: Bili.upCardVideos.slice(0, 4)
+                                Rectangle {
+                                    width: parent.width
+                                    height: Theme.px(52)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.bg
+
+                                    Row {
+                                        anchors.fill: parent
+                                        anchors.margins: Theme.px(6)
+                                        spacing: Theme.px(8)
+
+                                        RoundedImage {
+                                            width: Theme.px(62)
+                                            height: Theme.px(40)
+                                            radius: Theme.px(4)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            source: modelData.cover ? Bili.cover(modelData.cover, 160) : ""
+                                        }
+
+                                        Column {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: Math.max(0, parent.width - Theme.px(62)
+                                                            - Theme.px(8))
+                                            spacing: Theme.px(3)
+                                            Text {
+                                                width: parent.width
+                                                text: modelData.title || ""
+                                                color: Theme.text
+                                                font.pixelSize: Theme.px(11)
+                                                elide: Text.ElideRight
+                                                maximumLineCount: 1
+                                            }
+                                            Text {
+                                                text: (modelData.play || "") + " 播放   "
+                                                      + (modelData.duration || "")
+                                                color: Theme.faint
+                                                font.pixelSize: Theme.px(10)
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: upCardPopup.openVideo(modelData.bvid)
+                                    }
+                                }
+                            }
+
+                            Text {
+                                visible: Bili.upCardVideos.length === 0 && !Bili.upCardLoading
+                                text: qsTr("暂无投稿视频")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(11)
+                            }
+                        }
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            text: qsTr("最近动态")
+                            color: Theme.text
+                            font.pixelSize: Theme.px(12)
+                            font.bold: true
+                        }
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.px(16)
+                            spacing: Theme.px(8)
+
+                            Repeater {
+                                model: Bili.upCardDynamics.slice(0, 2)
+                                Rectangle {
+                                    width: parent.width
+                                    height: Theme.px(54)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.bg
+
+                                    Column {
+                                        anchors.fill: parent
+                                        anchors.margins: Theme.px(8)
+                                        spacing: Theme.px(3)
+                                        Text {
+                                            width: parent.width
+                                            text: modelData.title || modelData.text
+                                                  || qsTr("分享了动态")
+                                            color: Theme.text
+                                            font.pixelSize: Theme.px(11)
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                        }
+                                        Text {
+                                            width: parent.width
+                                            text: (modelData.time || "") + "   ·   "
+                                                  + (modelData.bvid ? qsTr("点击观看视频")
+                                                                    : qsTr("查看详情"))
+                                            color: Theme.faint
+                                            font.pixelSize: Theme.px(10)
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: modelData.bvid
+                                                   ? upCardPopup.openVideo(modelData.bvid)
+                                                   : upCardPopup.openLink(modelData.url)
+                                    }
+                                }
+                            }
+
+                            Text {
+                                visible: Bili.upCardDynamics.length === 0 && !Bili.upCardLoading
+                                text: qsTr("暂无动态")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(11)
+                            }
+                        }
+
+                        Item { width: 1; height: Theme.px(12) }
+                    }
+                }
+
+                // 动态流
+                ListView {
+                    id: upDynamicView
+                    visible: upCardPopup.tab === 1
+                    anchors.fill: parent
+                    model: Bili.upCardDynamics
+                    clip: true
+                    spacing: Theme.px(8)
+                    topMargin: Theme.px(8)
+                    bottomMargin: Theme.px(16)
+
+                    delegate: Rectangle {
+                        id: upDynDelegate
+                        property var dynData: modelData
+                        width: upDynamicView.width - Theme.px(24)
+                        x: Theme.px(12)
+                        height: upDynColumn.height + Theme.px(14)
+                        radius: Theme.radiusSmall
+                        color: Theme.bg
+
+                        Column {
+                            id: upDynColumn
+                            anchors.top: parent.top
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.margins: Theme.px(8)
+                            spacing: Theme.px(6)
+
+                            Text {
+                                width: parent.width
+                                text: model.time || ""
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                            }
+
+                            Text {
+                                width: parent.width
+                                visible: !!model.text
+                                text: model.text
+                                color: Theme.text
+                                font.pixelSize: Theme.px(11)
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 3
+                                elide: Text.ElideRight
+                            }
+
+                            // 带视频卡的动态
+                            Row {
+                                visible: !!model.bvid
+                                width: parent.width
+                                height: Theme.px(58)
+                                spacing: Theme.px(8)
+
+                                RoundedImage {
+                                    width: Theme.px(80)
+                                    height: Theme.px(58)
+                                    radius: Theme.px(4)
+                                    source: model.cover ? Bili.cover(model.cover, 200) : ""
+                                }
+
+                                Column {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(0, parent.width - Theme.px(80) - Theme.px(8))
+                                    spacing: Theme.px(4)
+                                    Text {
+                                        width: parent.width
+                                        text: model.title || ""
+                                        color: Theme.text
+                                        font.pixelSize: Theme.px(11)
+                                        elide: Text.ElideRight
+                                        maximumLineCount: 2
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Text {
+                                        text: (model.play || "") + " 播放   " + (model.duration || "")
+                                        color: Theme.faint
+                                        font.pixelSize: Theme.px(10)
+                                    }
+                                }
+                            }
+
+                            // 图文动态图片（最多 3 张）
+                            Row {
+                                visible: !model.bvid && model.images && model.images.length > 0
+                                width: parent.width
+                                height: Theme.px(64)
+                                spacing: Theme.px(4)
+
+                                Repeater {
+                                    model: (upDynDelegate.dynData.images || []).slice(0, 3)
+                                    RoundedImage {
+                                        width: (parent.width - Theme.px(8)) / 3
+                                        height: Theme.px(64)
+                                        radius: Theme.px(4)
+                                        source: modelData ? Bili.cover(modelData, 220) : ""
+                                    }
+                                }
+                            }
+
+                            Text {
+                                visible: !!model.likes || !!model.comments
+                                text: qsTr("赞 %1   ·   评论 %2").arg(model.likes || "0")
+                                                                .arg(model.comments || "0")
+                                color: Theme.faint
+                                font.pixelSize: Theme.px(10)
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: model.bvid ? upCardPopup.openVideo(model.bvid)
+                                                  : upCardPopup.openLink(model.url)
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: Bili.upCardDynamics.length === 0 && !Bili.upCardLoading
+                        text: Bili.upCardError || qsTr("暂无动态")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(12)
+                    }
+                }
+
+                // 投稿 · 视频
+                ListView {
+                    id: upVideoView
+                    visible: upCardPopup.tab === 2 && upCardPopup.subTab === 0
+                    anchors.fill: parent
+                    model: Bili.upCardVideos
+                    clip: true
+                    spacing: Theme.px(8)
+                    topMargin: Theme.px(8)
+                    bottomMargin: Theme.px(16)
+
+                    delegate: Rectangle {
+                        width: upVideoView.width - Theme.px(24)
+                        x: Theme.px(12)
+                        height: Theme.px(70)
+                        radius: Theme.radiusSmall
+                        color: Theme.bg
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.margins: Theme.px(6)
+                            spacing: Theme.px(8)
+
+                            RoundedImage {
+                                width: Theme.px(90)
+                                height: Theme.px(58)
+                                radius: Theme.px(4)
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: model.cover ? Bili.cover(model.cover, 200) : ""
+                            }
+
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(0, parent.width - Theme.px(90) - Theme.px(8))
+                                spacing: Theme.px(5)
+                                Text {
+                                    width: parent.width
+                                    text: model.title || ""
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(11)
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 2
+                                    wrapMode: Text.Wrap
+                                }
+                                Text {
+                                    text: (model.play || "") + " 播放   " + (model.danmaku || "")
+                                          + " 弹幕   " + (model.duration || "")
+                                    color: Theme.faint
+                                    font.pixelSize: Theme.px(10)
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: upCardPopup.openVideo(model.bvid)
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: Bili.upCardVideos.length === 0 && !Bili.upCardLoading
+                        text: qsTr("暂无投稿视频")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(12)
+                    }
+                }
+
+                // 投稿 · 图文
+                ListView {
+                    id: upArticleView
+                    visible: upCardPopup.tab === 2 && upCardPopup.subTab === 1
+                    anchors.fill: parent
+                    model: Bili.upCardArticles
+                    clip: true
+                    spacing: Theme.px(8)
+                    topMargin: Theme.px(8)
+                    bottomMargin: Theme.px(16)
+
+                    delegate: Rectangle {
+                        width: upArticleView.width - Theme.px(24)
+                        x: Theme.px(12)
+                        height: Theme.px(86)
+                        radius: Theme.radiusSmall
+                        color: Theme.bg
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.margins: Theme.px(6)
+                            spacing: Theme.px(8)
+
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(0, parent.width - (model.cover ? Theme.px(78) : 0)
+                                                - (model.cover ? Theme.px(8) : 0))
+                                spacing: Theme.px(4)
+
+                                Text {
+                                    width: parent.width
+                                    text: model.title || ""
+                                    color: Theme.text
+                                    font.pixelSize: Theme.px(11)
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
+                                }
+                                Text {
+                                    width: parent.width
+                                    text: model.text || ""
+                                    color: Theme.sub
+                                    font.pixelSize: Theme.px(10)
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 2
+                                    wrapMode: Text.Wrap
+                                }
+                                Text {
+                                    text: (model.time || "") + "   ·   " + qsTr("赞 %1")
+                                                                          .arg(model.likes || "0")
+                                    color: Theme.faint
+                                    font.pixelSize: Theme.px(10)
+                                }
+                            }
+
+                            RoundedImage {
+                                visible: !!model.cover
+                                width: Theme.px(78)
+                                height: Theme.px(72)
+                                radius: Theme.px(4)
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: model.cover ? Bili.cover(model.cover, 200) : ""
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: upCardPopup.openLink(model.url)
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: Bili.upCardArticles.length === 0 && !Bili.upCardLoading
+                        text: Bili.upCardError || qsTr("暂无图文投稿")
+                        color: Theme.faint
+                        font.pixelSize: Theme.px(12)
+                    }
+                }
+
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: Theme.px(6)
+                    visible: Bili.upCardLoading
+                    text: qsTr("加载中…")
+                    color: Theme.sub
+                    font.pixelSize: Theme.px(11)
                 }
             }
         }
