@@ -16,6 +16,8 @@ Item {
     property real playbackRate: 1.0
     property bool controlsVisible: true
     property bool showQuality: true
+    // 全屏底部栏「选集」按钮：多P或合集时显示，点击右侧滑出选集列表
+    property bool showEpisodes: false
     // 播放模式：0=顺序 / 1=单集循环 / 2=列表循环（角标与亮度区分，见工具条按钮）
     property int playMode: 0
     // 沉浸式全屏下的安全区（dp）：状态栏被隐藏了，但挖孔/灵动岛还在，
@@ -35,6 +37,7 @@ Item {
     signal fullscreenClicked()
     signal backClicked()
     signal castClicked()
+    signal episodesClicked()
 
     opacity: controlsVisible ? 1 : 0
     visible: opacity > 0.01
@@ -271,6 +274,21 @@ Item {
                     }
 
                     MouseArea { anchors.fill: parent; onClicked: bar.loopClicked() }
+                }
+
+                // 选集（官方全屏底部栏同款）：多P或合集时显示，右侧滑出选集列表
+                Item {
+                    width: Theme.px(40)
+                    height: Theme.px(30)
+                    visible: bar.showEpisodes
+                    Text {
+                        anchors.centerIn: parent
+                        text: qsTr("选集")
+                        color: "#E6FFFFFF"
+                        font.pixelSize: Theme.px(11)
+                        font.bold: true
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: bar.episodesClicked() }
                 }
 
                 // 官方同款：播放设置入口（弹幕开关、弹幕样式都收进设置面板）

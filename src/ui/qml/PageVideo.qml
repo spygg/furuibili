@@ -384,6 +384,38 @@ Item {
             favDialog.syncChecks()
         }
 
+        // 收藏按钮：已收藏 → 直接取消收藏；未收藏 → 弹出收藏夹分类勾选
+        function toggleFavoriteAction() {
+            if (!Account.loggedIn) {
+                page.showToast(qsTr("请先登录"))
+                return
+            }
+            if (Bili.favoriteActionBusy || page.favSubmitting)
+                return
+            var fids = Bili.videoFavoriteFids.slice()
+            if (fids.length > 0) {
+                page.favSubmitting = true
+                Bili.updateVideoFavorite(Number(page.info.aid), [], fids)
+                return
+            }
+            var bvid = page.info ? page.info.bvid : ""
+            if (bvid.length > 0 && Settings.isFavorite(bvid)) {
+                // 仅剩本机星标（云端已不在收藏夹），直接清掉星标
+                Settings.toggleFavorite({
+                    bvid: bvid,
+                    title: page.info.title,
+                    cover: page.info.cover,
+                    up: page.info.ownerName,
+                    play: page.info.view,
+                    duration: page.info.duration
+                })
+                page.favorite = false
+                page.showToast(qsTr("已取消收藏"))
+                return
+            }
+            favDialog.openForVideo()
+        }
+
         function onFavoriteActionFinished(ok, message) {
             page.favSubmitting = false
             if (!ok) {
@@ -921,6 +953,15 @@ Item {
         hideTimer.restart()
     }
 
+    // 全屏返回键：选集抽屉打开时先收起抽屉，不直接退出全屏
+    function handleBackKey() {
+        if (episodeDrawer.opened) {
+            episodeDrawer.close()
+            return true
+        }
+        return false
+    }
+
     function showToast(message) {
         toast.text = message
         toast.opacity = 1
@@ -973,7 +1014,7 @@ Item {
         interval: 3800
         onTriggered: {
             if (player.playbackState === MediaPlayer.PlayingState && !seekDragging
-                    && !page.swipeActive)
+                    && !page.swipeActive && !episodeDrawer.opened)
                 page.controlsVisible = false
         }
     }
@@ -1197,6 +1238,7 @@ Item {
             casting: Cast.connected
             controlsVisible: page.controlsVisible
             showQuality: true
+            showEpisodes: page.fullscreen && (page.pages.length > 1 || page.inSeason)
             // 全屏是沉浸式（系统栏被隐藏），此时只剩挖孔还在挡视线：
             // 顶部让开灵动岛、左右让开横屏挖孔、底部让开手势条。
             // 非全屏时壳已从状态栏下方开始（见 playerShell），不用再补。
@@ -1216,8 +1258,273 @@ Item {
             onLoopClicked: page.cyclePlayMode()
             onQualityClicked: qualityPopup.open()
             onCastClicked: castPopup.openWith()
+            onEpisodesClicked: episodeDrawer.openWith()
             onFullscreenClicked: page.toggleFullscreen()
-            onBackClicked: page.toggleFullscreen()
+            onBackClicked: {
+                if (episodeDrawer.opened)
+                    episodeDrawer.close()
+                else
+                    page.toggleFullscreen()
+            }
+        }
+
+        // 全屏右侧滑出选集列表（官方同款）：分P / 合集剧集一键切播，
+        // 外层 clip 保证滑入/滑出动画不会溢出播放区。
+        Item {
+            anchors.fill: parent
+            clip: true
+            z: 29
+
+            Rectangle {
+                id: episodeScrim
+                anchors.fill: parent
+                color: "#77000000"
+                opacity: episodeDrawer.opened ? 1 : 0
+                visible: opacity > 0.01
+                Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                MouseArea { anchors.fill: parent; onClicked: episodeDrawer.close() }
+            }
+
+            Item {
+                id: episodeDrawer
+                property bool opened: false
+                property int tab: 0   // 0=分P / 1=合集
+                readonly property int drawerWidth: Math.min(Theme.px(340),
+                                                            Math.max(Theme.px(240), playerShell.width * 0.46))
+                readonly property bool hasPages: page.pages.length > 1
+                readonly property bool hasSeason: page.inSeason
+                readonly property var seasonEpisodes: (page.info && page.info.season && page.info.season.episodes)
+                                                      ? page.info.season.episodes : []
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.topMargin: page.fullscreen ? Platform.cutoutTop : 0
+                anchors.bottomMargin: page.fullscreen ? Platform.cutoutBottom : 0
+                width: drawerWidth
+                x: opened ? (playerShell.width - drawerWidth) : playerShell.width
+                Behavior on x { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+                function openWith() {
+                    tab = (hasPages && hasSeason) ? 0 : (hasSeason ? 1 : 0)
+                    opened = true
+                    pokeControls()
+                }
+                function close() { opened = false }
+
+                Connections {
+                    target: page
+                    function onFullscreenChanged() {
+                        if (!page.fullscreen)
+                            episodeDrawer.close()
+                    }
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: Theme.card
+                    border.width: 1
+                    border.color: Theme.line
+                }
+
+                Column {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    // 标题
+                    Item {
+                        width: parent.width
+                        height: Theme.px(48)
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (episodeDrawer.hasPages && episodeDrawer.hasSeason)
+                                  ? qsTr("选集")
+                                  : (episodeDrawer.hasSeason
+                                     ? qsTr("合集选集（%1）").arg(episodeDrawer.seasonEpisodes.length)
+                                     : qsTr("选集（%1）").arg(page.pages.length))
+                            color: Theme.text
+                            font.pixelSize: Theme.px(14)
+                            font.bold: true
+                        }
+
+                        Text {
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.px(16)
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("关闭")
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(12)
+
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -Theme.px(8)
+                                onClicked: episodeDrawer.close()
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.rightMargin: Theme.px(16)
+                            height: 1
+                            color: Theme.line
+                        }
+                    }
+
+                    // 分P / 合集切换（两者都有时才显示）
+                    Item {
+                        id: episodeTabRow
+                        width: parent.width
+                        height: (episodeDrawer.hasPages && episodeDrawer.hasSeason) ? Theme.px(38) : 0
+                        visible: height > 0
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.px(16)
+                            spacing: Theme.px(18)
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("分P（%1）").arg(page.pages.length)
+                                color: episodeDrawer.tab === 0 ? Theme.pink : Theme.sub
+                                font.pixelSize: Theme.px(12)
+                                font.bold: episodeDrawer.tab === 0
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -Theme.px(6)
+                                    onClicked: episodeDrawer.tab = 0
+                                }
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("合集（%1）").arg(episodeDrawer.seasonEpisodes.length)
+                                color: episodeDrawer.tab === 1 ? Theme.pink : Theme.sub
+                                font.pixelSize: Theme.px(12)
+                                font.bold: episodeDrawer.tab === 1
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -Theme.px(6)
+                                    onClicked: episodeDrawer.tab = 1
+                                }
+                            }
+                        }
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: 1
+                            color: Theme.line
+                        }
+                    }
+
+                    ListView {
+                        id: episodeList
+                        width: parent.width
+                        height: Math.max(0, episodeDrawer.height - Theme.px(48)
+                                         - episodeTabRow.height - Theme.px(50))
+                        clip: true
+                        model: (episodeDrawer.tab === 1 && episodeDrawer.hasSeason)
+                               ? episodeDrawer.seasonEpisodes : page.pages
+
+                        delegate: Rectangle {
+                            width: episodeList.width
+                            height: Theme.px(44)
+                            color: episodeRowMouse.containsMouse ? Theme.bg : "transparent"
+
+                            readonly property bool current: (episodeDrawer.tab === 1 && episodeDrawer.hasSeason)
+                                ? (page.info && String(page.info.bvid) === String(modelData.bvid))
+                                : (page.pageIndex === index)
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                width: Theme.px(3)
+                                color: Theme.pink
+                                visible: current
+                            }
+
+                            Text {
+                                anchors.left: parent.left
+                                anchors.leftMargin: Theme.px(14)
+                                anchors.right: currentTag.visible ? currentTag.left : parent.right
+                                anchors.rightMargin: Theme.px(8)
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: (episodeDrawer.tab === 1 && episodeDrawer.hasSeason)
+                                      ? ((index + 1) + ". " + (modelData.title || ""))
+                                      : ("P" + modelData.index + "  " + (modelData.part || ""))
+                                color: current ? Theme.pink : Theme.text
+                                font.pixelSize: Theme.px(12)
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                id: currentTag
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.px(12)
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: current
+                                text: qsTr("正在播放")
+                                color: Theme.pink
+                                font.pixelSize: Theme.px(10)
+                            }
+
+                            MouseArea {
+                                id: episodeRowMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: {
+                                    episodeDrawer.close()
+                                    if (episodeDrawer.tab === 1 && episodeDrawer.hasSeason) {
+                                        if (!page.info || String(page.info.bvid) !== String(modelData.bvid))
+                                            page.bvid = String(modelData.bvid)
+                                    } else if (page.pageIndex !== index) {
+                                        page.playPage(index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 底部：缓存选集入口
+                    Item {
+                        width: parent.width
+                        height: Theme.px(50)
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.leftMargin: Theme.px(16)
+                            anchors.rightMargin: Theme.px(16)
+                            height: 1
+                            color: Theme.line
+                        }
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: qsTr("缓存选集")
+                            color: Theme.pink
+                            font.pixelSize: Theme.px(12)
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                episodeDrawer.close()
+                                if (episodeDrawer.tab === 1 && episodeDrawer.hasSeason)
+                                    seasonPopup.openWith(true)
+                                else
+                                    cachePopup.openWith(true)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 左右滑动时的进度预览气泡（« / » + 目标时间 + 当前/总时长）
@@ -1475,8 +1782,8 @@ Item {
                             }
                             if (Bili.favoriteActionBusy || page.favSubmitting)
                                 return
-                            // 未收藏 → 弹出收藏夹分类勾选；已收藏 → 弹窗里取消勾选或一键取消收藏
-                            favDialog.openForVideo()
+                            // 已收藏 → 直接取消收藏；未收藏 → 弹出收藏夹分类勾选
+                            page.toggleFavoriteAction()
                         }
                     }
                 }
@@ -4116,8 +4423,8 @@ Item {
                                     wrapMode: Text.Wrap
                                 }
                                 Text {
-                                    text: (model.time || "") + "   ·   " + qsTr("赞 %1")
-                                                                          .arg(model.likes || "0")
+                                    text: (model.time ? model.time + "   ·   " : "")
+                                          + qsTr("赞 %1").arg(model.likes || "0")
                                     color: Theme.faint
                                     font.pixelSize: Theme.px(10)
                                 }

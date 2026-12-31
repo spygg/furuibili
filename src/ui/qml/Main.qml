@@ -688,12 +688,12 @@ ApplicationWindow {
         Keys.onReleased: (event) => {
             if (event.key === Qt.Key_Back || event.key === Qt.Key_Escape) {
                 const item = overlay.currentItem
-                if (item && item.fullscreen === true
+                if (item && typeof item.handleBackKey === "function"
+                           && item.handleBackKey()) {
+                    // 页面自己消化了（例如收藏页从「某个收藏夹」回到收藏夹列表、全屏选集抽屉）
+                } else if (item && item.fullscreen === true
                         && typeof item.toggleFullscreen === "function") {
                     item.toggleFullscreen()
-                } else if (item && typeof item.handleBackKey === "function"
-                           && item.handleBackKey()) {
-                    // 页面自己消化了（例如收藏页从「某个收藏夹」回到收藏夹列表）
                 } else if (overlay.depth > 1) {
                     overlay.pop()
                 } else if (window.currentTab !== 0) {

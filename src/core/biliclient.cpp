@@ -54,6 +54,10 @@ constexpr const char *kUserVideosPath = "/x/series/recArchivesByKeywords";
 constexpr const char *kUpCardInfoPath = "/x/space/acc/info";
 constexpr const char *kUpStatPath = "/x/relation/stat";
 constexpr const char *kSpaceDynamicPath = "/x/polymer/web-dynamic/v1/feed/space";
+// 空间图文投稿（官方「投稿 · 图文」）：只返回图文稿件，不含转发动态
+constexpr const char *kSpaceOpusFeedPath = "/x/polymer/web-dynamic/v1/opus/feed/space";
+// 空间视频投稿（官方 App 端公开列表，无需 WBI）：含 author/stat/pubdate
+constexpr const char *kSpaceArcListPath = "/x/space/arc/list";
 // 关注列表每页 50 条（接口上限），投稿每页 30 条（接口常用值）
 constexpr int kFollowingPageSize = 50;
 constexpr int kUserVideosPageSize = 30;
@@ -2238,7 +2242,7 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
         return;
 
     const int seq = ++m_upCardSeq;
-    auto pending = std::make_shared<int>(4);
+    auto pending = std::make_shared<int>(5);
     const auto done = [this, seq, pending] {
         --(*pending);
         if (*pending <= 0 && seq == m_upCardSeq)
@@ -2311,24 +2315,10 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
         emit upCardChanged();
     }, [done](const QString &) { done(); });
 
-    // 3. 视频投稿（与关注页复用同一公开接口，不需要 WBI）
-    QUrlQuery arcParams;
-    arcParams.addQueryItem(QStringLiteral("mid"), QString::number(mid));
-    arcParams.addQueryItem(QStringLiteral("keywords"), QString());
-    arcParams.addQueryItem(QStringLiteral("ps"), QStringLiteral("12"));
-    arcParams.addQueryItem(QStringLiteral("pn"), QStringLiteral("1"));
-    arcParams.addQueryItem(QStringLiteral("orderby"), QStringLiteral("pubdate"));
-    const QString arcUrl = QStringLiteral("%1%2?%3")
-                               .arg(kApiHome, kUserVideosPath,
-                                    arcParams.toString(QUrl::FullyEncoded));
-    getJson(arcUrl, [this, seq, done](const QJsonObject &doc) {
-        done();
+    // 3. 投稿 · 视频：官方 App 空间稿件列表（免 WBI，按发布时间倒序）
+    auto applyArchives = [this, seq](const QJsonArray &archives) {
         if (seq != m_upCardSeq)
             return;
-        const QJsonArray archives = doc.value(QStringLiteral("data"))
-                                        .toObject()
-                                        .value(QStringLiteral("archives"))
-                                        .toArray();
         QVariantList videos;
         videos.reserve(archives.size());
         for (const QJsonValue &value : archives) {
@@ -2355,14 +2345,61 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
         }
         m_upCardVideos = videos;
         emit upCardChanged();
-    }, [done](const QString &) { done(); });
+    };
+    const QString arcUrl = QStringLiteral("%1%2?mid=%3&pn=1&ps=20")
+                               .arg(kApiHome, kSpaceArcListPath, QString::number(mid));
+    getJson(arcUrl, [this, seq, mid, done, applyArchives](const QJsonObject &doc) {
+        const QJsonArray archives = doc.value(QStringLiteral("data"))
+                                        .toObject()
+                                        .value(QStringLiteral("archives"))
+                                        .toArray();
+        if (!archives.isEmpty()) {
+            done();
+            applyArchives(archives);
+            return;
+        }
+        // 兜底：关注页使用的公开接口（部分账号 arc/list 被风控时）
+        QUrlQuery arcParams;
+        arcParams.addQueryItem(QStringLiteral("mid"), QString::number(mid));
+        arcParams.addQueryItem(QStringLiteral("keywords"), QString());
+        arcParams.addQueryItem(QStringLiteral("ps"), QStringLiteral("20"));
+        arcParams.addQueryItem(QStringLiteral("pn"), QStringLiteral("1"));
+        arcParams.addQueryItem(QStringLiteral("orderby"), QStringLiteral("pubdate"));
+        const QString fallback = QStringLiteral("%1%2?%3")
+                                     .arg(kApiHome, kUserVideosPath,
+                                          arcParams.toString(QUrl::FullyEncoded));
+        getJson(fallback, [done, applyArchives](const QJsonObject &doc2) {
+            done();
+            applyArchives(doc2.value(QStringLiteral("data"))
+                              .toObject()
+                              .value(QStringLiteral("archives"))
+                              .toArray());
+        }, [done](const QString &) { done(); });
+    }, [this, seq, mid, done, applyArchives](const QString &) {
+        done();
+        QUrlQuery arcParams;
+        arcParams.addQueryItem(QStringLiteral("mid"), QString::number(mid));
+        arcParams.addQueryItem(QStringLiteral("keywords"), QString());
+        arcParams.addQueryItem(QStringLiteral("ps"), QStringLiteral("20"));
+        arcParams.addQueryItem(QStringLiteral("pn"), QStringLiteral("1"));
+        arcParams.addQueryItem(QStringLiteral("orderby"), QStringLiteral("pubdate"));
+        const QString fallback = QStringLiteral("%1%2?%3")
+                                     .arg(kApiHome, kUserVideosPath,
+                                          arcParams.toString(QUrl::FullyEncoded));
+        getJson(fallback, [applyArchives](const QJsonObject &doc2) {
+            applyArchives(doc2.value(QStringLiteral("data"))
+                              .toObject()
+                              .value(QStringLiteral("archives"))
+                              .toArray());
+        }, [](const QString &) {});
+    });
 
-    // 4. 空间动态：拆成「动态」与「投稿·图文」（图文 = 图文动态 / 专栏）
+    // 4. 空间动态：个人动态流（features=itemOpusStyle 才能拿到图文正文）
+    //    注意：feed/space 没有 type 过滤参数，早期传的 DYNAMIC_TYPE_ALL 无意义。
     ensureWbi([this, seq, mid, done] {
         QUrlQuery params;
         params.addQueryItem(QStringLiteral("host_mid"), QString::number(mid));
         params.addQueryItem(QStringLiteral("timezone_offset"), QStringLiteral("-480"));
-        params.addQueryItem(QStringLiteral("type"), QStringLiteral("DYNAMIC_TYPE_ALL"));
         params.addQueryItem(QStringLiteral("features"), QStringLiteral("itemOpusStyle"));
         const QString url = QStringLiteral("%1%2?%3")
                                 .arg(kApiHome, kSpaceDynamicPath,
@@ -2376,19 +2413,32 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
                                          .value(QStringLiteral("items"))
                                          .toArray();
             QVariantList dynamics;
-            QVariantList articles;
+            QVariantList fallbackArticles;
             for (const QJsonValue &value : items) {
                 const QJsonObject item = value.toObject();
                 const QString type = item.value(QStringLiteral("type")).toString();
                 QJsonObject modules = item.value(QStringLiteral("modules")).toObject();
                 const QJsonObject orig = item.value(QStringLiteral("orig")).toObject();
-                if (!orig.isEmpty() && type == QStringLiteral("DYNAMIC_TYPE_FORWARD"))
+                QString forwardPrefix;
+                if (!orig.isEmpty() && type == QStringLiteral("DYNAMIC_TYPE_FORWARD")) {
+                    forwardPrefix = QStringLiteral("转发 @%1：")
+                                        .arg(orig.value(QStringLiteral("modules"))
+                                                 .toObject()
+                                                 .value(QStringLiteral("module_author"))
+                                                 .toObject()
+                                                 .value(QStringLiteral("name"))
+                                                 .toString());
                     modules = orig.value(QStringLiteral("modules")).toObject();
-
+                }
                 const QJsonObject major = modules.value(QStringLiteral("module_dynamic"))
                                               .toObject()
                                               .value(QStringLiteral("major"))
                                               .toObject();
+                // 跳过已删除 / 不可见的动态
+                if (!item.value(QStringLiteral("visible")).toBool(true)
+                    || (major.value(QStringLiteral("none")).isObject()
+                        && !major.value(QStringLiteral("none")).isNull()))
+                    continue;
                 const QJsonObject author = modules.value(QStringLiteral("module_author"))
                                                .toObject();
                 const QJsonObject stat = modules.value(QStringLiteral("module_stat"))
@@ -2409,7 +2459,7 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
                 QVariantMap card;
                 card.insert(QStringLiteral("type"), type);
                 card.insert(QStringLiteral("time"), author.value(QStringLiteral("pub_time")).toString());
-                card.insert(QStringLiteral("text"), text);
+                card.insert(QStringLiteral("text"), forwardPrefix + text);
                 card.insert(QStringLiteral("title"), title);
                 card.insert(QStringLiteral("cover"), cover);
                 card.insert(QStringLiteral("images"), images);
@@ -2429,11 +2479,11 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
                 if (dynamics.size() < 20)
                     dynamics.append(card);
 
+                // 仅在官方图文接口失败时作为兜底，避免把普通动态误当成图文投稿
                 const bool isArticle = (type == QStringLiteral("DYNAMIC_TYPE_DRAW")
                                         || type == QStringLiteral("DYNAMIC_TYPE_ARTICLE")
-                                        || type == QStringLiteral("DYNAMIC_TYPE_OPUS")
-                                        || type == QStringLiteral("DYNAMIC_TYPE_WORD"));
-                if (isArticle && articles.size() < 12
+                                        || type == QStringLiteral("DYNAMIC_TYPE_OPUS"));
+                if (isArticle && fallbackArticles.size() < 20
                     && (!text.isEmpty() || !images.isEmpty() || !title.isEmpty())) {
                     QVariantMap art;
                     art.insert(QStringLiteral("title"),
@@ -2445,18 +2495,63 @@ void BiliClient::loadUpCard(qint64 mid, const QString &fallbackName,
                                author.value(QStringLiteral("pub_time")).toString());
                     art.insert(QStringLiteral("likes"), card.value(QStringLiteral("likes")));
                     art.insert(QStringLiteral("url"), card.value(QStringLiteral("url")));
-                    articles.append(art);
+                    fallbackArticles.append(art);
                 }
             }
             m_upCardDynamics = dynamics;
-            m_upCardArticles = articles;
+            if (m_upCardArticles.isEmpty())
+                m_upCardArticles = fallbackArticles;
             emit upCardChanged();
         }, [this, seq, done](const QString &message) {
             done();
             if (seq == m_upCardSeq)
-                setUpCardError(QStringLiteral("动态/图文暂不可用：%1").arg(message));
+                setUpCardError(QStringLiteral("动态暂不可用：%1").arg(message));
         });
     });
+
+    // 5. 投稿 · 图文：官方空间图文列表（只含图文稿件，不含转发动态）
+    const QString opusUrl = QStringLiteral("%1%2?host_mid=%3&page=1")
+                                .arg(kApiHome, kSpaceOpusFeedPath, QString::number(mid));
+    getJson(opusUrl, [this, seq, done](const QJsonObject &doc) {
+        done();
+        if (seq != m_upCardSeq)
+            return;
+        const QJsonArray items = doc.value(QStringLiteral("data"))
+                                     .toObject()
+                                     .value(QStringLiteral("items"))
+                                     .toArray();
+        QVariantList articles;
+        articles.reserve(items.size());
+        for (const QJsonValue &value : items) {
+            const QJsonObject obj = value.toObject();
+            const QString content = obj.value(QStringLiteral("content")).toString().trimmed();
+            const QString url = obj.value(QStringLiteral("jump_url")).toString();
+            const QJsonObject cover = obj.value(QStringLiteral("cover")).toObject();
+            const QString coverUrl = normalizeUrl(cover.value(QStringLiteral("url")).toString());
+            if (content.isEmpty() && coverUrl.isEmpty() && url.isEmpty())
+                continue;
+            // 取正文首行作为标题，去掉多余空白
+            QString title = content.section(QLatin1Char('\n'), 0, 0).trimmed();
+            if (title.size() > 60)
+                title = title.left(60) + QStringLiteral("…");
+            QVariantMap art;
+            art.insert(QStringLiteral("title"), title);
+            art.insert(QStringLiteral("text"), content);
+            art.insert(QStringLiteral("cover"), coverUrl);
+            art.insert(QStringLiteral("images"), QVariantList());
+            art.insert(QStringLiteral("time"), QString());
+            art.insert(QStringLiteral("likes"),
+                       obj.value(QStringLiteral("stat")).toObject()
+                          .value(QStringLiteral("like")).toString());
+            art.insert(QStringLiteral("url"),
+                       url.startsWith(QStringLiteral("//"))
+                           ? QStringLiteral("https:") + url : url);
+            articles.append(art);
+        }
+        // 官方接口成功时即以真实结果为准（为空就是没有图文投稿，不拿动态兜底）
+        m_upCardArticles = articles;
+        emit upCardChanged();
+    }, [done](const QString &) { done(); });
 }
 
 // ---------------------------------------------------------------- 消息中心 ----
